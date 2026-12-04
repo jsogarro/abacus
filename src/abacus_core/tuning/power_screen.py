@@ -642,6 +642,54 @@ def feasibility_mde(
     return float(hi)
 
 
+def power_screen_n_obs(
+    inputs: PairFamilyInputs,
+    definitions: GraphDefinitions,
+    *,
+    floor: int,
+) -> int:
+    """Design-row count for one fold, before any p-value.
+
+    Every admissible pair must share that count. The feasibility gate reads this
+    number; ``build_power_graph`` then has to record the same ``n_obs``.
+    """
+    _require_floor(floor)
+    namespace = power_namespace(definitions, floor)
+    fold = inputs.fold
+    horizon = inputs.horizon
+    rows = pd.PeriodIndex(
+        cast("pd.PeriodIndex", _function(namespace, "granger_rows")(fold, horizon)),
+        freq="M",
+    )
+    admissible, _excluded = cast(
+        tuple[Sequence[Sequence[str]], Sequence[Sequence[str]]],
+        _function(namespace, "candidate_pairs")(
+            list(inputs.nodes), [tuple(pair) for pair in inputs.overlap_pairs],
+        ),
+    )
+    counts: set[int] = set()
+    min_df = int(cast(int, namespace["MIN_DF_RESID"]))
+    for cause, effect in admissible:
+        cause_id, effect_id = str(cause), str(effect)
+        scale = 1200.0 if inputs.cpi_id is not None and effect_id == inputs.cpi_id else 1.0
+        _y, design, _kept = _power_design(
+            inputs.changes[effect_id],
+            inputs.standardized[cause_id],
+            horizon,
+            rows,
+            scale,
+            namespace,
+        )
+        n_obs, n_cols = int(design.shape[0]), int(design.shape[1])
+        if n_obs - n_cols >= min_df:
+            counts.add(n_obs)
+    if len(counts) != 1:
+        raise ContractViolation(
+            f"fold {fold.fold_id} horizon {horizon} admissible pairs do not share one n_obs: {sorted(counts)}"
+        )
+    return counts.pop()
+
+
 def feasibility_gate(
     n_obs_by_fold: Sequence[int],
     *,

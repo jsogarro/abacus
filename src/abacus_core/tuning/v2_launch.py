@@ -1,11 +1,14 @@
-"""Arm 1 v2 validation and test launchers. They wire the search; they do not run it here.
+"""Arm 1 v2 validation and test launchers.
 
 The validation launcher builds the v2 registry and runs it through
 ``ProviderStagedRunner`` on CUDA with spawned workers (default 4). It times
 one fit per depth, writes the sealed selection and its receipt, then
-``build_freeze`` / ``write_freeze``. The test launcher reads that freeze
-through ``load_frozen`` / ``require_frozen`` / ``frozen_specs`` /
-``run_frozen_matrix``. This PR ships both and does not call either on real folds.
+``build_freeze`` / ``write_freeze``. ``python -m abacus_core.tuning
+run-v2-validation`` is the headless call. The test launcher reads that freeze
+through ``load_frozen`` / ``require_frozen`` / ``require_test_graph_access`` /
+``frozen_specs`` / ``run_frozen_matrix``. The notebook's 6a.EXE cell calls it
+when ``ABACUS_6A_NETWORK=v2``: the validation bundle has no test folds, and
+Arm 4 and Arm 5 graphs are built in that cell. Importing this module fits nothing.
 """
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import pandas as pd
 
@@ -31,6 +34,10 @@ from .providers import DataProvider, canonical_provider
 from .runner import ProviderStagedRunner
 from .search import LabelReference, ResultRecord, _evaluate
 from .selection import Evaluation, select_min_mse
+if TYPE_CHECKING:
+    from ..model.run_specs import RunSpec
+    from .freeze import ExpectedContext, FreezeRecord
+
 from .v2_registry import (
     V2_HELD_DROPOUT,
     V2_HELD_HIDDEN,
@@ -52,6 +59,7 @@ __all__ = (
     "V2_PASS2_NEW_SETTINGS",
     "V2HorizonLock",
     "V2Selection",
+    "authorize_v2_test",
     "run_v2_validation",
     "run_v2_test",
     "report_pass1_budget",
@@ -389,14 +397,14 @@ def _run_v2_search(
     *,
     plan_digest: str,
     registry_digest: str,
-    workers: int,
-    device: str,
-    pass1_epochs: int,
-    checkpoints: tuple[int, ...],
-    seconds_per_fit: float | None,
-    allow_unregistered_device: bool,
+    workers: int = V2_DEFAULT_WORKERS,
+    device: str = "cuda",
+    pass1_epochs: int = V2_MAX_EPOCHS,
+    checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
+    seconds_per_fit: float | None = None,
+    allow_unregistered_device: bool = False,
 ) -> V2Selection:
-    """Run the shared Pass 1 and Pass 2 search without writing a freeze."""
+    """Fit Pass 1 and Pass 2 and return the selection. Writes nothing."""
     _workers(workers)
     supplied = _seconds(seconds_per_fit)
     runner = ProviderStagedRunner(provider=provider, device=device)
@@ -628,9 +636,13 @@ def run_v2_validation(
     started = started_at_utc if started_at_utc is not None else _utc_now()
     selection = _run_v2_search(
         provider, registry,
-        plan_digest=expected.plan_digest, registry_digest=expected.registry_digest,
-        workers=workers, device=device, pass1_epochs=pass1_epochs,
-        checkpoints=checkpoints, seconds_per_fit=seconds_per_fit,
+        plan_digest=expected.plan_digest,
+        registry_digest=expected.registry_digest,
+        workers=workers,
+        device=device,
+        pass1_epochs=pass1_epochs,
+        checkpoints=checkpoints,
+        seconds_per_fit=seconds_per_fit,
         allow_unregistered_device=allow_unregistered_device,
     )
     selection_file = Path(selection_path)
@@ -659,32 +671,24 @@ def run_v2_validation(
     return selection
 
 
-def run_v2_test(
+def authorize_v2_test(
     freeze_path: str,
     expect_path: str,
     fold_ids: Mapping[int, Sequence[int]],
-    inputs_for: Callable[[RunKey], FoldInputs],
     *,
     cases: Sequence[str],
     arms: Sequence[str] = ("arm1",),
-    workers: int = V2_DEFAULT_WORKERS,
-    device: str = "cuda",
     v1_freeze_path: str | None = None,
-    panel_root: str | Path | None = None,
-    panel_targets: Mapping[int, pd.DataFrame] | None = None,
-    panel_mase: pd.DataFrame | None = None,
-    panel_code_commit: str | None = None,
-    panel_period: str = "test",
-) -> tuple[WalkFit, ...]:
-    """Load a v2 freeze, require it, and run ``run_frozen_matrix``. CUDA-only.
+) -> tuple[FreezeRecord, ExpectedContext, tuple[RunSpec, ...]]:
+    """Load a v2 freeze, require it, and return the frozen test specs. Fits nothing.
 
-    When ``panel_root`` is set, each arm's panel is written under
-    ``panel_model_id("v2", arm)`` after the matrix. This PR does not call the
-    launcher on real folds.
+    ``require_test_graph_access`` runs before any graph for these folds is built.
+    The notebook calls this first so it can build Arm 4 and Arm 5 graphs from the
+    specs, then calls ``run_v2_test`` to fit them.
     """
     from .cli import expected_context
     from .freeze import load_frozen, require_frozen, require_test_graph_access
-    from .oos import frozen_specs, run_frozen_matrix
+    from .oos import frozen_specs
     from .v2_registry import NETWORK_POLICY
 
     record = load_frozen(freeze_path)
@@ -696,9 +700,63 @@ def run_v2_test(
     require_frozen(record, expected)
     require_test_graph_access(record, expected)
     specs = frozen_specs(record, fold_ids, cases=cases, arms=arms)
-    fits = run_frozen_matrix(
-        specs, inputs_for, record, expected, workers=workers, device=device,
+    return record, expected, specs
+
+
+def run_v2_test(
+    freeze_path: str,
+    expect_path: str,
+    fold_ids: Mapping[int, Sequence[int]],
+    inputs_for: Callable[[RunKey, int, tuple[int, int]], FoldInputs],
+    *,
+    cases: Sequence[str],
+    arms: Sequence[str] = ("arm1",),
+    workers: int = V2_DEFAULT_WORKERS,
+    device: str = "cuda",
+    v1_freeze_path: str | None = None,
+    on_result: Callable[[WalkFit], None] | None = None,
+    panel_root: str | Path | None = None,
+    panel_targets: Mapping[int, pd.DataFrame] | None = None,
+    panel_mase: pd.DataFrame | None = None,
+    panel_code_commit: str | None = None,
+    panel_period: str = "test",
+) -> tuple[WalkFit, ...]:
+    """Authorize a v2 freeze and fit it. CUDA-only.
+
+    ``inputs_for(key, df_floor, head)`` receives the ``(horizon, fold_id, arm)``
+    key, the batch's df floor, and ``(short_lag_count, volatility_window)``.
+    Specs that do not share that floor and head are separate matrix calls: one
+    inputs object cannot serve two floors. When ``panel_root`` is set, each
+    arm's panel is written under ``panel_model_id("v2", arm)`` after the fits.
+    That writer stamps one ``config_id`` on every row. The notebook keeps its
+    own per-horizon, per-case config id and uses the same panel ids.
+    """
+    from ..model.walkforward import batches_for_shared_inputs
+    from .oos import run_frozen_matrix
+
+    _record, _expected, specs = authorize_v2_test(
+        freeze_path, expect_path, fold_ids,
+        cases=cases, arms=arms, v1_freeze_path=v1_freeze_path,
     )
+    by_spec: dict[RunSpec, WalkFit] = {}
+    for batch in batches_for_shared_inputs(specs):
+        floor = batch[0].df_floor
+        head = (batch[0].short_lag_count, batch[0].volatility_window)
+
+        def batch_inputs(
+            key: RunKey, floor: int = floor, head: tuple[int, int] = head,
+        ) -> FoldInputs:
+            return inputs_for(key, floor, head)
+
+        for fit in run_frozen_matrix(
+            batch, batch_inputs, _record, _expected,
+            on_result=on_result, workers=workers, device=device,
+        ):
+            by_spec[fit.spec] = fit
+    missing = [spec for spec in specs if spec not in by_spec]
+    if missing:
+        raise ContractViolation(f"the v2 test returned no fit for {len(missing)} specs")
+    fits = tuple(by_spec[spec] for spec in specs)
     if panel_root is not None:
         from ..model.walkforward import ensemble
 
@@ -707,14 +765,14 @@ def run_v2_test(
                 "panel_root needs panel_targets, panel_mase and panel_code_commit"
             )
         write_v2_panels(
-            ensemble(fits, seeds=record.policy.oos_seeds),
+            ensemble(fits, seeds=_record.policy.oos_seeds),
             panel_targets,
             panel_mase,
             Path(panel_root),
             code_commit=panel_code_commit,
-            freeze_digest=record.freeze_digest,
+            freeze_digest=_record.freeze_digest,
             period=panel_period,
-            config_id=record.freeze_digest,
+            config_id=_record.freeze_digest,
         )
     return fits
 

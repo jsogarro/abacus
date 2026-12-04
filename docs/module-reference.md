@@ -2874,7 +2874,7 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   for v1; v2 adds `network`, `lags`, `weight_decay` and `rgat_layers`;
   `screen="power"` adds `"screen": "power"` and `"original"` stays out of the
   dict so v1/v2 `config_id`s are unchanged. `run_matrix` refuses a mix of
-  screens. Mixed networks on one screen stay allowed.
+  screens and a mix of networks.
 - `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
   cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...,
   short_lag_count=..., volatility_window=..., df_floor=DF_FLOOR) ->
@@ -5570,6 +5570,9 @@ screen still builds today's graph.
   back. `class TypedEdge(source, target, relation)` and `class
   PowerGraphRecord`: candidate, raw and final digests are `digest_of_graph`
   over the typed edge index.
+- `power_screen_n_obs(inputs, definitions, *, floor) -> int`: the design-row
+  count shared by every admissible pair that clears the floor, before any
+  p-value. The test launcher's gate reads this number.
 - `feasibility_mde(n_obs, *, alpha=0.05, power=0.80, restrictions=3,
   design_width=11) -> float` and `feasibility_gate(n_obs_by_fold, *,
   mde_ceiling=0.10, family_size=860, relaxed_q=0.10) -> FeasibilityReport`:
@@ -5708,16 +5711,18 @@ is claimed. That is why verification takes an external context.
   `record_from_document(document)`: round-trip and re-verification of the
   stored digest.
 - `class OriginGeometry(folds, origins_per_fold)` and
-  `class FreezeVariant(network, network_policy=None, screen="original",
+`class FreezeVariant(network, network_policy=None, screen="original",
   screen_policy=None)`: optional top-level freeze key; absent means v1
   original and is omitted from the digest. A missing `screen` means
   `"original"`. v1.1 is `{network: v1, screen: power, screen_policy}`; v2.1
   is the light-network block plus those two keys. `class ExpectedContext(...,
-  variant=None)` with `approved()` and `approved(variant=...)` for the v2,
-  v1.1 or v2.1 context: the approved sources the caller supplies. A v2
-  context built from the verified v1 freeze keeps its graph block per cell and
-  benchmark rows. Variant contexts keep the approved head for each cell.
-  Power-screen contexts use their own graph block.
+  variant=None, v1_graphs=None, v1_benchmarks=None, cell_heads=None)` with `approved()` and
+  `approved(variant=...)` for the v2, v1.1 or v2.1 context: the approved sources
+  the caller supplies. A v2 context built from the verified v1 freeze keeps that
+  freeze's graph block per cell and its benchmark rows. Variant contexts keep
+  the approved head for every cell. Power-screen contexts use their own graph
+  block. A caller that passes `cell_settings` supplies neither v1 graph blocks
+  nor benchmark rows.
   Verification never trusts a copy of the approved policy, registry or
   manifest digests stored inside the document being checked.
 - `class FreezeCheck(ok, reasons, unverified, test_only, complete,
@@ -5890,7 +5895,10 @@ takes, for each `(horizon, case)`, the AR head and df floor as arguments.
 
 ### tuning/v2_launch.py — DU-020
 
-Validation and test launchers, wired and not run on real folds. Default
+Validation and test launchers. `run-v2-validation` calls the validation
+launcher. The notebook's 6a.EXE cell calls the test launcher when
+`ABACUS_6A_NETWORK=v2`. `--screen power` on that command, and the same screen
+on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
 `workers=4` spawned CUDA (D-083). `workers=1` is in-process serial.
 
 - `V2_DEFAULT_WORKERS = 4`, `V2_PASS1_FITS = 11520`, `V2_PASS2_NEW_SETTINGS = 568`
@@ -5907,9 +5915,14 @@ Validation and test launchers, wired and not run on real folds. Default
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
   the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256.
   Selection, receipt and freeze paths must be fresh; existing evidence is not overwritten
-- `run_v2_test(...)`: `load_frozen`, `require_frozen`, `require_test_graph_access`,
-  `frozen_specs`, `run_frozen_matrix`. When `panel_root` is set, `write_v2_panels`
-  then writes one panel per arm. CUDA-only
+- `authorize_v2_test(freeze_path, expect_path, fold_ids, *, cases, arms=("arm1",), v1_freeze_path=None)`:
+  `load_frozen`, `require_frozen`, `require_test_graph_access`, `frozen_specs`. Fits nothing.
+  The notebook calls it before building Arm 4 and Arm 5 graphs
+- `run_v2_test(freeze_path, expect_path, fold_ids, inputs_for, *, cases, arms=("arm1",), workers=4, device="cuda", v1_freeze_path=None, on_result=None, panel_root=None, ...)`:
+  calls `authorize_v2_test`, then one `run_frozen_matrix` per `(df_floor, short_lag_count, volatility_window)`
+  batch. `inputs_for(key, df_floor, head)` receives that batch's floor and
+  `(short_lag_count, volatility_window)`. When `panel_root` is set, `write_v2_panels`
+  writes one panel per arm under one `config_id`. CUDA-only
 - `write_v2_panels(forecasts, target_frames, mase_reference, root, *, code_commit, freeze_digest, period, config_id)`:
   `panel_from_ensemble(model_id=panel_model_id("v2", arm))` and
   `write_panel(name=panel_model_id("v2", arm))`. It does not fit a fold
@@ -5927,7 +5940,9 @@ rows, including diverged rows with `complete=False` and a null loss. The
 Pass 1 summary and per-cell locks must agree.
 
 The notebook's `t6a-v2-run` cell calls validation when
-`ABACUS_6A_NETWORK=v2`. Before enabling it, supply `v2_cell_settings` (the
+`ABACUS_6A_NETWORK=v2` and `ABACUS_6A_FULL` is not `1`. It does not call
+`run_v2_test` or `write_v2_panels`. A test execute sets `ABACUS_6A_FULL=1`, so
+the cell stays off. Before enabling validation, supply `v2_cell_settings` (the
 verified v1 head and df floor for each cell) and `v2_validation_options` in
 a setup cell. The options are the keyword arguments to `run_v2_validation`:
 `bundle` (a loaded bundle), `expected` (a v2 `ExpectedContext`),
@@ -5935,6 +5950,19 @@ a setup cell. The options are the keyword arguments to `run_v2_validation`:
 explicit timing or worker options. No input or output path is inferred.
 Construct the expected context with an explicit `v1_freeze` record or
 `v1_freeze_path`; the v2 context no longer reads a default v1 metadata path.
+Headless validation is `python -m abacus_core.tuning run-v2-validation`.
+
+The test period is the `t6a-exe-run` cell. With `ABACUS_6A_NETWORK=v2`,
+`ABACUS_6A_PERIOD=test` and `ABACUS_6A_V1_FREEZE` set, it calls
+`authorize_v2_test` to build the specs, builds the test-period inputs and the
+Arm 4 and Arm 5 graphs, then calls `run_v2_test`. `ABACUS_6A_ARMS=arm1` is the
+Arm 1 test. `ABACUS_6A_ARMS=arm4,arm5` is the Arm 4 and Arm 5 test from the same
+freeze. Panel names are `panel_model_id("v2", arm)`: `stgnn-v2`,
+`stgnn-v2-arm4`, `stgnn-v2-arm5`. The cell keeps one config id per horizon and
+case. `write_v2_panels` stamps one config id on every row, so the cell does not
+call it. The validation bundle cannot serve this run: it holds validation folds
+only, and it has no Arm 4 or Arm 5 graphs.
+
 The test launcher likewise requires an explicit `v1_freeze_path` and remains
 a separate call after freeze verification.
 
@@ -5967,8 +5995,11 @@ a freeze.
 
 ### tuning/power_launch.py — DU-021
 
-Validation and test launchers for v1.1 and v2.1. Wired; this PR does not call
-them on real folds.
+Validation and test launchers for v1.1 and v2.1.
+`run-validation --screen power` calls `run_v11_validation`.
+`run-v2-validation --screen power` calls `run_v21_validation`.
+The notebook `t6a-exe-run` cell calls `run_v11_test` or `run_v21_test` when
+`ABACUS_6A_SCREEN=power`. This PR does not run them on real folds.
 
 The notebook import guard lists `power_registry` and `power_launch` by exact
 module name, as it does `v2_registry` and `v2_launch`. Importing them does no
@@ -6012,11 +6043,12 @@ below. This does not admit other `tuning` modules. Synthetic import cases in
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
 The explicit command modes, and the only place a command's output is decided.
-No command in this stage fits a model, acquires data or reads a stored
-outcome; a command that cannot run refuses rather than printing a stand-in
-result. Importing the module has no side effects — nothing is read, printed or
-fitted until `main` is called — and the registry and freeze modules are
-imported inside their commands so `plan` keeps the lighter import surface.
+`run-v2-validation` fits the Arm 1 v2 search. The other commands do not fit a
+model, acquire data or read a stored outcome. A command that cannot run
+refuses rather than printing a stand-in result. Importing the module has no
+side effects — nothing is read, printed or fitted until `main` is called — and
+the registry and freeze modules are imported inside their commands so `plan`
+keeps the lighter import surface. The v2 test period is not a command here.
 
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
   `check-freeze PATH [--expect FILE] [--require-real]`,
@@ -6024,7 +6056,10 @@ imported inside their commands so `plan` keeps the lighter import surface.
   `write-freeze-inputs` (the three freeze-CLI input files; missing manifest
   digests are omitted, never invented), and
   `freeze --inputs PATH --selection PATH --expect PATH --mase-reference PATH
-  --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`, and
+  --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`,
+  `run-v2-validation --inputs PATH --v1-freeze PATH --expect PATH
+  --mase-reference PATH --selection PATH --freeze-out PATH --freeze-id ID
+  --device {cpu,cuda} [--workers N] [--allow-unregistered-device]`, and
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
   bundle. `run-validation` compares the bundle's recorded `code_digest` with the
   running tree, records the pre-registration hash and start time in its selection,

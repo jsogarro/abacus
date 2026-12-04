@@ -637,6 +637,7 @@ def _power_test(
     screen_n_obs: Mapping[tuple[int, int], int],
     build_test_graph: Callable[[int, int, int], PowerGraphRecord],
     inputs_for_spec: Callable[[RunSpec], FoldInputs] | None = None,
+    on_result: Callable[[WalkFit], None] | None = None,
 ) -> tuple[WalkFit, ...]:
     from .cli import expected_context
     from .oos import frozen_specs, run_frozen_matrix
@@ -661,8 +662,13 @@ def _power_test(
         expected_graph = fold_graph_from_record(graph, inputs.node_ids)
         if (inputs.horizon, inputs.fold.fold_id, inputs.arm, inputs.df_floor) != (
             horizon, fold_id, arm, graph.floor
-        ) or inputs.edge_index.tolist() != expected_graph.edge_index.tolist() or (
-            inputs.edge_type.tolist() != expected_graph.edge_type.tolist()
+        ):
+            raise ContractViolation("fitted inputs do not match the requested horizon, fold, arm and floor")
+        # Arm 1 is the screened graph. Arm 4 is its rewire and Arm 5 is the empty graph,
+        # so those inputs are not the Arm 1 edge list.
+        if arm == "arm1" and (
+            inputs.edge_index.tolist() != expected_graph.edge_index.tolist()
+            or inputs.edge_type.tolist() != expected_graph.edge_type.tolist()
         ):
             raise ContractViolation("fitted inputs do not match the power test graph manifest")
         return inputs
@@ -678,7 +684,7 @@ def _power_test(
 
         results.extend(run_frozen_matrix(
             batch, shared_inputs, record, expected,
-            workers=workers, device=device,
+            workers=workers, device=device, on_result=on_result,
         ))
     return tuple(results)
 
@@ -698,6 +704,7 @@ def run_v11_test(
     screen_n_obs: Mapping[tuple[int, int], int],
     build_test_graph: Callable[[int, int, int], PowerGraphRecord],
     inputs_for_spec: Callable[[RunSpec], FoldInputs] | None = None,
+    on_result: Callable[[WalkFit], None] | None = None,
 ) -> tuple[WalkFit, ...]:
     """Gate and manifest graphs before fitting.
 
@@ -710,7 +717,7 @@ def run_v11_test(
         cases=cases, arms=arms, workers=workers, device=device,
         v1_freeze_path=v1_freeze_path, variant=_POWER_VARIANT_V1,
         output_root=output_root, screen_n_obs=screen_n_obs, build_test_graph=build_test_graph,
-        inputs_for_spec=inputs_for_spec,
+        inputs_for_spec=inputs_for_spec, on_result=on_result,
     )
 
 
@@ -864,6 +871,7 @@ def run_v21_test(
     screen_n_obs: Mapping[tuple[int, int], int],
     build_test_graph: Callable[[int, int, int], PowerGraphRecord],
     inputs_for_spec: Callable[[RunSpec], FoldInputs] | None = None,
+    on_result: Callable[[WalkFit], None] | None = None,
 ) -> tuple[WalkFit, ...]:
     """Gate and manifest graphs, then fit using the callback contract of ``run_v11_test``."""
     from .v2_registry import NETWORK_POLICY
@@ -879,7 +887,7 @@ def run_v21_test(
         cases=cases, arms=arms, workers=workers, device=device,
         v1_freeze_path=v1_freeze_path, variant=variant,
         output_root=output_root, screen_n_obs=screen_n_obs, build_test_graph=build_test_graph,
-        inputs_for_spec=inputs_for_spec,
+        inputs_for_spec=inputs_for_spec, on_result=on_result,
     )
 
 

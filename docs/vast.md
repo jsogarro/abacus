@@ -2,7 +2,9 @@
 
 This page explains Vast.ai for teammates who have not used it. The commands
 live in [development.md](development.md#vast-gpu-vm), and the step-by-step
-procedure for agents is `.claude/skills/running-on-vast/SKILL.md`.
+procedure for agents is `.claude/skills/running-on-vast/SKILL.md`. New to Vast?
+Start with [Set up your Vast account](#set-up-your-vast-account-one-time),
+then see [Using the skill](#using-the-skill).
 
 ## What Vast is
 
@@ -104,6 +106,246 @@ the GPU, commit it and stage that commit.
 - **A shared team box:** one person rents it and owns the bill. Teammates get
   their own login through `scripts/vast/sync_access.py`. Only one person runs
   the notebook at a time, and the owner tells everyone before stopping it.
+
+## Set up your Vast account (one time)
+
+Do this once per person, before the commands in
+[development.md](development.md#vast-gpu-vm). Vast's own pages are linked so
+you can check the current screens; they change.
+
+1. **Create the account.** Sign up at <https://cloud.vast.ai> and verify your
+   email. Vast does not let you rent a machine until the email is verified. If
+   the message does not arrive, check spam, then resend it from Settings
+   ([quickstart](https://docs.vast.ai/quickstart)). Two-factor sign-in is
+   optional and can be turned on in the account settings
+   ([account settings](https://docs.vast.ai/guides/reference/account-settings.md)).
+2. **Add credit.** Open the [billing page](https://cloud.vast.ai/billing/) and
+   choose "Add Credits". Vast is prepaid and its stated minimum deposit is
+   $5 ([billing](https://docs.vast.ai/guides/reference/billing.md)). The
+   default caps in `infra/vast/instance.example.json` ($1 per hour, a
+   six-hour first session, $100 in total) put a first session at about $6 at
+   most, so a small deposit is enough to start. Credit cards go through Stripe; a card must be on file
+   first. Automatic top-up charges your saved card when the balance falls
+   below a threshold. Leave it off unless you want it: when the balance
+   reaches zero, Vast stops your instances.
+3. **Create an API key.** Open the [keys page](https://cloud.vast.ai/manage-keys/),
+   choose "+New", and copy the key straight away. Vast shows it once
+   ([keys](https://docs.vast.ai/guides/reference/keys.md)). Do not paste it into
+   a file, a chat, or a commit. You will give it to the Vast command-line tool
+   in step 5, which keeps it in its own local settings.
+4. **Add your SSH public key.** If you have no key, run
+   `ssh-keygen -t ed25519`. On the keys page, open the SSH Keys section,
+   choose "+New", and paste the contents of the `.pub` file (one line, starting
+   `ssh-ed25519`). Keys apply to instances created after you add them. Never
+   upload the private key.
+5. **Install the pinned command-line tool and store the key.** From your
+   checkout, follow the first two code blocks of
+   [development.md](development.md#vast-gpu-vm): `session.sh install`, then
+   `"$VASTAI_BIN" set api-key`, then `"$VASTAI_BIN" show user` to confirm it
+   works.
+6. **Fill in your config.** Copy `infra/vast/instance.example.json` to
+   `infra/vast/instance.json`. Set `operator_ssh_key_fingerprint` to the
+   fingerprint of the key from step 4, printed by
+   `ssh-keygen -lf ~/.ssh/id_ed25519.pub | awk '{print $2}'` (it looks like
+   `SHA256:` followed by 43 characters). Set `source_sha` to the full commit
+   to run. The file is git-ignored; never commit it.
+
+Then run `bash scripts/vast/session.sh up`. It shows the offer and your caps
+and asks before it rents anything.
+
+## Using the skill
+
+The repo includes a skill, `.claude/skills/running-on-vast/SKILL.md`, a
+written procedure for a coding agent to follow when you ask it to use a Vast
+GPU box. You do not need it to use Vast: everything it does can be done with
+`scripts/vast/session.sh` yourself. It is useful when you want the agent to
+drive the steps and tell you what it sees.
+
+**How to use it.** Finish the account setup above first, because the agent
+cannot create your Vast account, add your credit or hold your keys. Then, in
+your checkout, ask the agent to use the `running-on-vast` skill and say what
+you want, for example: "Use the running-on-vast skill to rent a box and run
+the 6a fit matrix on commit `<sha>`." Give it the commit and the run name.
+
+**What it does:**
+
+- Checks the offer against your caps and shows you the offer ID, GPU, vCPUs
+  and hourly price before it rents.
+- Rents or restarts the box, prepares the host, sends the exact `source_sha`,
+  and runs `setup.sh` and `preflight.sh`. A failing preflight is fixed before
+  any real run.
+- Starts the notebook run, headless or interactive, and reports progress and
+  the spend so far against your caps.
+- Copies the outputs back and checks the file count and size before it stops
+  or destroys anything.
+- Tells you the instance ID and how to stop it if a step fails after the box
+  was rented, because the box bills until then.
+
+**What it will not do:**
+
+- Go over `max_hourly_usd`, `max_runtime_hours` or `max_total_usd` (never above
+  $100 per run). If an offer breaks a cap it stops and asks you.
+- Restart a stopped box, or reuse one past its limits, without first showing
+  you the budget left and getting your agreement.
+- Stop or destroy the box between runs. It leaves the box up for the working
+  session and stops or destroys it at the end of the day, after the copy is
+  verified.
+- Put your API key, SSH keys or `instance.json` in a commit.
+
+**What you still do:** read the offer and the caps it shows you, say yes or
+no, and tell teammates before stopping a shared box. The caps are checks made
+before an action, not an automatic shutdown, so look at `session.sh costs`
+during a long run.
+
+## Worked example: the v2 validation and test runs
+
+This walks through the v2 runs on one box. The commands are the ones on
+`main`. The v1 commands are kept under [The v1 path](#the-v1-path). One piece
+is still done by hand; it is in [Known gaps](#known-gaps).
+
+**The order.** Validation comes before test. The test period refuses to start
+without the freeze the validation command wrote. Both v1 and v2 are reported.
+After the copies below are checked, stop and decide whether v1.1 or v2.1
+proceeds. This page does not run that follow-up.
+
+1. Build the validation bundle on the box.
+2. v2 validation, Arm 1. The command writes the selection and the freeze.
+3. v2 test, Arm 1, from that freeze.
+4. v2 test, Arms 4 and 5, from the same freeze.
+5. Copy the outputs back. Stop there and decide.
+
+**Time and cost.** The current estimate for the v2 validation search is about
+5 hours with 4 workers on one RTX 5090, anywhere from 3 to 13 hours depending
+on how many epochs win. At the $1 per hour ceiling that is $3 to $13, and the
+test run costs about 1.3 times what v1 did. These are estimates. The v2
+launcher is built to time a pilot fit before it starts the search; trust that
+measurement over this page.
+
+### Before you start the box
+
+1. Finish [Set up your Vast account](#set-up-your-vast-account-one-time).
+2. Pick `source_sha`: the full commit on `main` that has the code you will run
+   and the Vast scripts. The box runs that commit and nothing else.
+3. Edit your ignored `infra/vast/instance.json`. The example allows a
+   six-hour session, which is too short for a 13-hour search. Raise
+   `max_runtime_hours` to cover the longest case you accept, and check that
+   `max_hourly_usd` times that many hours stays under `max_total_usd`. The
+   tool refuses a config above its $100 ceiling.
+4. Pick a run name for each run, for example `arm1-bundle`. A name cannot be
+   used twice.
+
+### On the day
+
+1. **Rent the box.** `bash scripts/vast/session.sh up`. Read the offer, price
+   and caps it prints, then answer the question. With the skill, the agent
+   shows you the same figures and waits for your yes. `up` ends with the GPU
+   preflight; if it fails, stop and fix it before any real run.
+2. **Build the validation bundle.** This is a headless notebook run. Do not
+   set `ABACUS_6A_NETWORK` here. Set `ABACUS_6A_BUNDLE` to a path the container
+   can write (under `/outputs/<run>/`), `ABACUS_6A_COMMIT` to `source_sha`, and
+   `ABACUS_6A_WORKERS=4`, then on the box:
+   `python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" --execute <run>`.
+   The 2026-11-23 bundle took about 51 minutes
+   (`verification/6a-validation-run/README.md`). For anything over an hour,
+   start it through `scripts/vast/watch_run.py`
+   ([Watch a run unattended](development.md#watch-a-run-unattended)) so a
+   dropped connection or a worker failure does not end it. It prints a
+   spending ceiling first; show that figure to whoever is paying and get a yes.
+3. **v2 validation, Arm 1.** Inside the pinned runtime image, with the bundle
+   as input:
+   `python -m abacus_core.tuning run-v2-validation --inputs <bundle> --v1-freeze <v1-freeze.json> --expect <expect.json> --mase-reference <mase.json> --selection <selection.json> --freeze-out <freeze.json> --freeze-id <id> --device cuda --workers 4`.
+   `--device cuda` is the registered run. `--v1-freeze` is the v1 freeze whose
+   head and df floor each v2 cell inherits. `<selection.json>` and
+   `<freeze.json>` must not already exist; the command writes both and refuses
+   an existing path. Nothing in `scripts/vast/` runs this step for you yet
+   (see Known gaps). The current estimate is about 5 hours with 4 workers.
+4. **Copy the bundle and the freeze back, and keep the box up.**
+   `bash scripts/vast/session.sh fetch --run <run>` copies the outputs to
+   `vast-outputs/<run>/` and checks the file count and size. Do this after
+   every run.
+5. **v2 test, Arm 1.** Same box, new run name. Set `ABACUS_6A_FULL=1`,
+   `ABACUS_6A_PERIOD=test`, `ABACUS_6A_NETWORK=v2`, `ABACUS_6A_DEVICE=cuda`,
+   `ABACUS_6A_WORKERS=4`, `ABACUS_6A_ARMS=arm1`, and point `ABACUS_6A_FREEZE`,
+   `ABACUS_6A_EXPECT` and `ABACUS_6A_V1_FREEZE` at the freeze from step 3, its
+   expectation file, and the same v1 freeze, as paths the container can read.
+   Start it the same way as step 2. This notebook cell calls `run_v2_test`.
+   Repeat step 4.
+6. **v2 test, Arms 4 and 5.** Same box, another new run name, same freeze and
+   the same variables as step 5, with `ABACUS_6A_ARMS=arm4,arm5`. There is no
+   second search. Repeat step 4. Then stop. The decision is whether v1.1 or
+   v2.1 proceeds.
+7. **Watch a long run.** From your computer, `bash scripts/vast/session.sh costs`
+   shows spend against your caps. On the box,
+   `tail -f ~/abacus/outputs/<run>/notebook.log` shows the cell in progress and
+   `nvidia-smi` shows the GPU. The notebook run is done when `timing.json`
+   exists; check its exit code is 0 and that `gpu_util_mean` is not near zero.
+8. **Between runs, leave the box up.** Stopping hands the GPU to other renters,
+   and getting it back can take hours or never happen.
+9. **End of the day.** Make sure every run is copied back and checked, then
+   `bash scripts/vast/session.sh down --run <last-run> --destroy`. Run
+   `session.sh costs` once more and write down the total.
+
+### The v1 path
+
+The v1 Arm 1 search is a different command. It does not write the freeze.
+Inside the same pinned image:
+
+`python -m abacus_core.tuning run-validation --inputs <bundle> --device cuda --output <selection.json>`
+
+Then:
+
+`python -m abacus_core.tuning freeze --inputs <bundle> --selection <selection.json> --expect <expect.json> --mase-reference <mase.json> --benchmark-status <benchmarks.json> --freeze-id <id> --out <freeze.json>`
+
+Then, on your computer or the box, this must exit 0:
+
+`python -m abacus_core.tuning check-freeze <freeze.json> --expect <expect.json> --require-real`
+
+The v1 test is the same notebook execute as step 5, without
+`ABACUS_6A_NETWORK` and without `ABACUS_6A_V1_FREEZE`. `ABACUS_6A_ARMS=arm1`
+is Arm 1. `ABACUS_6A_ARMS=arm4,arm5` reads that v1 freeze. The 2026-11-23 v1
+search took about 3 hours on one RTX 5090.
+
+### v1.1 or v2.1, after the decision
+
+The decision picks one network. These commands are that network with
+`screen=power`. v1.1 is the v1 search. v2.1 is the v2 validation and test.
+Run one of them, in this order: validation Arm 1, then test Arm 1, then test
+Arms 4 and 5. Do not run both.
+
+Build the bundle with `ABACUS_6A_SCREEN=power` so it is a power-screen bundle.
+Validation still uses the fold's own rows. The test screen is 240 months.
+
+v1.1 validation, Arm 1:
+
+`python -m abacus_core.tuning run-validation --screen power --inputs <bundle> --device cuda --output <selection.json> --v1-freeze <v1-freeze.json> --expect <expect.json> --mase-reference <mase.json> --freeze-out <freeze.json> --freeze-id <id> --seconds-per-fit <seconds> --workers 4`
+
+v2.1 validation, Arm 1. Same files as the v2 command, plus the screen and the fit time:
+
+`python -m abacus_core.tuning run-v2-validation --screen power --inputs <bundle> --v1-freeze <v1-freeze.json> --expect <expect.json> --mase-reference <mase.json> --selection <selection.json> --freeze-out <freeze.json> --freeze-id <id> --device cuda --workers 4 --seconds-per-fit <seconds>`
+
+The test is the notebook execute from step 5, with `ABACUS_6A_SCREEN=power`.
+v1.1 does not set `ABACUS_6A_NETWORK`. v2.1 sets `ABACUS_6A_NETWORK=v2`.
+Both set `ABACUS_6A_V1_FREEZE`. `ABACUS_6A_ARMS=arm1` is test Arm 1.
+`ABACUS_6A_ARMS=arm4,arm5` is test Arms 4 and 5 from the same freeze.
+
+### Known gaps
+
+- **No script runs the validation command on the box.** `serve_notebook.py
+  --execute` runs the notebook only, with no network, so step 3 needs a
+  `docker run` of the pinned runtime image by hand, with the staged source
+  mounted read-only and an output directory mounted writable, the way
+  `serve_notebook.py` mounts them. A small helper that reuses
+  `serve_notebook.py`'s container settings would close this. The test steps
+  use `serve_notebook.py` and do not need that helper.
+
+### Afterwards
+
+- Send the team the total from `costs`, plus any GitHub Actions charges, so the
+  cost can be shared.
+- Do not put anything from `vast-outputs/` in a commit. Results stay outside
+  the repository.
+- If the results lead to a rerun, start from "Before you start the box" again
+  with a new run name.
 
 ## Keep out of Git
 

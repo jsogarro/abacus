@@ -10,8 +10,12 @@ them, the data-dependent manifests, origin geometry and scoring masks.
 ``run-validation`` loads a canonical input bundle, verifies it and runs the staged
 search over it, writing the per-cell selection with its trace.  It takes an
 explicit ``--device``: the registered validation run is CUDA-only (DU-008) and a
-default would let a CPU run produce a number that looks fine.  A command that
-cannot run refuses rather than printing a stand-in result.
+default would let a CPU run produce a number that looks fine.  ``run-v2-validation``
+is the DU-020 Arm 1 v2 search: it calls ``run_v2_validation`` and writes that
+selection and freeze.  The v2 test period is the notebook's 6a.EXE cell, which
+calls ``run_v2_test``; the validation bundle has no test folds and no Arm 4 or
+Arm 5 graphs.  A command that cannot run refuses rather than printing a stand-in
+result.
 
 Importing this module has no side effects: nothing is read, printed or fitted
 until ``main`` is called.  The registry and freeze modules are imported inside
@@ -30,7 +34,7 @@ from typing import TYPE_CHECKING
 from .protocol import SearchPlan, compute_fit_count, plan_readiness
 
 if TYPE_CHECKING:
-    from .freeze import ExpectedContext, FreezeVariant
+    from .freeze import ExpectedContext, FreezeVariant, MaseReference
 
 __all__: tuple[str, ...] = ("main", "build_parser")
 
@@ -39,9 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m abacus_core.tuning",
         description=(
-            "Inspect the approved hyperparameter search plan and registry, and verify a freeze "
-            "document against the approved context.  No command in this stage fits a model, "
-            "acquires data or reads a stored outcome."
+            "Inspect the approved hyperparameter search plan and registry, verify a freeze "
+            "document, and run the Arm 1 v2 validation search.  run-v2-validation fits that "
+            "search.  The other commands do not fit a model, acquire data or read a stored outcome."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -123,6 +127,107 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         required=True,
         help="where to write the selection and its trace, as JSON",
+    )
+    validation.add_argument(
+        "--screen",
+        choices=("original", "power"),
+        default="original",
+        help="original is the v1 search; power is v1.1 (DU-015) and writes a freeze",
+    )
+    validation.add_argument("--v1-freeze", metavar="PATH", help="the v1 freeze v1.1 inherits heads from")
+    validation.add_argument("--expect", metavar="PATH", help="the expectation file for a power-screen run")
+    validation.add_argument("--mase-reference", metavar="PATH", help="the MASE reference JSON for a power-screen run")
+    validation.add_argument("--freeze-out", metavar="PATH", help="where a power-screen run writes its freeze")
+    validation.add_argument("--freeze-id", metavar="ID", help="the power-screen freeze identifier")
+    validation.add_argument("--seconds-per-fit", type=float, help="budget seconds for one power-screen fit")
+    validation.add_argument("--workers", type=int, default=4, help="workers for a power-screen run (default 4)")
+    validation.add_argument(
+        "--allow-unregistered-device",
+        action="store_true",
+        help="allow a development power-screen run that is not the registered CUDA search",
+    )
+    v2_validation = commands.add_parser(
+        "run-v2-validation",
+        help="run the DU-020 Arm 1 v2 validation search and write its selection and freeze",
+        description=(
+            "Load a canonical input bundle, the v1 freeze that supplies each cell's head and "
+            "df floor, the expectation file and the MASE reference, then call run_v2_validation. "
+            "The registered run is CUDA, uses the 40 validation folds, and refuses an existing "
+            "selection or freeze path. This command does not run the test period. The test "
+            "period is the notebook 6a.EXE cell with ABACUS_6A_NETWORK=v2, which calls run_v2_test. "
+            "--screen power is v2.1: the same files, on a power-screen bundle, calling run_v21_validation. "
+            "The v2.1 test is that notebook cell with ABACUS_6A_SCREEN=power."
+        ),
+    )
+    v2_validation.add_argument(
+        "--screen",
+        choices=("original", "power"),
+        default="original",
+        help="original is the v2 search; power is v2.1 (DU-015)",
+    )
+    v2_validation.add_argument(
+        "--inputs", metavar="PATH", required=True, help="the canonical validation-input bundle",
+    )
+    v2_validation.add_argument(
+        "--v1-freeze",
+        metavar="PATH",
+        required=True,
+        help="the v1 freeze whose selected head and df floor each v2 cell inherits",
+    )
+    v2_validation.add_argument(
+        "--expect",
+        metavar="PATH",
+        required=True,
+        help="the expectation file; it must carry the data manifests for this bundle",
+    )
+    v2_validation.add_argument(
+        "--mase-reference",
+        metavar="PATH",
+        required=True,
+        help=(
+            "the MASE reference as JSON with reference_id, scale_rule, sample_start, "
+            "sample_end and digest"
+        ),
+    )
+    v2_validation.add_argument(
+        "--selection",
+        metavar="PATH",
+        required=True,
+        help="where to write the sealed v2 selection; the path must not already exist",
+    )
+    v2_validation.add_argument(
+        "--freeze-out",
+        metavar="PATH",
+        required=True,
+        help="where to write the v2 freeze; the path must not already exist",
+    )
+    v2_validation.add_argument(
+        "--freeze-id", metavar="ID", required=True, help="the v2 freeze record's identifier",
+    )
+    v2_validation.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        required=True,
+        help="the device to fit on; the registered run refuses anything but cuda",
+    )
+    v2_validation.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="spawned CUDA workers (default 4)",
+    )
+    v2_validation.add_argument(
+        "--seconds-per-fit",
+        type=float,
+        help="required for --screen power; the v2.1 budget uses this instead of a timed pilot",
+    )
+    v2_validation.add_argument(
+        "--allow-unregistered-device",
+        action="store_true",
+        help=(
+            "allow a development run that is not the registered CUDA search; "
+            "the selection is sealed as a development run"
+        ),
     )
     freeze = commands.add_parser(
         "freeze",
@@ -686,6 +791,203 @@ def _run_write_freeze_inputs_command(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _load_mase(path: str) -> MaseReference:
+    import json
+
+    from .freeze import FreezeViolation, MaseReference
+
+    reference = json.loads(Path(path).read_bytes())
+    if not isinstance(reference, dict):
+        raise FreezeViolation("the MASE reference must be a JSON object")
+    return MaseReference(
+        reference_id=str(reference["reference_id"]),
+        scale_rule=str(reference["scale_rule"]),
+        sample_start=str(reference["sample_start"]),
+        sample_end=str(reference["sample_end"]),
+        digest=str(reference["digest"]),
+    )
+
+
+def _run_v11_validation_command(arguments: argparse.Namespace) -> int:
+    """v1.1: the v1 search on the power screen. Writes the selection and the freeze."""
+    from ..experiment_contracts import ContractViolation
+    from .bundle import BundleError, load_bundle
+    from .freeze import FreezeViolation, load_frozen
+    from .power_launch import run_v11_validation
+    from .power_registry import SCREEN_POLICY, build_v11_registry
+    from .providers import canonical_provider
+    from .v2_registry import cell_settings_from_v1_cells
+
+    required = ("v1_freeze", "expect", "mase_reference", "freeze_out", "freeze_id", "seconds_per_fit")
+    missing = [name for name in required if getattr(arguments, name) is None]
+    if missing:
+        print("FAIL: --screen power needs " + ", ".join("--" + name.replace("_", "-") for name in missing))
+        return 1
+    try:
+        bundle = load_bundle(arguments.inputs)
+    except (BundleError, OSError) as error:
+        print(f"FAIL: the input bundle is unusable: {error}")
+        return 1
+    try:
+        mase = _load_mase(arguments.mase_reference)
+        v1 = load_frozen(arguments.v1_freeze)
+        settings = cell_settings_from_v1_cells(v1.cells)
+        registry = build_v11_registry({key: head for key, (head, _floor) in settings.items()})
+        expected = expected_context(
+            arguments.expect,
+            variant={"network": "v1", "screen": "power", "screen_policy": dict(SCREEN_POLICY)},
+            v1_freeze_path=arguments.v1_freeze,
+        )
+        print(f"bundle: {arguments.inputs}")
+        print("screen: power")
+        print(f"device: {arguments.device}")
+        print(f"workers: {arguments.workers}")
+        run_v11_validation(
+            canonical_provider(bundle.inputs),
+            registry,
+            seconds_per_fit=arguments.seconds_per_fit,
+            workers=arguments.workers,
+            device=arguments.device,
+            selection_path=arguments.output,
+            freeze_path=arguments.freeze_out,
+            freeze_id=arguments.freeze_id,
+            expected=expected,
+            mase_reference=mase,
+            bundle=bundle,
+            allow_unregistered_device=arguments.allow_unregistered_device,
+        )
+    except (
+        ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,
+    ) as error:
+        print(f"FAIL: {error}")
+        return 1
+    print(f"selection written to: {arguments.output}")
+    print(f"freeze written to: {arguments.freeze_out}")
+    return 0
+
+
+def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
+    """v2.1: the v2 search on the power screen. Writes the selection and the freeze."""
+    from ..experiment_contracts import ContractViolation
+    from .bundle import BundleError, load_bundle
+    from .freeze import FreezeViolation, load_frozen
+    from .power_launch import run_v21_validation
+    from .power_registry import SCREEN_POLICY, build_v21_registry
+    from .providers import canonical_provider
+    from .v2_registry import NETWORK_POLICY, cell_settings_from_v1_cells
+
+    if arguments.seconds_per_fit is None:
+        print("FAIL: --screen power needs --seconds-per-fit")
+        return 1
+    try:
+        bundle = load_bundle(arguments.inputs)
+    except (BundleError, OSError) as error:
+        print(f"FAIL: the input bundle is unusable: {error}")
+        return 1
+    try:
+        mase = _load_mase(arguments.mase_reference)
+        v1 = load_frozen(arguments.v1_freeze)
+        settings = cell_settings_from_v1_cells(v1.cells)
+        registry = build_v21_registry(settings)
+        expected = expected_context(
+            arguments.expect,
+            variant={
+                "network": "v2",
+                "network_policy": dict(NETWORK_POLICY),
+                "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            },
+            v1_freeze_path=arguments.v1_freeze,
+        )
+        print(f"bundle: {arguments.inputs}")
+        print("screen: power")
+        print(f"device: {arguments.device}")
+        print(f"workers: {arguments.workers}")
+        run_v21_validation(
+            canonical_provider(bundle.inputs),
+            registry,
+            seconds_per_fit=arguments.seconds_per_fit,
+            workers=arguments.workers,
+            device=arguments.device,
+            selection_path=arguments.selection,
+            freeze_path=arguments.freeze_out,
+            freeze_id=arguments.freeze_id,
+            expected=expected,
+            mase_reference=mase,
+            bundle=bundle,
+            allow_unregistered_device=arguments.allow_unregistered_device,
+        )
+    except (
+        ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,
+    ) as error:
+        print(f"FAIL: {error}")
+        return 1
+    print(f"selection written to: {arguments.selection}")
+    print(f"freeze written to: {arguments.freeze_out}")
+    return 0
+
+
+def _run_v2_validation_command(arguments: argparse.Namespace) -> int:
+    """Run the Arm 1 v2 validation search and write its selection and freeze.
+
+    The bundle, the v1 freeze, the expectation file and the MASE reference are
+    the caller's. ``run_v2_validation`` refuses a CPU device, a short fold set,
+    a changed pre-registration, and an existing selection or freeze path unless
+    ``--allow-unregistered-device`` marks a development run. ``--screen power``
+    calls ``run_v21_validation`` instead. This does not fit the test period.
+    """
+    from ..experiment_contracts import ContractViolation
+    from .bundle import BundleError, load_bundle
+    from .freeze import FreezeViolation, load_frozen
+    from .v2_launch import run_v2_validation
+    from .v2_registry import NETWORK_POLICY, build_v2_registry, cell_settings_from_v1_cells
+
+    if arguments.screen == "power":
+        return _run_v21_validation_command(arguments)
+    if arguments.seconds_per_fit is not None:
+        print("FAIL: --seconds-per-fit is only used with --screen power")
+        return 1
+    try:
+        bundle = load_bundle(arguments.inputs)
+    except (BundleError, OSError) as error:
+        print(f"FAIL: the input bundle is unusable: {error}")
+        return 1
+    try:
+        mase = _load_mase(arguments.mase_reference)
+        v1 = load_frozen(arguments.v1_freeze)
+        registry = build_v2_registry(cell_settings_from_v1_cells(v1.cells))
+        expected = expected_context(
+            arguments.expect,
+            variant={"network": "v2", "network_policy": dict(NETWORK_POLICY)},
+            v1_freeze_path=arguments.v1_freeze,
+        )
+        print(f"bundle: {arguments.inputs}")
+        print(f"v1 freeze: {arguments.v1_freeze}")
+        print(f"device: {arguments.device}")
+        print(f"workers: {arguments.workers}")
+        selection = run_v2_validation(
+            registry,
+            selection_path=arguments.selection,
+            freeze_path=arguments.freeze_out,
+            freeze_id=arguments.freeze_id,
+            bundle=bundle,
+            expected=expected,
+            mase_reference=mase,
+            workers=arguments.workers,
+            device=arguments.device,
+            allow_unregistered_device=arguments.allow_unregistered_device,
+        )
+    except (
+        ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,
+    ) as error:
+        print(f"FAIL: {error}")
+        return 1
+    print(f"selection written to: {arguments.selection}")
+    print(f"freeze written to: {arguments.freeze_out}")
+    print(f"development run: {'yes' if selection.development_run else 'no'}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
@@ -698,7 +1000,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.path, arguments.expect, arguments.require_real, arguments.inputs
         )
     if arguments.command == "run-validation":
+        if arguments.screen == "power":
+            return _run_v11_validation_command(arguments)
+        unused = [
+            name for name in ("v1_freeze", "expect", "mase_reference", "freeze_out", "freeze_id", "seconds_per_fit")
+            if getattr(arguments, name) is not None
+        ]
+        if unused or arguments.allow_unregistered_device:
+            print("FAIL: those options belong to --screen power")
+            return 1
         return _run_validation_command(arguments.inputs, arguments.device, arguments.output)
+    if arguments.command == "run-v2-validation":
+        return _run_v2_validation_command(arguments)
     if arguments.command == "freeze":
         return _run_freeze_command(
             arguments.inputs,

@@ -5072,34 +5072,46 @@ if t6p_out:
         )
         for h, fold_id in t6p_keys
     }
+    t6p_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    if t6p_screen not in ("original", "power"):
+        raise ValueError(f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6p_screen!r}")
     t6p_clock = time.perf_counter()
-    # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
-    # samples, so those keys are discovered and added before the read-only cache is used.
-    t6p_found = parallel_map(
-        lambda key: fixedb_keys_for(t6p_pairs[key], t6p_definitions),
-        t6p_keys, GRAPH_WORKERS,
-    )
-    t6p_refs = build_fixedb_refs(set().union(*t6p_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
-    t6p_built = parallel_map(                                  # one worker per (horizon, fold): three floors share one raw-pair cache
-        lambda key: build_graphs_for_floors(t6p_pairs[key], t6p_definitions, ref_cache=t6p_refs),
-        t6p_keys, GRAPH_WORKERS,
-    )
-    t6p_records = tuple(record for group in t6p_built for record in group)
+    if t6p_screen == "power":
+        from abacus_core.tuning.power_screen import build_power_graph
+        t6p_records = tuple(
+            build_power_graph(t6p_pairs[key], t6p_definitions, floor=floor)
+            for key in t6p_keys for floor in DF_FLOORS
+        )
+    else:
+        # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
+        # samples, so those keys are discovered and added before the read-only cache is used.
+        t6p_found = parallel_map(
+            lambda key: fixedb_keys_for(t6p_pairs[key], t6p_definitions),
+            t6p_keys, GRAPH_WORKERS,
+        )
+        t6p_refs = build_fixedb_refs(set().union(*t6p_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
+        t6p_built = parallel_map(                              # one worker per (horizon, fold): three floors share one raw-pair cache
+            lambda key: build_graphs_for_floors(t6p_pairs[key], t6p_definitions, ref_cache=t6p_refs),
+            t6p_keys, GRAPH_WORKERS,
+        )
+        t6p_records = tuple(record for group in t6p_built for record in group)
     assert len(t6p_records) == len(DF_FLOORS) * len(t6p_keys)
     t6p_graphs = {(r.horizon, r.fold_id, r.floor): fold_graph_from_record(r, t312_nodes) for r in t6p_records}
     assert len(t6p_graphs) == len(t6p_records)
     print("6a.PREGATE2 graphs:", len(t6p_graphs), "in", round(time.perf_counter() - t6p_clock), "s", flush=True)
 
-    # Floor 30 is the graph the notebook already built, so it has to agree edge for edge (D-087).
-    t6p_by_key = {(r.horizon, r.fold_id, r.floor): r for r in t6p_records}
-    for t6p_fold_id, t6p_h in sorted(FINAL_EDGES):
-        if (t6p_h, t6p_fold_id) not in t6p_pairs:
-            continue
-        assert same_edges(
-            FINAL_EDGES[(t6p_fold_id, t6p_h)][0].edges,
-            t6p_by_key[(t6p_h, t6p_fold_id, DF_FLOOR)].final_edges,
-        ), (t6p_h, t6p_fold_id)
-    print("6a.PREGATE2 floor", DF_FLOOR, "parity against FINAL_EDGES holds on", len(t6p_pairs), "folds")
+    # Floor 30 is the graph the notebook already built, so the original screen has to agree
+    # edge for edge (D-087). The power screen is a different graph and is not that check.
+    if t6p_screen == "original":
+        t6p_by_key = {(r.horizon, r.fold_id, r.floor): r for r in t6p_records}
+        for t6p_fold_id, t6p_h in sorted(FINAL_EDGES):
+            if (t6p_h, t6p_fold_id) not in t6p_pairs:
+                continue
+            assert same_edges(
+                FINAL_EDGES[(t6p_fold_id, t6p_h)][0].edges,
+                t6p_by_key[(t6p_h, t6p_fold_id, DF_FLOOR)].final_edges,
+            ), (t6p_h, t6p_fold_id)
+        print("6a.PREGATE2 floor", DF_FLOOR, "parity against FINAL_EDGES holds on", len(t6p_pairs), "folds")
 
     t6p_needed = sorted({
         p for h, fold_id in t6p_keys
@@ -5128,7 +5140,7 @@ if t6p_out:
     )
     t6p_digest = write_bundle(
         t6p_inputs, t6p_records, t6p_out, code_commit=t6p_commit, project_root=PROJECT_ROOT,
-        environment=environment_record(),
+        environment=environment_record(), screen=t6p_screen,
     )
     t6p_loaded = load_bundle(t6p_out)                           # read it back now, not after the run
     assert t6p_loaded.manifest.content_digest == t6p_digest
@@ -5179,13 +5191,45 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     # DU-008 and Amendment 4 make the registered run CUDA-only, so the default is the
     # registered path: a development run on CPU has to ask for it by name.
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cuda")
+    T6A_SCREEN = os.environ.get("ABACUS_6A_SCREEN", "original")
+    T6A_NETWORK = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if T6A_SCREEN not in ("original", "power"):
+        raise ValueError(f"ABACUS_6A_SCREEN must be 'original' or 'power', not {T6A_SCREEN!r}")
+    if T6A_NETWORK not in ("v1", "v2"):
+        raise ValueError(f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {T6A_NETWORK!r}")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
         cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a spawned worker
     if T6A_PERIOD == "test":                                          # PR-3.12: no test fit without a verified freeze
         if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
             raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
-        t6a_freeze, t6a_expected = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
-        t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES, arms=T6A_ARMS)
+        if T6A_SCREEN == "power" or T6A_NETWORK == "v2":
+            if "ABACUS_6A_V1_FREEZE" not in os.environ:
+                raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        if T6A_SCREEN == "power":
+            from abacus_core.tuning.cli import expected_context
+            from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6a_variant = {"network": T6A_NETWORK, "screen": "power", "screen_policy": dict(SCREEN_POLICY)}
+            if T6A_NETWORK == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6a_variant["network_policy"] = dict(NETWORK_POLICY)
+            t6a_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+            t6a_expected = expected_context(
+                os.environ["ABACUS_6A_EXPECT"], variant=t6a_variant,
+                v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+            )
+            require_frozen(t6a_freeze, t6a_expected)
+            require_test_graph_access(t6a_freeze, t6a_expected)
+            t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES, arms=T6A_ARMS)
+        elif T6A_NETWORK == "v2":
+            from abacus_core.tuning.v2_launch import authorize_v2_test
+            t6a_freeze, t6a_expected, t6a_full_specs = authorize_v2_test(
+                os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
+                cases=T6A_CASES, arms=T6A_ARMS, v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+            )
+        else:
+            t6a_freeze, t6a_expected = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+            t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES, arms=T6A_ARMS)
     elif T6A_PERIOD == "validation":
         if t6a_validation_matrix is None:
             raise RuntimeError("validation folds are unavailable until #201 provides the quarterly geometry")
@@ -5270,7 +5314,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                     )
     t6a_admissible = candidate_pairs(t312_nodes, t312_overlap)[0]     # the one D-033 family; the rewire never enumerates another
     t6a_controls = tuple(arm for arm in T6A_ARMS if arm != "arm1")
-    if t6a_controls:                                                  # the pre-fit hard stop: no control fit before this passes
+    if t6a_controls and T6A_SCREEN != "power":                       # the pre-fit hard stop: no control fit before this passes
         t6a_handoff = resolve_arm1_handoff(require_digest=True)        # ABACUS_6A_ARM1_DIGEST, or the argument; no default
         if t6a_handoff.digest is None:                                # require_digest=True already refuses this
             raise RuntimeError("STOP-6A-EXE: resolve_arm1_handoff returned no digest path")
@@ -5287,7 +5331,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                                  control_device_class=controls.worker_device_class(T6A_DEVICE))
     t6a_control_graphs = {}
     t6a_rewire_report = []
-    if t6a_controls:
+    if t6a_controls and T6A_SCREEN != "power":
         def t6a_arm1_source(h, fold_id, floor):
             if floor == DF_FLOOR:
                 entry = EDGE_CACHE[(fold_id, h)]
@@ -5353,19 +5397,20 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     t6a_clock["frames"] = time.perf_counter()
     print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_clock["frames"] - t6a_clock["start"]), "s", flush=True)
 
-    def t6a_inputs_for(key, floor, head):
+    def t6a_inputs_for(key, floor, head, edge_index=None, edge_type=None):
         h, fold_id, arm = key
         fold = t312_folds[h][fold_id]
         scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
         panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
                   for p in (*fold.train_positions, *fold.test_positions)}
-        if arm in ("arm4", "arm5"):
-            graph = t6a_control_graphs[(h, fold_id, floor, arm)]
-        elif floor == DF_FLOOR:
-            graph = EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))]
-        else:
-            graph = t6a_graph_at[(h, fold_id, floor)]
-        edge_index, edge_type = graph.edge_index, graph.edge_type
+        if edge_index is None:
+            if arm in ("arm4", "arm5"):
+                graph = t6a_control_graphs[(h, fold_id, floor, arm)]
+            elif floor == DF_FLOOR:
+                graph = EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))]
+            else:
+                graph = t6a_graph_at[(h, fold_id, floor)]
+            edge_index, edge_type = graph.edge_index, graph.edge_type
         return build_joint_fold_inputs_from_histories(
             fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, edge_index, edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
@@ -5396,23 +5441,115 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
 
     try:
         with cuda_determinism(T6A_DEVICE):                            # cuBLAS, TF32 and cuDNN settings, set before the workers start
-            t6a_by_spec = {}
-            for t6a_batch in batches_for_shared_inputs(t6a_full_specs):
-                t6a_floor = t6a_batch[0].df_floor
-                t6a_head = (t6a_batch[0].short_lag_count, t6a_batch[0].volatility_window)
+            if T6A_SCREEN == "power" and T6A_PERIOD == "test":
+                from abacus_core.tuning.power_launch import run_v11_test, run_v21_test
+                from abacus_core.tuning.power_screen import build_power_graph, power_screen_fold, power_screen_n_obs
+                t6a_power_definitions = load_graph_definitions()
+                t6a_power_graphs = {}
+                t6a_power_reports = []
 
-                def t6a_batch_inputs(key, floor=t6a_floor, head=t6a_head):
-                    return t6a_inputs_for(key, floor, head)
+                def t6a_screen_inputs(horizon, fold_id):
+                    screen_fold = power_screen_fold(t312_folds[horizon][fold_id])
+                    return PairFamilyInputs(
+                        changes=t312_d_by_fold[fold_id], standardized=t312_z_by_fold[fold_id],
+                        fold=screen_fold, horizon=horizon, nodes=tuple(t312_nodes),
+                        overlap_pairs=tuple(t312_overlap), cpi_id=CPI_NODE,
+                    )
 
-                if T6A_PERIOD == "test":
-                    t6a_piece = run_frozen_matrix(t6a_batch, t6a_batch_inputs, t6a_freeze, t6a_expected,
-                                                 on_result=t6a_progress, workers=T6A_WORKERS, device=T6A_DEVICE)
-                else:
-                    t6a_piece = run_matrix(t6a_batch, t6a_batch_inputs, on_result=t6a_progress, workers=T6A_WORKERS,
-                                          device=T6A_DEVICE)
-                for t6a_result in t6a_piece:
-                    t6a_by_spec[t6a_result.spec] = t6a_result
-            t6a_full = tuple(t6a_by_spec[t6a_spec] for t6a_spec in t6a_full_specs)
+                def t6a_build_power_graph(horizon, fold_id, floor):
+                    graph = build_power_graph(
+                        t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=floor,
+                    )
+                    t6a_power_graphs[(horizon, fold_id, floor)] = graph
+                    return graph
+
+                t6a_n_obs = {
+                    (horizon, fold_id): power_screen_n_obs(
+                        t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=DF_FLOOR,
+                    )
+                    for horizon, fold_id in t6a_folds
+                }
+
+                def t6a_relation_set(record, pairs, horizon):
+                    screen_fold = power_screen_fold(t312_folds[horizon][record.fold_id])
+                    return EdgeSet(
+                        fold=screen_fold, edges=tuple(pairs), estimator=record.estimator, arm="arm1",
+                        lag_order=record.lag_order, estimation_start=screen_fold.train_start,
+                        estimation_end=last_label_eligible_origin(screen_fold, horizon), horizon=horizon,
+                        excluded_pairs=frozenset(tuple(pair) for pair in t312_overlap),
+                    )
+
+                def t6a_power_inputs(spec):
+                    record = t6a_power_graphs[(spec.horizon, spec.fold_id, spec.df_floor)]
+                    arm1_index = fold_graph_from_record(record, t312_nodes)
+                    if spec.arm == "arm1":
+                        edge_index, edge_type = arm1_index.edge_index, arm1_index.edge_type
+                    elif spec.arm == "arm5":
+                        built = controls.control_graph(
+                            "arm5", node_ids=t312_nodes, horizon=spec.horizon,
+                            fold_id=spec.fold_id, floor=spec.df_floor,
+                        )
+                        edge_index, edge_type = built.edge_index.edge_index, built.edge_index.edge_type
+                        t6a_power_reports.append(built.report)
+                    else:
+                        built = controls.control_graph(
+                            "arm4", node_ids=t312_nodes, horizon=spec.horizon, fold_id=spec.fold_id,
+                            floor=spec.df_floor, source=t6a_relation_set(record, record.relation_0, spec.horizon),
+                            source_edge_index=arm1_index, source_fallback=bool(record.fallback),
+                            admissible=t6a_admissible,
+                            relation_sources={
+                                0: t6a_relation_set(record, record.relation_0, spec.horizon),
+                                1: t6a_relation_set(record, record.relation_1, spec.horizon),
+                            },
+                        )
+                        edge_index, edge_type = built.edge_index.edge_index, built.edge_index.edge_type
+                        t6a_power_reports.append(built.report)
+                    return t6a_inputs_for(
+                        (spec.horizon, spec.fold_id, spec.arm), spec.df_floor,
+                        (spec.short_lag_count, spec.volatility_window),
+                        edge_index=edge_index, edge_type=edge_type,
+                    )
+
+                t6a_launch = run_v21_test if T6A_NETWORK == "v2" else run_v11_test
+                t6a_full = t6a_launch(
+                    os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
+                    lambda key: None, cases=T6A_CASES, arms=T6A_ARMS, workers=T6A_WORKERS,
+                    device=T6A_DEVICE, v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+                    output_root=t6a_out, screen_n_obs=t6a_n_obs, build_test_graph=t6a_build_power_graph,
+                    inputs_for_spec=t6a_power_inputs, on_result=t6a_progress,
+                )
+                if t6a_power_reports:
+                    controls.write_rewire_report(
+                        t6a_out / "rewire_report.json", t6a_power_reports,
+                        freeze_digest=t6a_freeze_digest, period=T6A_PERIOD,
+                        arms=t6a_controls, node_ids=t312_nodes,
+                    )
+            elif T6A_NETWORK == "v2" and T6A_PERIOD == "test":
+                from abacus_core.tuning.v2_launch import run_v2_test
+                t6a_full = run_v2_test(
+                    os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
+                    t6a_inputs_for, cases=T6A_CASES, arms=T6A_ARMS, workers=T6A_WORKERS,
+                    device=T6A_DEVICE, v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+                    on_result=t6a_progress,
+                )
+            else:
+                t6a_by_spec = {}
+                for t6a_batch in batches_for_shared_inputs(t6a_full_specs):
+                    t6a_floor = t6a_batch[0].df_floor
+                    t6a_head = (t6a_batch[0].short_lag_count, t6a_batch[0].volatility_window)
+
+                    def t6a_batch_inputs(key, floor=t6a_floor, head=t6a_head):
+                        return t6a_inputs_for(key, floor, head)
+
+                    if T6A_PERIOD == "test":
+                        t6a_piece = run_frozen_matrix(t6a_batch, t6a_batch_inputs, t6a_freeze, t6a_expected,
+                                                     on_result=t6a_progress, workers=T6A_WORKERS, device=T6A_DEVICE)
+                    else:
+                        t6a_piece = run_matrix(t6a_batch, t6a_batch_inputs, on_result=t6a_progress, workers=T6A_WORKERS,
+                                              device=T6A_DEVICE)
+                    for t6a_result in t6a_piece:
+                        t6a_by_spec[t6a_result.spec] = t6a_result
+                t6a_full = tuple(t6a_by_spec[t6a_spec] for t6a_spec in t6a_full_specs)
     finally:                                                          # a failed run must not leave the kernel pinned
         torch.use_deterministic_algorithms(t6a_deterministic)
         torch.set_num_threads(t6a_threads)
@@ -5453,8 +5590,15 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
         t6a_panel_dirs = {}
-        for t6a_arm in T6A_ARMS:                                      # one panel per arm; Arm 1 keeps the name `stgnn`
-            t6a_panel_name = "stgnn" if t6a_arm == "arm1" else f"stgnn-{t6a_arm}"
+        for t6a_arm in T6A_ARMS:                                      # one panel per arm
+            if T6A_SCREEN == "power" and T6A_PERIOD == "test":
+                from abacus_core.model.artefacts import panel_model_id
+                t6a_panel_name = panel_model_id(T6A_NETWORK, t6a_arm, "power")
+            elif T6A_NETWORK == "v2" and T6A_PERIOD == "test":
+                from abacus_core.model.artefacts import panel_model_id
+                t6a_panel_name = panel_model_id("v2", t6a_arm)
+            else:
+                t6a_panel_name = "stgnn" if t6a_arm == "arm1" else f"stgnn-{t6a_arm}"
             t6a_panel = pd.concat([panel_from_ensemble(
                 [e for e in t6a_full_ensemble if (e.horizon, e.case) == t6a_key and e.arm == t6a_arm],
                 cpi_pi_target_frames, model_id=t6a_panel_name, config_id=t6a_config_id)
@@ -5477,13 +5621,17 @@ else:
 # In[ ]:
 
 
-# Arm 1 v2 validation (DU-020). Supply explicit inputs in a setup cell before opting in.
+# Arm 1 v2 validation only (DU-020). This cell does not call run_v2_test or write_v2_panels.
+# The test period is 6a.EXE: ABACUS_6A_NETWORK=v2 calls run_v2_test, and the panels use
+# panel_model_id (stgnn-v2, stgnn-v2-arm4, stgnn-v2-arm5). Headless validation is
+# `python -m abacus_core.tuning run-v2-validation`. A test execute sets ABACUS_6A_FULL=1,
+# so this cell stays off and does not start the search. Supply the setup-cell globals first.
 import os
 
 from abacus_core.tuning.v2_launch import run_v2_validation
 from abacus_core.tuning.v2_registry import build_v2_registry
 
-if os.environ.get("ABACUS_6A_NETWORK") == "v2":
+if os.environ.get("ABACUS_6A_NETWORK") == "v2" and os.environ.get("ABACUS_6A_FULL") != "1":
     if "v2_cell_settings" not in globals() or "v2_validation_options" not in globals():
         raise RuntimeError(
             "Set v2_cell_settings and v2_validation_options in a setup cell before enabling v2; "
