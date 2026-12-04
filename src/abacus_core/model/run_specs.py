@@ -17,9 +17,12 @@ from abacus_core.model.ar_skip import MAX_SD_WINDOW, MAX_SHORT_LAGS, MIN_SD_WIND
 from abacus_core.model.fold_fit import (   # tuning's approved values, so a spec can only be one tuning can select
     APPROVED_DF_FLOORS, APPROVED_DROPOUTS, APPROVED_EPOCHS, APPROVED_HEADS, APPROVED_LAMBDAS, APPROVED_LEARNING_RATES,
     APPROVED_WIDTHS,
+    V2_APPROVED_DROPOUTS, V2_APPROVED_EPOCHS, V2_APPROVED_LAGS, V2_APPROVED_LEARNING_RATES,
+    V2_APPROVED_RGAT_LAYERS, V2_APPROVED_WEIGHT_DECAYS, V2_APPROVED_WIDTHS,
 )
+from abacus_core.model.rgat import RGAT_LAYERS
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH
-from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE
+from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE, WEIGHT_DECAY
 from abacus_core.seeding import SEEDS
 from abacus_core.timing import FoldWindow
 
@@ -48,6 +51,10 @@ class RunSpec:
     short_lag_count: int = N_SHORT_LAGS     # the AR head (DU-005); the fold inputs must match
     volatility_window: int = SD_WINDOW
     df_floor: int = DF_FLOOR                # the floor the fold's graph was screened at
+    network: str = "v1"
+    lags: int | None = None
+    weight_decay: float = WEIGHT_DECAY
+    rgat_layers: int = RGAT_LAYERS
 
     def __post_init__(self) -> None:
         if self.case not in CASES:
@@ -60,14 +67,38 @@ class RunSpec:
             raise ValueError("fold_id must be a non-negative integer")
         if type(self.seed) is not int or not 0 <= self.seed <= 2**32 - 1:
             raise ValueError("seed must be an integer in 0..2**32-1")
-        if type(self.hidden) is not int or self.hidden not in APPROVED_WIDTHS:
-            raise ValueError(f"hidden must be an approved width {sorted(APPROVED_WIDTHS)}")
-        if not isinstance(self.lr, float) or self.lr not in APPROVED_LEARNING_RATES:
-            raise ValueError(f"lr must be an approved learning rate {sorted(APPROVED_LEARNING_RATES)}")
-        if type(self.epochs) is not int or self.epochs not in APPROVED_EPOCHS:
-            raise ValueError(f"epochs must be an approved budget {sorted(APPROVED_EPOCHS)}")
-        if not isinstance(self.dropout, float) or self.dropout not in APPROVED_DROPOUTS:
-            raise ValueError(f"dropout must be an approved dropout {sorted(APPROVED_DROPOUTS)}")
+        if self.network == "v1":
+            if type(self.hidden) is not int or self.hidden not in APPROVED_WIDTHS:
+                raise ValueError(f"hidden must be an approved width {sorted(APPROVED_WIDTHS)}")
+            if not isinstance(self.lr, float) or self.lr not in APPROVED_LEARNING_RATES:
+                raise ValueError(f"lr must be an approved learning rate {sorted(APPROVED_LEARNING_RATES)}")
+            if type(self.epochs) is not int or self.epochs not in APPROVED_EPOCHS:
+                raise ValueError(f"epochs must be an approved budget {sorted(APPROVED_EPOCHS)}")
+            if not isinstance(self.dropout, float) or self.dropout not in APPROVED_DROPOUTS:
+                raise ValueError(f"dropout must be an approved dropout {sorted(APPROVED_DROPOUTS)}")
+            if self.lags is not None:
+                raise ValueError("v1 lags must be None")
+            if type(self.weight_decay) is not float or self.weight_decay != WEIGHT_DECAY:
+                raise ValueError("v1 weight_decay must be 0.1")
+            if type(self.rgat_layers) is not int or self.rgat_layers != RGAT_LAYERS:
+                raise ValueError("v1 rgat_layers must be 2")
+        elif self.network == "v2":
+            if type(self.hidden) is not int or self.hidden not in V2_APPROVED_WIDTHS:
+                raise ValueError(f"v2 hidden must be an approved width {sorted(V2_APPROVED_WIDTHS)}")
+            if not isinstance(self.lr, float) or self.lr not in V2_APPROVED_LEARNING_RATES:
+                raise ValueError(f"v2 lr must be an approved learning rate {sorted(V2_APPROVED_LEARNING_RATES)}")
+            if type(self.epochs) is not int or self.epochs not in V2_APPROVED_EPOCHS:
+                raise ValueError(f"v2 epochs must be an approved budget {sorted(V2_APPROVED_EPOCHS)}")
+            if not isinstance(self.dropout, float) or self.dropout not in V2_APPROVED_DROPOUTS:
+                raise ValueError(f"v2 dropout must be an approved dropout {sorted(V2_APPROVED_DROPOUTS)}")
+            if type(self.lags) is not int or self.lags not in V2_APPROVED_LAGS:
+                raise ValueError(f"v2 lags must be one of {sorted(V2_APPROVED_LAGS)}")
+            if type(self.weight_decay) is not float or self.weight_decay not in V2_APPROVED_WEIGHT_DECAYS:
+                raise ValueError(f"v2 weight_decay must be one of {sorted(V2_APPROVED_WEIGHT_DECAYS)}")
+            if type(self.rgat_layers) is not int or self.rgat_layers not in V2_APPROVED_RGAT_LAYERS:
+                raise ValueError(f"v2 rgat_layers must be one of {sorted(V2_APPROVED_RGAT_LAYERS)}")
+        else:
+            raise ValueError("network must be 'v1' or 'v2'")
         if not math.isfinite(self.lam) or (self.lam != 0 if self.case == "cpi_only" else self.lam <= 0):
             raise ValueError("cpi_only needs lam = 0 and forecast_all needs a finite lam > 0 (PR-12.1)")
         if not isinstance(self.lam, float) or self.lam not in APPROVED_LAMBDAS:
@@ -82,10 +113,21 @@ class RunSpec:
             raise ValueError(f"df_floor must be one of {DF_FLOORS}")
 
     @property
-    def hyperparameters(self) -> dict[str, float | int]:
-        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam, "epochs": self.epochs,
-                "short_lag_count": self.short_lag_count, "volatility_window": self.volatility_window,
-                "df_floor": self.df_floor}
+    def hyperparameters(self) -> dict[str, float | int | str]:
+        payload: dict[str, float | int | str] = {
+            "lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam, "epochs": self.epochs,
+            "short_lag_count": self.short_lag_count, "volatility_window": self.volatility_window,
+            "df_floor": self.df_floor,
+        }
+        if self.network != "v1":
+            lags = self.lags
+            if type(lags) is not int:
+                raise ValueError("v2 lags must be an integer")
+            payload["network"] = self.network
+            payload["lags"] = lags
+            payload["weight_decay"] = self.weight_decay
+            payload["rgat_layers"] = self.rgat_layers
+        return payload
 
 
 def enumerate_runs(
@@ -103,13 +145,18 @@ def enumerate_runs(
     short_lag_count: int = N_SHORT_LAGS,
     volatility_window: int = SD_WINDOW,
     df_floor: int = DF_FLOOR,
+    network: str = "v1",
+    lags: int | None = None,
+    weight_decay: float = WEIGHT_DECAY,
+    rgat_layers: int = RGAT_LAYERS,
 ) -> tuple[RunSpec, ...]:
     """Every (case, arm, horizon, fold, seed), sorted; cpi_only always carries λ = 0."""
     folds = tuple(fold_ids)
     runs = sorted(
         RunSpec(horizon=h, fold_id=f, case=c, arm=a, seed=s, lam=0.0 if c == "cpi_only" else lam,
                 lr=lr, hidden=hidden, dropout=dropout, epochs=epochs, short_lag_count=short_lag_count,
-                volatility_window=volatility_window, df_floor=df_floor)
+                volatility_window=volatility_window, df_floor=df_floor,
+                network=network, lags=lags, weight_decay=weight_decay, rgat_layers=rgat_layers)
         for h in horizons for f in folds for c in cases for a in arms for s in seeds
     )
     if len(set(runs)) != len(runs):

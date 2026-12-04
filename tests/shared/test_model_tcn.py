@@ -5,7 +5,7 @@ import torch
 
 from abacus_core.model.tcn import (
     DILATIONS_BY_HORIZON, HIDDEN_WIDTH, KERNEL_SIZE, RECEPTIVE_FIELD_BAND, RECEPTIVE_FIELD_CAP,
-    CausalTCN, dilations_for_horizon, receptive_field,
+    CausalTCN, LagLinearEncoder, dilations_for_horizon, receptive_field,
 )
 
 
@@ -93,6 +93,33 @@ class ShapeTests(unittest.TestCase):
     def test_rejects_wrong_rank(self):
         with self.assertRaises(ValueError):
             CausalTCN(in_features=6, horizon=1)(torch.randn(4, 15, 6))
+
+
+class LagLinearEncoderTests(unittest.TestCase):
+    def test_output_shape_matches_the_tcn_layout(self):
+        torch.manual_seed(0)
+        x = torch.randn(2, 8, 5, 6)
+        out = LagLinearEncoder(6, 4, lags=3)(x)
+        self.assertEqual(tuple(out.shape), (2, 8, 5, 4))
+
+    def test_origin_step_reads_only_the_last_lags_months(self):
+        torch.manual_seed(0)
+        lags, time = 3, 8
+        encoder = LagLinearEncoder(2, 5, lags=lags).eval()
+        x = torch.randn(1, time, 4, 2)
+        with torch.no_grad():
+            origin = encoder(x)[:, -1]
+            earlier = x.clone()
+            earlier[:, : time - lags] += 10.0
+            self.assertTrue(torch.equal(encoder(earlier)[:, -1], origin))
+            at_lag = x.clone()
+            at_lag[:, time - lags] += 10.0
+            self.assertFalse(torch.equal(encoder(at_lag)[:, -1], origin))
+
+    def test_rejects_bad_lags(self):
+        for lags in (0, -1, 1.0, True):
+            with self.subTest(lags=lags), self.assertRaises(ValueError):
+                LagLinearEncoder(2, 4, lags=lags)
 
 
 if __name__ == "__main__":

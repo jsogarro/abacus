@@ -1,0 +1,431 @@
+{
+  "experiment": "Amendment A Wave E: conditional exploratory remedies (E1, E3) on frozen A-prime folds",
+  "canonical_publication": true,
+  "status": "complete",
+  "started_utc": "2026-11-29T06:47:12Z",
+  "finished_utc": "2026-11-29T06:58:17Z",
+  "interrupted_utc": null,
+  "error": null,
+  "elapsed_seconds_total": 665.0,
+  "completed_runs": 20,
+  "expected_runs": 20,
+  "checkpoint_generation": 20,
+  "checkpoint_files": {
+    "remedies_csv": "remedies.csv",
+    "e_predictions_npz": "e-predictions.npz"
+  },
+  "current_run": null,
+  "branch": "diag/d066-leakdown",
+  "base_commit": "e8aa03c27caff8c9c03e726cd6366f0bf5dc9820",
+  "head_commit": "e8aa03c27caff8c9c03e726cd6366f0bf5dc9820",
+  "code_commit": "uncommitted working tree on e8aa03c27caff8c9c03e726cd6366f0bf5dc9820",
+  "plan_file": "/plan/amendment-plan.md",
+  "plan_sha256": "f929d53e178599a2f50f1de31643824de24142c4650e8fa5d1bfed32929f94b1",
+  "approved_receipt_sha256": "8a0b86bb3e5777835b3b2d14128d798e89075b174384a5863461a95c53de2cd9",
+  "remedies_script_sha256": "3deb285aa59d3f01f03c51431700bb7bda24ec42fc7dcaadf108f4c1bb5a5b35",
+  "synthetic_script_sha256": "ef553e419331ee1f28294a1d63ffea6d6932c71cfa55c85161dcffc50435877b",
+  "paired_helper_sha256": "59a7dd75c5bbd4bd7f718e7726f232ae8e78136d3a16cf1bb047340be98c2687",
+  "bc_helper_sha256": "993b87fb6aa2046d2f0b3a172ca878d8162fab452cb6d3e0172c28ba903d8d79",
+  "launcher_script_sha256": "ce4a1ab0bfcb349ff49fb3ebc6a96464fa855b36ecdf64a0c02ab201018f39bf",
+  "test_sha256": "1d318889a49cd3ab7031eaf182f0a99f89c18d6a87fa9a24ff9a4398741215a5",
+  "pinned_baselines": {
+    "a_prime": {
+      "pinned_manifest_sha256": "d742c6f4e409043171d1e237468372e73fd2d0d106d7ce250a0cd11903235e1f",
+      "pinned_predictions_sha256": "8f55a53ce26d4ad53e9d2882c2c407a9384c2ea7a0768771d6cc0f030f59a4a0",
+      "output_sha256": {
+        "paired_csv": "1716e0f4352fc2cd97217a500024d550d8a4705552e62708ffcd50460ae69216",
+        "paired_predictions_npz": "8f55a53ce26d4ad53e9d2882c2c407a9384c2ea7a0768771d6cc0f030f59a4a0"
+      }
+    },
+    "bc": {
+      "pinned_manifest_sha256": "cde7f8ecf79b54e190ab83271444ef739a75973d7a85719f7ff560dfbecc0a0a",
+      "output_sha256": {
+        "stages_csv": "e22280aaabc411855a8910637149b6b6cd0c4f13b3e350db2cb18e9c3299cb26",
+        "decomposition_csv": "48aca3535d046b87b29752bd125e8bd5e068338eb26df913b6abb7aafb1eae9a",
+        "dynamics_csv": "fa02f868a0cd0794339ce50b03572d6ec7ca83f292b6154c28e836f8cf9eb7d5",
+        "bc_predictions_npz": "73bdaf3c89a047af6b8c4bfb8f377fe95188cdd207451b25b12238208db1b404"
+      }
+    },
+    "d": {
+      "pinned_manifest_sha256": "bb2b8788671165852aed2b424e215a025020e96fd92a929fbdab37432384e631",
+      "completed_runs": 120,
+      "output_sha256": {
+        "learnability_csv": "baa9ea5b2fcdc5a17fc8860beb8c0f1587a822d0c419de733404472d548d4d6a",
+        "learnability_stages_csv": "d0338ab96303129b92b9eccfc948abca52b81e248d28820007b1b3335058cc2b",
+        "d_predictions_npz": "46ecf34cddc89a97f6ab17914525baa913333da6de83377fa2c4040e965e0d95"
+      }
+    }
+  },
+  "model_source_sha256": {
+    "src/abacus_core/model/__init__.py": "981ae8da2c7889bda68112cc24d725559d488e663ba53c7cf44792fd7bfa2419",
+    "src/abacus_core/model/ar_skip.py": "938d297d611d7b174bbd99e223efe0405e3fec2fda3ca56966be120f7ac7e743",
+    "src/abacus_core/model/artefacts.py": "625bcc208e30d1d02b58053e52a34c954d54946c178488feecd6d2ea66f99626",
+    "src/abacus_core/model/aux_labels.py": "31c7cf45c0c5ee6197ff9be2aa29a1f84859219d9625a172a0d9f807b8f7b22e",
+    "src/abacus_core/model/dataset.py": "4c02dd42867dae3ca333799f264aec83b45dfdd5924ebef208e3ac3054d090b6",
+    "src/abacus_core/model/decoder.py": "c71805a593e691b9cde042d3e22f787dd66e9d90a7227eac627d127df33cc755",
+    "src/abacus_core/model/decomposition.py": "000b4f99e38136b9d57cae6b5f5620fe57a1bc1b7a8935e162ca61065e527e48",
+    "src/abacus_core/model/device.py": "502ff53fe9f01a80b2321b3cc22c0a39021fd41c914840230d17edadadeec94e",
+    "src/abacus_core/model/edges.py": "457bb5bbaaa624fe58b041b5fcf9a4043e0f826ca0ed00a447fca010d8e4a9f3",
+    "src/abacus_core/model/fold_fit.py": "13d8d7fe93e3a84a921170f325f24e41e902b5be481818413e5f5e1f1786b130",
+    "src/abacus_core/model/graph_parallel.py": "94dc30daaa682bec41db58c0ed4ef37683338f6bc5f9afb5d5546271544e6b39",
+    "src/abacus_core/model/invariants.py": "4514ab89fc1e570bc67ae908dd8c8e9732411d6624bf99565f3c2a1ab6bd5e0d",
+    "src/abacus_core/model/loss.py": "2696161b91d655ff0e17088288d5251b93ae8b6c2bc2c3dc389347aede5c18e7",
+    "src/abacus_core/model/rgat.py": "af01b67421e6826157e5f1ee34204b79a3a5b99f9103fdb9a9bc0cc985a3c52f",
+    "src/abacus_core/model/run_specs.py": "1d03e8177b1e332105778bf50ded8e6e32e3f4561ea18033410a021c905b3a0a",
+    "src/abacus_core/model/tcn.py": "38c435769deaef4564e2015c85b6b04a9e88281455e5f534f9314e9dfb386504",
+    "src/abacus_core/model/tensors.py": "3b4da8bea1ce97568859f828530d19350c04d85b6a7b366c8218887048dbec77",
+    "src/abacus_core/model/training.py": "a3331e21a794054edc00c2d01628ed4fa07f12b12b9bce0e0a5156a1d31cf8f4",
+    "src/abacus_core/model/walkforward.py": "17874bf2e8df2491da1fcf6451f6c9b4cd530afa89fc800974f30d3e7642fa63",
+    "src/abacus_core/model/wild_bootstrap.py": "b2569574094e42ff57d00d8746aee23cdf5bb8d58160c18ea9d05d57c224fe42"
+  },
+  "provenance_verification": {
+    "plan_bytes_verified_in_runner": true,
+    "code_and_test_hashes_verified_in_runner": true,
+    "git_verified_in_runner": false,
+    "pinned_baselines_verified_prefit": true,
+    "approval_receipt_verified_in_runner": true,
+    "a_prime_fold_and_label_parity_verified_prefit": true
+  },
+  "image": "abacus-v5-contract-check",
+  "image_id": "sha256:16066c728bff70057b7b046db7695e9fb72ef8d2d549ffa8442a0b5311f8b0f9",
+  "torch": "2.8.0+cpu",
+  "numpy": "2.0.2",
+  "pandas": "2.3.3",
+  "python": "3.12.8",
+  "device": "cpu",
+  "threads": 1,
+  "deterministic_algorithms": true,
+  "remedy_registry": {
+    "E1": {
+      "name": "E1_decoder_init_1e3",
+      "target_stage": "B6_to_B7_decoder_output_g",
+      "eligible": true,
+      "status": "run",
+      "unrun_reason": ""
+    },
+    "E2": {
+      "name": "E2_two_stage_frozen_head",
+      "target_stage": "head_vs_g_joint_training",
+      "eligible": false,
+      "status": "unrun",
+      "unrun_reason": "Ineligible per fixed Amendment A item 7: Wave B+C found no material full-versus-frozen-head gap (strong five-seed mean full/OLS-start 0.9156577778 vs frozen-head/OLS-start 0.9160137460; C4_frozen_head already evaluated in Wave B+C)."
+    },
+    "E3": {
+      "name": "E3_linear_ridge_readout",
+      "target_stage": "B6_to_B7_decoder_readout",
+      "eligible": true,
+      "status": "run",
+      "unrun_reason": ""
+    },
+    "E4": {
+      "name": "E4_multitask_aux",
+      "target_stage": "shared_target_regularisation",
+      "eligible": false,
+      "status": "unrun",
+      "unrun_reason": "Ineligible per fixed Amendment A item 7: no synthetic auxiliary targets are defined for the d066_synthetic generator; fixed protocol forbids improvising auxiliary targets."
+    },
+    "E5": {
+      "name": "E5_rgat_edge_weights",
+      "target_stage": "rgat_message_passing",
+      "eligible": false,
+      "status": "unrun",
+      "unrun_reason": "Ineligible per fixed Amendment A item 7: the synthetic graph has only one live incoming edge (NBR->CPI), whose softmax attention normalizes identically to weight 1 regardless of edge weight."
+    },
+    "E6": {
+      "name": "E6_tcn_receptive_field",
+      "target_stage": "tcn_encoder",
+      "eligible": false,
+      "status": "unrun",
+      "unrun_reason": "Ineligible per fixed Amendment A item 7: the planted neighbour signal sits at the origin step (t=T-1), which is already inside the production CausalTCN receptive field (T=31 at horizon 6)."
+    }
+  },
+  "unrun_remedies": {
+    "E2": "Ineligible per fixed Amendment A item 7: Wave B+C found no material full-versus-frozen-head gap (strong five-seed mean full/OLS-start 0.9156577778 vs frozen-head/OLS-start 0.9160137460; C4_frozen_head already evaluated in Wave B+C).",
+    "E4": "Ineligible per fixed Amendment A item 7: no synthetic auxiliary targets are defined for the d066_synthetic generator; fixed protocol forbids improvising auxiliary targets.",
+    "E5": "Ineligible per fixed Amendment A item 7: the synthetic graph has only one live incoming edge (NBR->CPI), whose softmax attention normalizes identically to weight 1 regardless of edge weight.",
+    "E6": "Ineligible per fixed Amendment A item 7: the planted neighbour signal sits at the origin step (t=T-1), which is already inside the production CausalTCN receptive field (T=31 at horizon 6)."
+  },
+  "config": {
+    "remedies": [
+      "E1",
+      "E3"
+    ],
+    "conditions": [
+      "noise",
+      "strong"
+    ],
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "e1_decoder_out_init_std": 0.001,
+    "e1_init_seed_base": 2026112900,
+    "e3_ridge_alphas": [
+      0.0001,
+      0.001,
+      0.01,
+      0.1,
+      1.0,
+      10.0,
+      100.0
+    ],
+    "noise_parity_max_ratio": 1.02,
+    "B": 109,
+    "T": 31,
+    "N": 30,
+    "H": 16,
+    "N_TEST": 500,
+    "FEATURES": 6,
+    "HORIZON": 6,
+    "epochs": 20,
+    "lr": 0.003,
+    "weight_decay": 0.1,
+    "linear_head_lr_ratio": 0.1,
+    "linear_head_weight_decay": 0.01,
+    "dropout": 0.1,
+    "hidden": 16
+  },
+  "fold_fingerprints": {
+    "noise_seed0": {
+      "x_train": "5db2a5027eb8729d0742d17f2cfc02e838ad32bb3ed935785659ac212d041038",
+      "x_test": "9dd2de90a95348ab745789ab9c4486921b685abf3cdd6c8984b02d7782452b11",
+      "f_train": "7b359e33ece5bb74c72af9318aa0e5b4436698f0bfecd3c2b18c9ac569704cb5",
+      "f_test": "78604a9031bb902ecff838dd27a82cb42fb9057484bd93e39d241a17e2756925",
+      "y_train": "699f520652266c8229d193c29c997184171366eabc77d3ee7f981544eb9461fb",
+      "y_test": "497d1762ed8ed5f28c29e99e6123e1a29267c0a5beb14afa968543ad84896ff0",
+      "nbr_train": "e5c30ec3ce3bf164549c4d332999f48ea3762c945c7fb7e594b2f4815c1b2a1b",
+      "nbr_test": "7115e80776da66d11fc1221d42e0dc59c479238ab90d6b87339dd2f9e5d5a310",
+      "combined": "4dc9982eede9f6680ced950e48f2e51a5695ca44a9e458b2e8839082001d6712"
+    },
+    "noise_seed1": {
+      "x_train": "99105d051859965dbda6f3840ea49807bf2ba4d94c0b6bc694b21cf41f398be3",
+      "x_test": "8d621e41974439a7191adf0b5df0df9976ff387ebb07023e4ca670bd96882d1a",
+      "f_train": "a4ab884c4abcf4dda932da961a3eabb9d60907e4141751203993f2e08cd76630",
+      "f_test": "aed4642f5029b6059e1583170e6b139e5b7208f65cbbd1e5c645656da0815776",
+      "y_train": "a0f2ebe6daa4e674702ec829e9667510a0eef0847e62720c057fa47dfed289ce",
+      "y_test": "a3442a8d578c1120c1955621ad5621475d3eaaedd7c801f92c9a07a4b17f4c1e",
+      "nbr_train": "36a0c885ad5a31c1008fcd8191a638115ca7cf21fa1c3410fdb42ca4a28a5ee4",
+      "nbr_test": "75d588c067e3bdbd6e704df38710eabafccf137d663a0ce1c0a745794ae14a46",
+      "combined": "ffee0a1c1ec14c293eb2f9857c7c74a3ce53e5eee4a28856e491a8932781f8c8"
+    },
+    "noise_seed2": {
+      "x_train": "4bd63a4366fdb200624aedfd4c2f5e7055d890de7d10d1de54dcd419926be063",
+      "x_test": "165bd753d1be663346945a07bdff506ba8cab1c8424f9b169f694407bda29664",
+      "f_train": "9009586b43723b7f87683bdcc46f21b29fc56f730f9e489d2abc8e721b30bdb6",
+      "f_test": "ea650e4a94a3145f074bc987ac699a96f2274b421040f71761aee5da96b21b45",
+      "y_train": "cf3907c46191a43d6e1b85f119ccf50e9d7baacc8c314395dfe0dcbffb774813",
+      "y_test": "8134bf6e37a5ca28505af7924dd476acca2a432e7cf868c28b0010690058f558",
+      "nbr_train": "c6b720f818b730a85aa53597d389b39b6090b4d819e655cc0e082ee2dd9060e3",
+      "nbr_test": "49058d67c07ece850d7f4d2d81d4704035176d469622422ba05199c48421cba7",
+      "combined": "e8670a7e478c1bd750b0cd6090b2569f88e809dcc1d390d4aff1f6c8e66725bf"
+    },
+    "noise_seed3": {
+      "x_train": "49a01608d4cdaf47991d04b9419033e5c7b367d9b969a73b9e80911bd4cd9f08",
+      "x_test": "d47dd2ca2ee16a0df74c14c05f0d2565fda8610e814728f61225e22e459fb630",
+      "f_train": "c6c4d39de309851940d72fdf243000ad8f5ae49ab6b66b5fc4e6ec1932901592",
+      "f_test": "c002d9ec287805971d32c967cf08a3ba6fd3b6bf3e2263ace8145025c13e5fd6",
+      "y_train": "f047fa3e01d2369cc888faa071492f1658b92b1a3e5a02b75006c99d9f14a9ef",
+      "y_test": "7c39a0df9f438e825e37677094b32259f293278ef5cf72c61bae6ca8b537df1d",
+      "nbr_train": "a6a0c203bb58c5f7d6895eebcba0ccc654b136c4001be8cf8d7217c339500763",
+      "nbr_test": "2ae29968eee4c21c71eadb22dfe1e4473f9a66cdcef2b3ea28d62e2300da75b8",
+      "combined": "08d28c253121159c6818fc65ce593d3ed33a75ec87a4881fbce0b57715761b1b"
+    },
+    "noise_seed4": {
+      "x_train": "2873cc51d6bd1accae8d43f2e7abbf77c96317cca5242ddff2eee578f72ffe5a",
+      "x_test": "db9df9c04dd66dad758ad79cce7246aed62cd6853a0976a97ec2ca92a273f251",
+      "f_train": "8a37087a6bb4fd2716bf016a7ebd6cd4a158b639cb9274ba7aa15c7cb83837b1",
+      "f_test": "5b967c3cf2528129032717a2d71a42cdcd07f9107e10bb58fb959ef7d76522a1",
+      "y_train": "474a980df6ec16214205a04dc2f32822eb5561d986d9a0ab2c30204529099113",
+      "y_test": "4eff2413cb0ca8a302fb19c1848070417d1b3f9475a0fd51b719320f805913c2",
+      "nbr_train": "cf49d6adb4081a9fe0cc769d315559d26bb19750abadb6752b35046a09628904",
+      "nbr_test": "55376bb27c1e0dce647fde9fe2a7c4d7ca832eed6017af24273d450115e02404",
+      "combined": "7e78fd8fa68da48e379372782fe3e2bfe924382eaa322a910664ed785de90d60"
+    },
+    "strong_seed0": {
+      "x_train": "5bf3371da88800fab0d71809428240ff9501c37dc349c2622de02c88950c8c4d",
+      "x_test": "fd801d8d22f3ea5223a398a1cdd05a00a78567112d8a89f2ac2479663baba8fe",
+      "f_train": "7b359e33ece5bb74c72af9318aa0e5b4436698f0bfecd3c2b18c9ac569704cb5",
+      "f_test": "78604a9031bb902ecff838dd27a82cb42fb9057484bd93e39d241a17e2756925",
+      "y_train": "284fc73223fe6be743d12e3816dd5fc3202d98644fafea29e29c287cfe18e44a",
+      "y_test": "0dc3709ad63213e57ed9521bf1151a552c027d9319073f8119215c6fb1abd106",
+      "nbr_train": "8bdb977ba36a92cc87a6230875cea4fca370679ba02219170eb8bd6273760ae2",
+      "nbr_test": "3c1d5750f57fad3a0b7754cbd9dcc0de12db9491dcdb5f6c67b2385c9ec392ad",
+      "combined": "4dfb84dc533d4dcccc8bc01ee7495edcdc8cf92babe05b6705a78e711e8757f1"
+    },
+    "strong_seed1": {
+      "x_train": "ffd09e476faca488fabb22da8b013b1aa8b9794cc2b2ddf6495b39ef2326af71",
+      "x_test": "0ef1f15dd098c58f43082d28455c583def1e343adc710ab7fe4596188a4eb986",
+      "f_train": "a4ab884c4abcf4dda932da961a3eabb9d60907e4141751203993f2e08cd76630",
+      "f_test": "aed4642f5029b6059e1583170e6b139e5b7208f65cbbd1e5c645656da0815776",
+      "y_train": "ff1ae37074931e9d542adfbd99c36883d5dcab413edbe34b84fe69ce96f4b624",
+      "y_test": "f73aa8c6062030974b08c2aedda847ad62bb23813d7daef28122f73852a1adc8",
+      "nbr_train": "e1e76d8882378f09b7af43adea7c8e6fe7722941b0c93a5f20f702e28f5aa823",
+      "nbr_test": "6542f3cf0ed69164fd5769c97c051d20e35ef17364e33434cef3f4b4f9f70cd2",
+      "combined": "c7394aed511d62e1ee2fb649b3ce06974e03a0b53c8818877b23478e8109f2a5"
+    },
+    "strong_seed2": {
+      "x_train": "4aec4838c434ffc7542a8a8b78bcce915764dd9365e7f79679c433551106f457",
+      "x_test": "e2589a1c055f9c410f0a14c98948b0b9504aee0eb980382bb4af7f397bdaaecf",
+      "f_train": "9009586b43723b7f87683bdcc46f21b29fc56f730f9e489d2abc8e721b30bdb6",
+      "f_test": "ea650e4a94a3145f074bc987ac699a96f2274b421040f71761aee5da96b21b45",
+      "y_train": "48807d02360a5dd32abe33e62e863de98cfe642136c4bec8771486e276dc416f",
+      "y_test": "c740528f90083607c126702f4a7033a1decaa5789575458bba8f5f4110fa510a",
+      "nbr_train": "dfbdaa76413acf02c33084f565f574f0a26a911e1a740a43589b16ad1275716c",
+      "nbr_test": "5b935a5618c26f103a909e4da0e5e549e9f9e878127d7b030fa429a76d325ae0",
+      "combined": "e3afcb6f2858685bde0003b9800242443a3224deb19385a246fc9c5af408a0f2"
+    },
+    "strong_seed3": {
+      "x_train": "14a891ab7e54acfa82be25ca0ff01d20600f2a5ced201cdf2004ee3520630e37",
+      "x_test": "321906ace42dcee9d54448b27a4a3b20299fbbd4e94674f549324a8c10a899d8",
+      "f_train": "c6c4d39de309851940d72fdf243000ad8f5ae49ab6b66b5fc4e6ec1932901592",
+      "f_test": "c002d9ec287805971d32c967cf08a3ba6fd3b6bf3e2263ace8145025c13e5fd6",
+      "y_train": "1afd349d1cd3803268153b5fa6044a1f696826db6ca597a9e9c2bbe0068547b5",
+      "y_test": "7dd580b8c6069d515b06473a6342b706852b7892ad1f3a62a0ce48d46d63e446",
+      "nbr_train": "174973d96e6430c5151c40ab7cd6f1a6f89a3f8de2747b89da1b131b0ef7480e",
+      "nbr_test": "9f9306deb7f2b448e9921939f0985d8d8fe973aa1a1ed6d9c3fa2872c8a0c823",
+      "combined": "6986813f8117d482f4e1ddfaf75478566e3b55eb799a01d56745c4f216ea37a6"
+    },
+    "strong_seed4": {
+      "x_train": "baea7f5ac3c6826bb9512fdaacbe6811651dee95179ee8af697a842b2dfc789f",
+      "x_test": "9c13734caa23b45908bcca4824a39a388bc6a42f486d72d35169e13fe0f7fe6b",
+      "f_train": "8a37087a6bb4fd2716bf016a7ebd6cd4a158b639cb9274ba7aa15c7cb83837b1",
+      "f_test": "5b967c3cf2528129032717a2d71a42cdcd07f9107e10bb58fb959ef7d76522a1",
+      "y_train": "7a43cf7b0ff7c4c59e4c354c0058d859982ae4a7ef570525d2061900f0404574",
+      "y_test": "4044363fc993e5830949b0be580593189f465c0e1ea1407a56690516d11ffaef",
+      "nbr_train": "7b0a6ed9daef85f757c1b13e2283c90cb7838393ea9d62f1b7909cffe505d69f",
+      "nbr_test": "bf1994de4d8a82df816308b1185d87782509260c8753214f0ddc1dd50b2f5a82",
+      "combined": "ff8e5945f35dc74378b3459e2c39a033b4ae67f3f9956ffd21e2f7532007b22e"
+    }
+  },
+  "audit_row_counts": {
+    "run_rows": 20,
+    "unrun_rows": 4,
+    "total_rows": 24
+  },
+  "output_sha256": {
+    "remedies_csv": "26e0d5f2f2087d7923ef2bf6ee2c05b29758b626a6912d620a5155e0983058ec",
+    "e_predictions_npz": "4c791b39e81626c2f8171df3479ccbca02d3fe64d4606ea3f1421423cb0a5ab0"
+  },
+  "summary": {
+    "standing": "exploratory_only_same_seeds_as_selection",
+    "confirmatory_claim": false,
+    "adopted_into_v2": false,
+    "interpretation_note": "Exploratory only: E1 and E3 were selected after observing Wave B-D outcomes on these same seeds and held-out rows; results are never confirmatory and cannot be adopted into v2 without a prospectively registered held-out seed set and separate run.",
+    "evaluated_remedies": {
+      "E1": {
+        "remedy": "E1",
+        "evaluable": true,
+        "n_strong_seeds": 5,
+        "n_noise_seeds": 5,
+        "all_five_oracle_gaps_positive": true,
+        "strong_recoverable_remedy": {
+          "mean": 0.11323409599475306,
+          "min": 0.04747232517122819,
+          "max": 0.19794594131708362
+        },
+        "strong_recoverable_full_baseline": {
+          "mean": 0.09783499297731531,
+          "min": 0.06140472149433863,
+          "max": 0.16491768637755158
+        },
+        "strong_recoverable_diff_vs_full": {
+          "mean": 0.015399103017437753,
+          "min": -0.022624782465982818,
+          "max": 0.11687264397353432
+        },
+        "noise_ratio_vs_ols_start": {
+          "mean": 1.0556189790776478,
+          "min": 1.0149173217255365,
+          "max": 1.116220942599987
+        },
+        "mean_strong_recoverable_remedy": 0.11323409599475306,
+        "mean_strong_recoverable_full_baseline": 0.09783499297731531,
+        "mean_strong_recoverable_diff_vs_full": 0.015399103017437753,
+        "mean_noise_ratio_vs_ols_start": 1.0556189790776478,
+        "signal_improvement_passed": true,
+        "noise_parity_passed": false,
+        "exploratory_signal_improvement": false,
+        "exploratory_verdict": "rejected_noise_parity_failure",
+        "confirmatory_claim": false,
+        "adopted_into_v2": false,
+        "standing": "exploratory_only_same_seeds_as_selection"
+      },
+      "E3": {
+        "remedy": "E3",
+        "evaluable": true,
+        "n_strong_seeds": 5,
+        "n_noise_seeds": 5,
+        "all_five_oracle_gaps_positive": true,
+        "strong_recoverable_remedy": {
+          "mean": 0.22178375931501812,
+          "min": 0.10278635484249628,
+          "max": 0.3768244201039745
+        },
+        "strong_recoverable_full_baseline": {
+          "mean": 0.09783499297731531,
+          "min": 0.06140472149433863,
+          "max": 0.16491768637755158
+        },
+        "strong_recoverable_diff_vs_full": {
+          "mean": 0.12394876633770284,
+          "min": 0.021713057498946975,
+          "max": 0.2119067337264229
+        },
+        "noise_ratio_vs_ols_start": {
+          "mean": 1.2357407080799476,
+          "min": 1.1678665363258216,
+          "max": 1.308914501122801
+        },
+        "mean_strong_recoverable_remedy": 0.22178375931501812,
+        "mean_strong_recoverable_full_baseline": 0.09783499297731531,
+        "mean_strong_recoverable_diff_vs_full": 0.12394876633770284,
+        "mean_noise_ratio_vs_ols_start": 1.2357407080799476,
+        "signal_improvement_passed": true,
+        "noise_parity_passed": false,
+        "exploratory_signal_improvement": false,
+        "exploratory_verdict": "rejected_noise_parity_failure",
+        "confirmatory_claim": false,
+        "adopted_into_v2": false,
+        "standing": "exploratory_only_same_seeds_as_selection"
+      }
+    },
+    "unrun_remedies": {
+      "E2": {
+        "remedy": "E2",
+        "name": "E2_two_stage_frozen_head",
+        "eligible": false,
+        "status": "unrun",
+        "unrun_reason": "Ineligible per fixed Amendment A item 7: Wave B+C found no material full-versus-frozen-head gap (strong five-seed mean full/OLS-start 0.9156577778 vs frozen-head/OLS-start 0.9160137460; C4_frozen_head already evaluated in Wave B+C)."
+      },
+      "E4": {
+        "remedy": "E4",
+        "name": "E4_multitask_aux",
+        "eligible": false,
+        "status": "unrun",
+        "unrun_reason": "Ineligible per fixed Amendment A item 7: no synthetic auxiliary targets are defined for the d066_synthetic generator; fixed protocol forbids improvising auxiliary targets."
+      },
+      "E5": {
+        "remedy": "E5",
+        "name": "E5_rgat_edge_weights",
+        "eligible": false,
+        "status": "unrun",
+        "unrun_reason": "Ineligible per fixed Amendment A item 7: the synthetic graph has only one live incoming edge (NBR->CPI), whose softmax attention normalizes identically to weight 1 regardless of edge weight."
+      },
+      "E6": {
+        "remedy": "E6",
+        "name": "E6_tcn_receptive_field",
+        "eligible": false,
+        "status": "unrun",
+        "unrun_reason": "Ineligible per fixed Amendment A item 7: the planted neighbour signal sits at the origin step (t=T-1), which is already inside the production CausalTCN receptive field (T=31 at horizon 6)."
+      }
+    }
+  },
+  "confirmatory_claim": false,
+  "adopted_into_v2": false,
+  "interpretation_note": "Exploratory only: E1 and E3 were selected after observing Wave B-D outcomes on these same seeds and held-out rows; results are never confirmatory and cannot be adopted into v2 without a prospectively registered held-out seed set and separate run.",
+  "real_data_read": false,
+  "historical_d066_match_claimed": false
+}

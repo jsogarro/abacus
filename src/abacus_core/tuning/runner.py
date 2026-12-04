@@ -43,6 +43,7 @@ from numpy.typing import NDArray
 
 from ..experiment_contracts import ContractViolation
 from ..model.fold_fit import (
+    V2_EPOCH_CHECKPOINTS,
     HeadSpec,
     NeuralSpec,
     fit_one_fold,
@@ -59,6 +60,35 @@ from .search import (
 )
 
 __all__: tuple[str, ...] = ("ProviderStagedRunner",)
+
+
+def _incomplete_record(cell: Cell, config_id: str, seed: int, fold_id: int) -> ResultRecord:
+    empty = np.empty(0, dtype=np.float64)
+    return ResultRecord(
+        cell=cell,
+        config_id=config_id,
+        seed=seed,
+        folds=(fold_id,),
+        predictions=empty,
+        labels=empty.copy(),
+        mask=np.empty(0, dtype=np.bool_),
+        complete=False,
+    )
+
+
+def _complete_record(cell: Cell, config_id: str, seed: int, fold_id: int, result: object) -> ResultRecord:
+    labels = np.asarray(result.test_labels, dtype=np.float64).copy()  # type: ignore[attr-defined]
+    predictions = np.asarray(result.test_predictions[:, 0], dtype=np.float64).copy()  # type: ignore[attr-defined]
+    return ResultRecord(
+        cell=cell,
+        config_id=config_id,
+        seed=seed,
+        folds=(fold_id,),
+        predictions=predictions,
+        labels=labels,
+        mask=np.isfinite(labels),
+        complete=True,
+    )
 
 #: The six A.7.1 head rows, by registry id.
 _HEAD_SPECS: Final[dict[str, HeadSpec]] = {
@@ -142,29 +172,100 @@ class ProviderStagedRunner:
             # only, never the origin.  The engine scores an incomplete record `inf`
             # and never selects it, so this is the whole of the policy; an empty,
             # same-shape record is what ResultRecord's own validation requires.
-            empty = np.empty(0, dtype=np.float64)
-            return ResultRecord(
-                cell=cell,
-                config_id=config_id,
-                seed=seed,
-                folds=(fold_id,),
-                predictions=empty,
-                labels=empty.copy(),
-                mask=np.empty(0, dtype=np.bool_),
-                complete=False,
+            return _incomplete_record(cell, config_id, seed, fold_id)
+        return _complete_record(cell, config_id, seed, fold_id, result)
+
+    def run_spec(
+        self,
+        cell: Cell,
+        config_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+        *,
+        head: HeadSpec,
+        neural: NeuralSpec,
+        lam: float,
+        floor: int,
+    ) -> ResultRecord:
+        """Fit one already-decoded ``NeuralSpec``. Used by the v2 Pass 2 path."""
+        if len(folds) != 1:
+            raise ContractViolation(
+                f"the provider runner fits one fold per call; got {len(folds)}"
             )
-        labels = np.asarray(result.test_labels, dtype=np.float64).copy()
-        predictions = np.asarray(result.test_predictions[:, 0], dtype=np.float64).copy()
-        return ResultRecord(
-            cell=cell,
-            config_id=config_id,
+        fold_id = folds[0]
+        inputs = self.provider.fold_inputs(cell.horizon, fold_id, floor)
+        if inputs.graph.df_floor != floor:
+            raise ContractViolation(
+                f"{config_id!r} asks for df floor {floor}, but the provider served a graph "
+                f"recorded at floor {inputs.graph.df_floor}"
+            )
+        try:
+            result = fit_one_fold(
+                inputs, head=head, neural=neural, lam=lam, seed=seed, device=self.device,
+            )
+        except FloatingPointError:
+            return _incomplete_record(cell, config_id, seed, fold_id)
+        return _complete_record(cell, config_id, seed, fold_id, result)
+
+    def run_checkpoints(
+        self,
+        cell: Cell,
+        base_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+        *,
+        head: HeadSpec,
+        neural: NeuralSpec,
+        lam: float,
+        floor: int,
+        checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
+    ) -> tuple[ResultRecord, ...]:
+        """One 200-epoch fit, one ``ResultRecord`` per checkpoint (DU-020).
+
+        A checkpoint the fit reached is complete. A checkpoint after a
+        ``TrainingDivergence`` is empty and incomplete, the way ``run`` marks a
+        diverged v1 candidate. ``run`` is unchanged.
+        """
+        if len(folds) != 1:
+            raise ContractViolation(
+                f"the provider runner fits one fold per call; got {len(folds)}"
+            )
+        fold_id = folds[0]
+        inputs = self.provider.fold_inputs(cell.horizon, fold_id, floor)
+        if inputs.graph.df_floor != floor:
+            raise ContractViolation(
+                f"{base_id!r} asks for df floor {floor}, but the provider served a graph "
+                f"recorded at floor {inputs.graph.df_floor}"
+            )
+        result = fit_one_fold(
+            inputs,
+            head=head,
+            neural=neural,
+            lam=lam,
             seed=seed,
-            folds=(fold_id,),
-            predictions=predictions,
-            labels=labels,
-            mask=np.isfinite(labels),
-            complete=True,
+            device=self.device,
+            checkpoints=checkpoints,
         )
+        records: list[ResultRecord] = []
+        for k in checkpoints:
+            config_id = f"{base_id}-E{k:03d}"
+            stored = result.checkpoint_predictions.get(k)
+            if stored is None:
+                records.append(_incomplete_record(cell, config_id, seed, fold_id))
+                continue
+            records.append(
+                ResultRecord(
+                    cell=cell,
+                    config_id=config_id,
+                    seed=seed,
+                    folds=(fold_id,),
+                    predictions=np.asarray(stored[:, 0], dtype=np.float64).copy(),
+                    labels=np.asarray(result.test_labels, dtype=np.float64).copy(),
+                    mask=np.isfinite(result.test_labels),
+                    complete=True,
+                )
+            )
+        return tuple(records)
 
     def run_head_screen(self, horizon: int, head_id: str) -> HeadScreenRecord:
         """Screen one A.7.1 head profile across every fold at ``horizon``."""

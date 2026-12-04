@@ -12,3 +12,6 @@ data/**/*.csv linguist-generated=true
 # endings on checkout or commit, so a core.autocrlf=true clone hashes the same
 # bytes as the committed blob. The glob covers the freeze ledger too.
 docs/preregistration*.md -text
+
+# Frozen D-066 CSVs use CRLF; preserve their recorded byte hashes and accept CR at EOL.
+verification/d066-leakdown/*.csv -text whitespace=cr-at-eol

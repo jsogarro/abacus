@@ -26,6 +26,7 @@ __all__ = (
     "receptive_field",
     "dilations_for_horizon",
     "CausalTCN",
+    "LagLinearEncoder",
 )
 
 KERNEL_SIZE = 3
@@ -110,3 +111,32 @@ class CausalTCN(nn.Module):
         for layer in self.layers:
             hidden = torch.relu(layer(hidden))
         return hidden.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
+
+
+class LagLinearEncoder(nn.Module):
+    """Causal lag-linear encoder: ``[B, T, N, F]`` to ``[B, T, N, hidden]``.
+
+    One ``Conv1d`` of kernel ``lags`` with left padding ``lags − 1`` and no
+    activation. Step ``t`` reads steps ``t − lags + 1 … t``, so the origin
+    step reads the last ``lags`` months of the window it is given.
+    """
+
+    def __init__(self, in_features: int, hidden: int, lags: int) -> None:
+        super().__init__()
+        if type(lags) is not int or lags < 1:
+            raise ValueError("lags must be a positive integer")
+        if type(hidden) is not int or hidden < 1:
+            raise ValueError("hidden must be a positive integer")
+        if type(in_features) is not int or in_features < 1:
+            raise ValueError("in_features must be a positive integer")
+        self.lags = lags
+        self.left_pad = lags - 1
+        self.conv = nn.Conv1d(in_features, hidden, kernel_size=lags, bias=True)
+
+    def forward(self, x: Tensor) -> Tensor:
+        if x.dim() != 4:
+            raise ValueError("expected input of shape [batch, time, nodes, features]")
+        batch, time, nodes, features = x.shape
+        hidden = x.permute(0, 2, 3, 1).reshape(batch * nodes, features, time)
+        out: Tensor = self.conv(functional.pad(hidden, (self.left_pad, 0)))
+        return out.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
