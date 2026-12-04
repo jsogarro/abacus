@@ -36,14 +36,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  shared-tests:
-    # Keep this name stable: main's ruleset requires this check by name.
-    name: abacus-shared-tests
+  scope:
+    # The one scope decision. Every job below reads its outputs, so gate-scope.sh
+    # is called once and the jobs cannot disagree about what to run.
+    name: scope
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: read   # nightly-block.sh looks up the nightly-failure issue
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+      heavy: ${{ steps.scope.outputs.heavy }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,16 +69,28 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: bash ./.github/scripts/gate-scope.sh >> "$GITHUB_OUTPUT"
+
+  core:
+    # The fast tier. Minutes, not hours.
+    name: abacus-core-tests
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Pre-push gate against real git (runner host; the image has no git)
-        if: steps.scope.outputs.run == 'true'
         run: python3 scripts/run_required_suite.py tests/tooling_git
       - uses: docker/setup-buildx-action@v3
-        if: steps.scope.outputs.run == 'true'
       - name: Build the project image
-        if: steps.scope.outputs.run == 'true'
         # Layer cache in the Actions cache: a commit that leaves the Dockerfile
         # and the requirement files untouched restores the image instead of
-        # rebuilding it (~108 s measured on 2026-09-19).
+        # rebuilding it (~108 s measured on 2026-09-19). Only this job writes it.
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -83,42 +99,104 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Record the resolved environment
-        if: steps.scope.outputs.run == 'true'
         run: |
           docker run --rm abacus python --version | tee ci-environment.txt
           docker run --rm abacus python -m pip freeze >> ci-environment.txt
           docker run --rm abacus python -m pip check
       - name: Required suite (shared, notebook, tooling)
-        if: steps.scope.outputs.run == 'true'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
-      - name: Heavy suite (full notebook execution, 1,000-seed sweeps)
-        # Over two hours on this runner. Runs nightly, on a manual dispatch, and
-        # on a pull request labelled run-heavy that changes one of its inputs;
-        # gate-scope.sh decides.
-        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.heavy == 'true'
-        run: >-
-          docker run --rm -v "$PWD":/work -w /work abacus
-          python scripts/run_required_suite.py tests/heavy
       - name: Typecheck the shared package and required-suite runner
-        if: (success() || failure()) && steps.scope.outputs.run == 'true'
+        if: success() || failure()
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python -m mypy --cache-dir /tmp/abacus-mypy-cache
       - uses: actions/upload-artifact@v4
-        if: always() && steps.scope.outputs.run == 'true'
+        if: always()
         with:
           name: resolved-test-environment
           path: ci-environment.txt
+
+  heavy:
+    # One job per file in tests/heavy, each with the full job limit to itself:
+    # the three files together outgrew one job's six hours.
+    # tests/tooling/test_nightly_alert.py fails when a file is missing here.
+    name: abacus-heavy (${{ matrix.file }})
+    needs: scope
+    if: needs.scope.outputs.run == 'true' && needs.scope.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        file:
+          - test_notebook_full_run.py
+          - test_inference_calibration.py
+          - test_phase3_granger_sweeps.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the project image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: abacus:latest
+          load: true
+          cache-from: type=gha
+      - name: Heavy suite, one file
+        env:
+          MATRIX_FILE: ${{ matrix.file }}
+          RECORDED_BENCH_ROOT: /work/verification/6a-arm1-oos/root
+        run: |
+          if [ "$MATRIX_FILE" = "test_notebook_full_run.py" ]; then
+            docker run --rm \
+              -e "ABACUS_BENCH_ROOT=$RECORDED_BENCH_ROOT" \
+              -e "ABACUS_PHASE3_BUNDLE=/tmp/abacus-phase3-store" \
+              -v "$PWD":/work -w /work abacus bash -euo pipefail -c '
+                python -m abacus_core.phase3_build build --project-root /work --out "$ABACUS_PHASE3_BUNDLE" --workers 2
+                python scripts/run_required_suite.py --pattern test_notebook_full_run.py tests/heavy
+              '
+          else
+            docker run --rm -v "$PWD":/work -w /work abacus \
+              python scripts/run_required_suite.py --pattern "$MATRIX_FILE" tests/heavy
+          fi
+
+  shared-tests:
+    # Keep this name stable: main's ruleset requires this check by name. It runs
+    # nothing itself; it is red when the scope check, the fast tier or any heavy
+    # file failed, so a run-heavy pull request is still gated on the heavy tier.
+    # It waits (idle, no runner time) for the heavy jobs, which is how a pull
+    # request with the run-heavy label keeps this check pending until they end.
+    name: abacus-shared-tests
+    needs: [scope, core, heavy]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail unless every job this one waits on passed or was skipped on purpose
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "scope core heavy: $RESULTS"
+          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1;; esac
 
   nightly-alert:
     # Nobody watches a scheduled run, so a red nightly must leave a trace. A job
     # of its own, because a job killed by timeout-minutes runs none of its later
     # steps: this one still runs after a failure, a cancellation or a timeout.
-    # One open issue collects every failure: later nights comment on it.
-    needs: shared-tests
-    if: always() && github.event_name == 'schedule' && needs.shared-tests.result != 'success'
+    # One open issue collects every failure: later nights comment on it. On a
+    # scheduled run every job runs, so any result but success is a failure.
+    needs: [scope, core, heavy, shared-tests]
+    if: >-
+      always() && github.event_name == 'schedule' && (
+      needs.scope.result != 'success' || needs.core.result != 'success'
+      || needs.heavy.result != 'success' || needs.shared-tests.result != 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -128,7 +206,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RESULT: ${{ needs.shared-tests.result }}
+          RESULT: scope=${{ needs.scope.result }} core=${{ needs.core.result }} heavy=${{ needs.heavy.result }}
         run: |
           title="$NIGHTLY_ISSUE_TITLE"
           open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')

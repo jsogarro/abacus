@@ -119,6 +119,9 @@
 !/tests/shared/**/*.py
 !/tests/shared/test_model_ar_skip.py
 !/tests/shared/test_timing.py
+# Recorded digests the Phase 3 modules must reproduce.
+!/tests/shared/fixtures/
+!/tests/shared/fixtures/phase3_golden.json
 !/tests/gpu/
 !/tests/gpu/*.py
 !/tests/heavy/
@@ -248,6 +251,8 @@ data/derived-v5/*
 # directory needs re-admitting. The second line is the test of its notebook cell.
 !/src/abacus_core/reporting/
 !/notebook/tests/test_stratified_reporting_cell.py
+!/notebook/tests/test_phase3_bundle_cells.py
+!/notebook/tests/test_recorded_benchmark_cells.py
 
 # 6a Arm 1 GPU timing runs: executed notebooks and their outputs, kept so the
 # timing figures can be checked rather than trusted. Own block at the end.

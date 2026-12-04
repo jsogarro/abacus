@@ -372,265 +372,17 @@ print(f"1.1.4a-A7 ok FROZEN_CONFIG_SHA256 {core_sha}")
 
 
 # 1.3.0-defs monthly aggregation
-# 1.3.0-1 policy view is a plain dict:
-# series, native_cadence, mode, period_policy, cross_month_week, L_s, arm1_class, log_or_arcsinh.
-# Version ties follow the same order as events_asof: period_end, period_start, known_at, version.
-
-
-def _as_timestamp(value):
-    stamp = pd.Timestamp(value)
-    if stamp.tzinfo is not None:
-        stamp = stamp.tz_convert("UTC").tz_localize(None)
-    return stamp
-
-
-def load_events_by_series(path, series_ids):
-    """master_events rows for `series_ids`, one frame per series.
-
-    Missing and withdrawn versions are kept so that a later tombstone supersedes
-    an earlier finite version in select_versions_asof, which drops them after
-    selection.
-    """
-    events = pd.read_csv(
-        path,
-        usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-        dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-        parse_dates=["period_start", "period_end"],
-    )
-    events = events.loc[events["series"].isin(list(series_ids))].copy()
-    events["known_at"] = pd.to_datetime(events["known_at"], utc=True).dt.tz_localize(None)
-    events["version"] = events["version"].astype(str)
-    return {series: frame.reset_index(drop=True) for series, frame in events.groupby("series", observed=True)}
-
-
-def select_versions_asof(ev_s, asof, first_vintage, fallback=True):
-    """One version per interval as known at `asof`.
-
-    DU-001: if asof < first_vintage and fallback is on, keep only the oldest
-    vintage (`known_at == min known_at`) and mark the series proxied.
-    `proxy_vintage` is the operative first vintage FV_s.
-    """
-    asof = _as_timestamp(asof)
-    first_vintage = _as_timestamp(first_vintage)
-    frame = ev_s.sort_values(["period_end", "period_start", "known_at", "version"])
-    proxied = bool(fallback) and asof < first_vintage
-    if proxied:
-        oldest = frame["known_at"].min()
-        snap = frame.loc[frame["known_at"] == oldest].copy()
-        snap["vintage_proxy"] = True
-        snap["proxy_vintage"] = first_vintage
-    else:
-        snap = frame.loc[frame["known_at"] <= asof].copy()
-        snap["vintage_proxy"] = False
-        snap["proxy_vintage"] = pd.NaT
-    snap = snap.drop_duplicates(["period_start", "period_end"], keep="last")
-    if "state" in snap.columns:
-        snap = snap.loc[snap["state"].eq("finite") & snap["value"].notna()]
-    return snap
-
-
-def _empty_months():
-    return pd.DataFrame(
-        columns=["ref_month", "value", "observed_count", "last_known_at", "vintage_proxy", "proxy_vintage"]
-    )
-
-
-def _reduce_months(block, mode):
-    if block.empty:
-        return _empty_months()
-    if mode == "passthrough":
-        sizes = block.groupby("ref", sort=False).size()
-        if (sizes > 1).any():
-            raise ValueError("Multiple monthly events match one reference month")
-    if mode in {"passthrough", "last"}:
-        chosen = block.sort_values(["period_end", "period_start", "known_at", "version"]).groupby("ref", sort=False).tail(1)
-        return pd.DataFrame({
-            "ref_month": pd.PeriodIndex(chosen["ref"]),
-            "value": chosen["value"].to_numpy(dtype=float),
-            "observed_count": np.ones(len(chosen), dtype=int),
-            "last_known_at": pd.to_datetime(chosen["known_at"]),
-            "vintage_proxy": chosen["vintage_proxy"].to_numpy(dtype=bool),
-            "proxy_vintage": pd.to_datetime(chosen["proxy_vintage"]),
-        })
-    grouped = block.groupby("ref", sort=False)
-    value = grouped["value"].mean() if mode == "mean" else grouped["value"].sum()
-    return pd.DataFrame({
-        "ref_month": pd.PeriodIndex(value.index),
-        "value": value.to_numpy(dtype=float),
-        "observed_count": grouped.size().to_numpy(dtype=int),
-        "last_known_at": pd.to_datetime(grouped["known_at"].max().to_numpy()),
-        "vintage_proxy": grouped["vintage_proxy"].any().to_numpy(dtype=bool),
-        "proxy_vintage": pd.to_datetime(grouped["proxy_vintage"].first().to_numpy()),
-    })
-
-
-def monthly_aggregate(snap, policy):
-    """Every completed reference month in `snap`. Does not fill gaps."""
-    frame = snap
-    if "vintage_proxy" not in frame.columns:
-        frame = frame.copy()
-        frame["vintage_proxy"] = False
-        frame["proxy_vintage"] = pd.NaT
-    if frame.empty:
-        return _empty_months()
-    cadence = policy["native_cadence"]
-    mode = policy["mode"]
-    cross = policy["cross_month_week"]
-    if cadence == "M":
-        start = frame["period_start"]
-        end = frame["period_end"]
-        same = start.dt.to_period("M") == end.dt.to_period("M")
-        if policy["period_policy"] == "month_end_sample":
-            mask = same & (start == end) & end.dt.is_month_end
-        else:
-            mask = same & start.dt.is_month_start & end.dt.is_month_end
-        block = frame.loc[mask].copy()
-        block["ref"] = end.loc[mask].dt.to_period("M")
-        return _reduce_months(block, "passthrough")
-    if cadence == "D":
-        start_m = frame["period_start"].dt.to_period("M")
-        end_m = frame["period_end"].dt.to_period("M")
-        block = frame.loc[start_m == end_m].copy()
-        block["ref"] = block["period_end"].dt.to_period("M")
-        return _reduce_months(block, mode)
-    if cadence == "W":
-        if cross == "point_date":
-            block = frame.loc[frame["period_start"] == frame["period_end"]].copy()
-        elif cross == "end_date":
-            block = frame.copy()
-        elif cross == "exclude":
-            start_m = frame["period_start"].dt.to_period("M")
-            end_m = frame["period_end"].dt.to_period("M")
-            block = frame.loc[start_m == end_m].copy()
-        else:
-            raise ValueError(f"unsupported cross_month_week {cross}")
-        block["ref"] = block["period_end"].dt.to_period("M")
-        return _reduce_months(block, mode)
-    raise ValueError(f"unsupported cadence {cadence}")
-
-
-def forward_fill_quarterly(snap, month_index):
-    """1.3.0(a): a quarter enters at month(known_at), never backdated, then carries forward."""
-    months = pd.PeriodIndex(month_index, freq="M")
-    columns = ["ref_month", "value", "staleness_m", "new_info", "entry_month"]
-    if snap.empty or len(months) == 0:
-        return pd.DataFrame(columns=columns)
-    work = snap.sort_values(["known_at", "period_end", "version"]).copy()
-    work["entry"] = work["known_at"].dt.to_period("M")
-    releases = list(work.itertuples(index=False))
-    rows = []
-    cursor = 0
-    current = None
-    for month in months:
-        while cursor < len(releases) and releases[cursor].entry <= month:
-            current = releases[cursor]
-            cursor += 1
-        if current is None:
-            rows.append({"ref_month": month, "value": np.nan, "staleness_m": np.nan, "new_info": False, "entry_month": pd.NaT})
-            continue
-        staleness = int((month - current.entry).n)
-        rows.append({
-            "ref_month": month,
-            "value": float(current.value),
-            "staleness_m": staleness,
-            "new_info": staleness == 0,
-            "entry_month": current.entry,
-        })
-    return pd.DataFrame(rows, columns=columns)
-
-
-def truncate_to_lag(monthly, asof, L_s):
-    if monthly.empty:
-        return monthly.copy()
-    bound = _as_timestamp(asof).to_period("M") - int(L_s)
-    return monthly.loc[monthly["ref_month"] <= bound].copy()
-
-
-def positive_or_raise(values, series, mode):
-    if mode == "log" and (pd.Series(values).dropna() <= 0).any():
-        raise ValueError(f"{series}: non-positive monthly aggregate")
-
-
-def level_representation(values, arm1_class, log_or_arcsinh):
-    series = pd.Series(values, dtype=float)
-    if arm1_class == "diff":
-        return series
-    if log_or_arcsinh == "log":
-        return np.log(series)
-    return np.arcsinh(series)
-
-
-def represent_series(values, policy):
-    """Level representation for one series. Log-class series are guarded first."""
-    mode = policy.get("log_or_arcsinh")
-    if policy["arm1_class"] != "diff" and mode == "log":
-        positive_or_raise(values, policy["series"], "log")
-    return level_representation(values, policy["arm1_class"], mode)
-
-
-def represent_levels(history, policies):
-    """Apply represent_series to every column. This is the call Section 10 and 3.1.1 use."""
-    represented = {
-        series: represent_series(history[series], policies[series])
-        for series in history.columns
-    }
-    return pd.DataFrame(represented, index=history.index)
-
-
-def _flags_for(series, monthly, policy, index):
-    tag = "GREEN" if policy.get("vintage_class") == "GREEN" else ""
-    if monthly.empty:
-        return pd.DataFrame(columns=[
-            "series", "ref_month", "vintage_proxy", "proxy_vintage", "observed_count", "last_known_at", "vintage_tag",
-        ])
-    start = monthly["ref_month"].min()
-    end = monthly["ref_month"].max()
-    span = pd.period_range(start, end, freq="M")
-    known = monthly.drop_duplicates("ref_month").set_index("ref_month")
-    known["vintage_proxy"] = known["vintage_proxy"].astype("boolean")
-    known = known.reindex(span)
-    proxied = bool(monthly["vintage_proxy"].any())
-    proxy_vintage = monthly["proxy_vintage"].iloc[0]
-    known["observed_count"] = known["observed_count"].fillna(0).astype(int)
-    known["vintage_proxy"] = known["vintage_proxy"].fillna(proxied).astype(bool)
-    known["proxy_vintage"] = known["proxy_vintage"].fillna(proxy_vintage)
-    known["series"] = series
-    known["ref_month"] = known.index
-    known["vintage_tag"] = tag
-    kept = known["ref_month"].isin(index) if len(index) else known["ref_month"].isin([])
-    return known.loc[kept, [
-        "series", "ref_month", "vintage_proxy", "proxy_vintage", "observed_count", "last_known_at", "vintage_tag",
-    ]].reset_index(drop=True)
-
-
-def monthly_history_asof(events_by_series, asof, policies, first_vintages, fallback=True):
-    """Wide monthly history as known at one as-of date. Missing months stay NaN."""
-    asof = _as_timestamp(asof)
-    per_series = {}
-    ends = []
-    for series, events in events_by_series.items():
-        policy = policies[series]
-        snap = select_versions_asof(events, asof, first_vintages[series], fallback=fallback)
-        snap = snap.loc[snap["period_end"] <= asof]
-        monthly = truncate_to_lag(monthly_aggregate(snap, policy), asof, policy["L_s"])
-        per_series[series] = monthly
-        if not monthly.empty:
-            ends.append(monthly["ref_month"].min())
-            ends.append(monthly["ref_month"].max())
-    index = pd.PeriodIndex([], freq="M") if not ends else pd.period_range(min(ends), max(ends), freq="M")
-    wide = pd.DataFrame(index=index, columns=list(events_by_series), dtype=float)
-    wide.index.name = "ref_month"
-    flag_frames = []
-    for series, monthly in per_series.items():
-        if not monthly.empty:
-            values = monthly.drop_duplicates("ref_month").set_index("ref_month")["value"]
-            shared = values.index.intersection(index)
-            wide.loc[shared, series] = values.reindex(shared).to_numpy()
-        flag_frames.append(_flags_for(series, monthly, policies[series], index))
-    flags = pd.concat(flag_frames, ignore_index=True) if flag_frames else pd.DataFrame(columns=[
-        "series", "ref_month", "vintage_proxy", "proxy_vintage", "observed_count", "last_known_at", "vintage_tag",
-    ])
-    return wide, flags
+from abacus_core.asof_history import (
+    forward_fill_quarterly,
+    level_representation,
+    load_events_by_series,
+    monthly_aggregate,
+    monthly_history_asof,
+    positive_or_raise,
+    represent_levels,
+    represent_series,
+    select_versions_asof,
+)
 
 
 # In[ ]:
@@ -1358,65 +1110,15 @@ embargo_audit
 
 
 # 3.1.1-1 frozen flags and the Arm 1 applicator
-
-t311_FROZEN_CONFIG_SHA256 = "3bfeabbeb23d637527c2b30300892ad25a0426ada9382f93d64e2176097f76bf"
-
-
-def t311_canonical_config(obj):
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def load_frozen_config(path, expected_sha256=t311_FROZEN_CONFIG_SHA256):
-    t311_frozen = json.loads(Path(path).read_text(encoding="utf-8"))
-    digest = hashlib.sha256(t311_canonical_config(t311_frozen).encode("utf-8")).hexdigest()
-    if digest != expected_sha256:
-        raise AssertionError(f"frozen config hash {digest} != {expected_sha256}")
-    return t311_frozen
-
-
-def arm1_flags(t311_frozen):
-    return {t311_series: row["decision"] for t311_series, row in t311_frozen["arm1_stationarity"]["series"].items()}
-
-
-def flags_digest(t311_flags):
-    payload = t311_canonical_config(t311_flags)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def apply_arm1(levels_rep, t311_flags):
-    """Difference on the continuous monthly index. Gaps stay NaN."""
-    index = levels_rep.index
-    if not isinstance(index, pd.PeriodIndex):
-        raise AssertionError("index must be a monthly PeriodIndex")
-    if index.freqstr not in {"M", "ME"}:
-        raise AssertionError("index must be monthly")
-    if not index.is_monotonic_increasing or index.has_duplicates:
-        raise AssertionError("index must be strictly increasing")
-    if len(index):
-        expected = pd.period_range(index[0], index[-1], freq=index.freq)
-        if not index.equals(expected):
-            raise AssertionError("index is not continuous")
-    out = {}
-    for t311_series, column in levels_rep.items():
-        decision = t311_flags[t311_series]
-        if decision == "levels":
-            out[t311_series] = column
-        elif decision == "diff":
-            out[t311_series] = column.diff(1)
-        else:
-            raise AssertionError(f"{t311_series}: decision {decision}")
-    return pd.DataFrame(out, index=index)
-
-
-def assert_invariant_10(records):
-    """The frozen transformation is identical across every fold and horizon."""
-    digests = {
-        (record["fold_id"], record["horizon"]): (record["frozen_config_sha256"], record["flags_digest"])
-        for record in records
-    }
-    if len(set(digests.values())) != 1:
-        raise AssertionError("Invariant 10 violated: " + str(sorted(set(digests.values()))))
-
+from abacus_core.asof_history import (
+    apply_arm1,
+    arm1_flags,
+    assert_invariant_10,
+    flags_digest,
+    load_frozen_config,
+    t311_FROZEN_CONFIG_SHA256,
+    t311_canonical_config,
+)
 
 
 # In[ ]:
@@ -1425,10 +1127,12 @@ def assert_invariant_10(records):
 # 3.1.1-2 demos, then the 104 as-of dates
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from abacus_core.phase3_build import MANIFEST, load_phase3
 
 
 def t311_find_project_root(t311_start):
@@ -1441,6 +1145,18 @@ def t311_find_project_root(t311_start):
 
 t311_start = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
 t311_PROJECT_ROOT = t311_find_project_root(t311_start)
+
+# ABACUS_PHASE3_BUNDLE names a store written by `python -m abacus_core.phase3_build build`. Unset, Phase 3 is
+# computed in this notebook. Set, it is read, and a store that is absent, stale or corrupt raises: nothing
+# falls back to computing. Every audit below runs on whichever data this selects.
+t311_bundle = os.environ.get("ABACUS_PHASE3_BUNDLE")
+PHASE3_BUILD = load_phase3(t311_bundle, t311_PROJECT_ROOT) if t311_bundle is not None else None
+if PHASE3_BUILD is not None:
+    t311_manifest = json.loads((Path(t311_bundle) / MANIFEST).read_text(encoding="utf-8"))
+    print("phase3_bundle_content_digest", t311_manifest["content_digest"])
+    print("phase3_bundle_edges_digest", PHASE3_BUILD.edges_digest)
+    print("phase3_bundle_tables_digest", PHASE3_BUILD.tables_digest)
+    print("phase3_bundle_fixedb_digest", PHASE3_BUILD.fixedb_digest)
 
 idx = pd.period_range("2000-01", periods=4, freq="M")
 demo_levels = pd.DataFrame({"S": [1.0, 2.0, np.nan, 4.0]}, index=idx)
@@ -1508,14 +1224,19 @@ assert all(day in t311_month_ends for day in FOLD_ASOF)
 
 records = []
 for t311_fold_id, t311_asof in enumerate(FOLD_ASOF, start=1):
-    t311_history, fold_flags = monthly_history_asof(
-        t311_events_by_series, t311_asof, t311_policies, t311_first_vintages, fallback=True,
-    )
-    t311_history = t311_history.loc[:t311_asof.to_period("M")]
-    levels = represent_levels(t311_history, t311_policies)
-    transformed = apply_arm1(levels, t311_flags)
-    proxy_series = fold_flags.groupby("series")["vintage_proxy"].any()
-    n_proxy = int(proxy_series.sum()) if len(proxy_series) else 0
+    if PHASE3_BUILD is None:
+        t311_history, fold_flags = monthly_history_asof(
+            t311_events_by_series, t311_asof, t311_policies, t311_first_vintages, fallback=True,
+        )
+        t311_history = t311_history.loc[:t311_asof.to_period("M")]
+        levels = represent_levels(t311_history, t311_policies)
+        transformed = apply_arm1(levels, t311_flags)
+        proxy_series = fold_flags.groupby("series")["vintage_proxy"].any()
+        n_proxy = int(proxy_series.sum()) if len(proxy_series) else 0
+    else:
+        assert PHASE3_BUILD.asof[t311_fold_id - 1] == t311_asof
+        transformed = PHASE3_BUILD.z[t311_fold_id - 1]
+        n_proxy = len(PHASE3_BUILD.proxy[t311_fold_id - 1])
     first_valid = {}
     for t311_series in nodes:
         first = transformed[t311_series].first_valid_index()
@@ -1539,11 +1260,14 @@ assert len(records) == len(FOLD_ASOF) * 4
 first_fold = records[0]
 leading = {}
 panel = None
-t311_history, _fold_flags = monthly_history_asof(
-    t311_events_by_series, FOLD_ASOF[0], t311_policies, t311_first_vintages, fallback=True,
-)
-t311_history = t311_history.loc[:FOLD_ASOF[0].to_period("M")]
-panel = apply_arm1(represent_levels(t311_history, t311_policies), t311_flags)
+if PHASE3_BUILD is None:
+    t311_history, _fold_flags = monthly_history_asof(
+        t311_events_by_series, FOLD_ASOF[0], t311_policies, t311_first_vintages, fallback=True,
+    )
+    t311_history = t311_history.loc[:FOLD_ASOF[0].to_period("M")]
+    panel = apply_arm1(represent_levels(t311_history, t311_policies), t311_flags)
+else:
+    panel = PHASE3_BUILD.z[0]
 for t311_series in nodes:
     column = panel[t311_series]
     first = column.first_valid_index()
@@ -1570,7 +1294,6 @@ print("folds", len(FOLD_ASOF), "records", len(records))
 # 3.1.2-defs rolling folds and Granger HAC-Wald
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
 from scipy import stats
 from abacus_core.model.graph_parallel import KeyRecorder, parallel_map
 from abacus_core.model.wild_bootstrap import by_floor_limited, wild_hc3_pvalue
@@ -1580,315 +1303,33 @@ from abacus_core.experiment_contracts import (
     assert_purge_matches_horizon,
     last_label_eligible_origin,
 )
-
-GRANGER_P = 6
-FOURIER_K = 2
-BH_Q = 0.05
-HORIZONS = (1, 3, 6, 12)
-MIN_DF_RESID = 30
-ROLLING_SPAN_MONTHS = 120
-TEST_MONTHS = 3
-ORIGIN_STEP_MONTHS = 1
-FIXEDB_DRAWS = 200_000
-FIXEDB_CHUNK = 10_000
-FIXEDB_SEED_BASE = 2026
-FIXEDB_PINNED_QUANTILES = {
-    (114, 4): (17.592515749366, 25.166326929897, 36.588476576280),
-    (109, 5): (19.105011249876, 27.733580507255, 40.625601271717),
-    (97, 11): (31.851306166507, 48.862231599097, 76.320121390254),
-}
-_CAUSE_COLS = (7, 8, 9, 10, 11, 12)
-
-
-def nw_bandwidth(h):
-    return max(h - 1, 4)
-
-
-def primary_reference(h):
-    if h <= ORIGIN_STEP_MONTHS:
-        return "wild_hc3"
-    return "fixedb"
-
-
-def fixedb_reference(n, L):
-    rng = np.random.default_rng(FIXEDB_SEED_BASE + 1000 * L + n)
-    chunks = []
-    for _ in range(FIXEDB_DRAWS // FIXEDB_CHUNK):
-        draws = rng.standard_normal((FIXEDB_CHUNK, n, GRANGER_P))
-        centered = draws - draws.mean(axis=1, keepdims=True)
-        meat = np.einsum("rti,rtj->rij", centered, centered)
-        for lag in range(1, L + 1):
-            gamma = np.einsum("rti,rtj->rij", centered[:, lag:], centered[:, :-lag])
-            weight = 1.0 - lag / (L + 1.0)
-            meat = meat + weight * (gamma + np.transpose(gamma, (0, 2, 1)))
-        omega = meat / n
-        z = np.sqrt(n) * draws.mean(axis=1)
-        solved = np.linalg.solve(omega, z[..., None])[..., 0]
-        chunks.append(np.einsum("ri,ri->r", z, solved))
-    return np.sort(np.concatenate(chunks))
-
-
-def fixedb_pvalue(W, n, L, ref_cache):
-    key = (n, L)
-    if key not in ref_cache:
-        ref_cache[key] = fixedb_reference(n, L)
-    ref = ref_cache[key]
-    return (len(ref) - np.searchsorted(ref, W, side="left") + 1) / (len(ref) + 1)
-
-
-def phase3_policy(h):
-    return TimingPolicy(
-        mode="rolling",
-        rolling_window_years=10,
-        validation_months=0,
-        test_months=TEST_MONTHS,
-        embargo_months=max(3, h - 1),
-        purge_months=h,
-        stage_id="3.1.2",
-        rolling_status="pending",
-    )
-
-
-def rolling_folds_for_horizon(month_ends, h):
-    embargo_months = max(3, h - 1)
-    gap = h + embargo_months
-    window = ROLLING_SPAN_MONTHS - gap
-    identity = phase3_policy(h).identity
-    stamps = tuple(pd.Timestamp(value) for value in month_ends)
-    folds = []
-    fold_id = 0
-    while True:
-        train_end = window + TEST_MONTHS * fold_id
-        purge_end = train_end + h
-        embargo_end = train_end + gap
-        test_end = embargo_end + TEST_MONTHS
-        if test_end > len(stamps):
-            break
-        folds.append(
-            FoldWindow(
-                train_positions=tuple(range(train_end - window, train_end)),
-                validation_positions=(),
-                test_positions=tuple(range(embargo_end, test_end)),
-                purge_positions=tuple(range(train_end, purge_end)),
-                embargo_positions=tuple(range(purge_end, embargo_end)),
-                month_ends=stamps,
-                policy_identity=identity,
-                fold_id=fold_id,
-            )
-        )
-        fold_id += 1
-    return tuple(folds)
-
-
-def fourier2(periods):
-    index = pd.PeriodIndex(periods, freq="M")
-    month = np.asarray(index.month, dtype=float)
-    columns = []
-    for harmonic in range(1, FOURIER_K + 1):
-        angle = 2.0 * np.pi * harmonic * month / 12.0
-        columns.append(np.sin(angle))
-        columns.append(np.cos(angle))
-    return np.column_stack(columns)
-
-
-def one_month_change(rep):
-    return rep.diff(1)
-
-
-def horizon_dependent(d_y, h, scale=1.0):
-    leads = [d_y.shift(-step) for step in range(1, h + 1)]
-    return pd.concat(leads, axis=1).mean(axis=1, skipna=False) * scale
-
-
-def candidate_pairs(nodes, overlap_pairs):
-    blocked = {frozenset(pair) for pair in overlap_pairs}
-    admissible = []
-    excluded = []
-    for cause in sorted(nodes):
-        for effect in sorted(nodes):
-            if cause == effect:
-                continue
-            pair = (cause, effect)
-            if frozenset(pair) in blocked:
-                excluded.append(pair)
-            else:
-                admissible.append(pair)
-    return admissible, excluded
-
-
-def pair_design(d_y, z_x, h, rows, scale):
-    index = pd.PeriodIndex(rows, freq="M")
-    y = horizon_dependent(d_y, h, scale).reindex(index).to_numpy(dtype=float)
-    own = [d_y.shift(lag).reindex(index).to_numpy(dtype=float) for lag in range(GRANGER_P)]
-    cause = [z_x.shift(lag).reindex(index).to_numpy(dtype=float) for lag in range(GRANGER_P)]
-    design = np.column_stack([np.ones(len(index)), *own, *cause, fourier2(index)])
-    if design.shape[1] != 1 + 2 * GRANGER_P + 2 * FOURIER_K:
-        raise AssertionError("design width is not 17")
-    if tuple(range(7, 13)) != _CAUSE_COLS:
-        raise AssertionError("cause columns are not 7..12")
-    finite = np.isfinite(y) & np.isfinite(design).all(axis=1)
-    return y[finite], design[finite], index[finite]
-
-
-def _restriction(n_cols, cause_cols):
-    restriction = np.zeros((len(cause_cols), n_cols))
-    for row, col in enumerate(cause_cols):
-        restriction[row, col] = 1.0
-    return restriction
-
-
-def hac_wald_statsmodels(y, X, cause_cols, L):
-    if len(cause_cols) != GRANGER_P:
-        raise AssertionError("cause restriction is not length 6")
-    fitted = sm.OLS(y, X).fit(
-        cov_type="HAC",
-        cov_kwds={"maxlags": L, "kernel": "bartlett", "use_correction": True},
-    )
-    contrast = fitted.wald_test(_restriction(X.shape[1], cause_cols), use_f=True, scalar=True)
-    stat = float(np.asarray(contrast.statistic).reshape(-1)[0])
-    return {
-        "stat": stat,
-        "wald": GRANGER_P * stat,
-        "p_F": float(np.asarray(contrast.pvalue).reshape(-1)[0]),
-        "df_resid": int(fitted.df_resid),
-        "n_obs": int(fitted.nobs),
-    }
-
-
-def hac_wald_numpy(y, X, cause_cols, L):
-    if len(cause_cols) != GRANGER_P:
-        raise AssertionError("cause restriction is not length 6")
-    n_obs, n_cols = X.shape
-    beta = np.linalg.lstsq(X, y, rcond=None)[0]
-    residual = y - X @ beta
-    scores = X * residual[:, None]
-    meat = scores.T @ scores
-    for lag in range(1, L + 1):
-        gamma = scores[lag:].T @ scores[:-lag]
-        weight = 1.0 - lag / (L + 1.0)
-        meat = meat + weight * (gamma + gamma.T)
-    meat = meat * (n_obs / (n_obs - n_cols))
-    inverse = np.linalg.inv(X.T @ X)
-    covariance = inverse @ meat @ inverse
-    cause = np.asarray(cause_cols)
-    middle = covariance[np.ix_(cause, cause)]
-    wald = float(beta[cause] @ np.linalg.solve(middle, beta[cause]))
-    df_resid = n_obs - n_cols
-    stat = wald / GRANGER_P
-    return {
-        "stat": stat,
-        "wald": wald,
-        "p_F": float(stats.f.sf(stat, GRANGER_P, df_resid)),
-        "df_resid": int(df_resid),
-        "n_obs": int(n_obs),
-    }
-
-
-def ols_f_test(y, X, cause_cols):
-    if len(cause_cols) != GRANGER_P:
-        raise AssertionError("cause restriction is not length 6")
-    fitted = sm.OLS(y, X).fit()
-    contrast = fitted.f_test(_restriction(X.shape[1], cause_cols))
-    return {
-        "stat_ols": float(np.asarray(contrast.fvalue).reshape(-1)[0]),
-        "p_ols": float(np.asarray(contrast.pvalue).reshape(-1)[0]),
-        "df_resid": int(fitted.df_resid),
-        "n_obs": int(fitted.nobs),
-    }
-
-
-def granger_rows(fold, h):
-    bound = last_label_eligible_origin(fold, h)
-    kept = []
-    for position in fold.train_positions:
-        stamp = pd.Timestamp(fold.month_ends[position])
-        if stamp <= bound:
-            kept.append(stamp.to_period("M"))
-    return pd.PeriodIndex(kept, freq="M")
-
-
-def _blank_row(fold_id, h, cause, effect, status):
-    return {
-        "fold_id": fold_id,
-        "h": h,
-        "cause": cause,
-        "effect": effect,
-        "status": status,
-        "n_obs": np.nan,
-        "df_resid": np.nan,
-        "reference": primary_reference(h),
-        "stat_primary": np.nan,
-        "p_raw": np.nan,
-        "stat": np.nan,
-        "wald": np.nan,
-        "p_F": np.nan,
-        "stat_ols": np.nan,
-        "p_ols": np.nan,
-    }
-
-
-def run_granger_family(d, z, fold, h, nodes, overlap_pairs, ref_cache, cpi_id="CPIAUCNS"):
-    rows = granger_rows(fold, h)
-    bound = last_label_eligible_origin(fold, h).to_period("M")
-    assert rows[-1] <= bound
-    admissible, excluded = candidate_pairs(nodes, overlap_pairs)
-    records = []
-    for cause, effect in excluded:
-        records.append(_blank_row(fold.fold_id, h, cause, effect, "overlap"))
-    bandwidth = nw_bandwidth(h)
-    reference = primary_reference(h)
-    for cause, effect in admissible:
-        scale = 1200.0 if cpi_id is not None and effect == cpi_id else 1.0
-        y, design, _kept = pair_design(d[effect], z[cause], h, rows, scale)
-        n_obs, n_cols = design.shape
-        df_resid = n_obs - n_cols
-        if df_resid < MIN_DF_RESID:
-            row = _blank_row(fold.fold_id, h, cause, effect, "insufficient_df")
-            row["n_obs"] = n_obs
-            row["df_resid"] = df_resid
-            records.append(row)
-            continue
-        if np.linalg.matrix_rank(design) < n_cols:
-            row = _blank_row(fold.fold_id, h, cause, effect, "rank_deficient")
-            row["n_obs"] = n_obs
-            row["df_resid"] = df_resid
-            records.append(row)
-            continue
-        hac = hac_wald_statsmodels(y, design, _CAUSE_COLS, bandwidth)
-        ols = ols_f_test(y, design, _CAUSE_COLS)
-        if reference == "wild_hc3":
-            stat_primary, p_raw = wild_hc3_pvalue(y, design, _CAUSE_COLS, f"{fold.fold_id}|{h}|{cause}|{effect}")
-        else:
-            stat_primary = hac["stat"]
-            p_raw = fixedb_pvalue(hac["wald"], hac["n_obs"], bandwidth, ref_cache)
-        records.append({
-            "fold_id": fold.fold_id,
-            "h": h,
-            "cause": cause,
-            "effect": effect,
-            "status": "tested",
-            "n_obs": hac["n_obs"],
-            "df_resid": hac["df_resid"],
-            "reference": reference,
-            "stat_primary": stat_primary,
-            "p_raw": p_raw,
-            "stat": hac["stat"],
-            "wald": hac["wald"],
-            "p_F": hac["p_F"],
-            "stat_ols": ols["stat_ols"],
-            "p_ols": ols["p_ols"],
-        })
-    table = pd.DataFrame.from_records(records)
-    return table.sort_values(["cause", "effect"], kind="mergesort").reset_index(drop=True)
-
-
-def assert_fixedb_pins(refs):
-    for (n, L), pins in FIXEDB_PINNED_QUANTILES.items():
-        ref = refs[(n, L)]
-        for q, pinned in zip((0.95, 0.99, 0.999), pins):
-            got = float(ref[int(np.ceil(q * FIXEDB_DRAWS)) - 1])
-            if abs(got - pinned) > 1e-9:
-                raise AssertionError(f"STOP-312-FIXEDB {(n, L)} q {q}: {got} != {pinned}")
+from abacus_core.arm1_graph import (
+    BH_Q,
+    FIXEDB_DRAWS,
+    FIXEDB_PINNED_QUANTILES,
+    GRANGER_P,
+    HORIZONS,
+    MIN_DF_RESID,
+    TEST_MONTHS,
+    _CAUSE_COLS,
+    assert_fixedb_pins,
+    candidate_pairs,
+    fixedb_pvalue,
+    fixedb_reference,
+    fourier2,
+    granger_rows,
+    hac_wald_numpy,
+    hac_wald_statsmodels,
+    horizon_dependent,
+    nw_bandwidth,
+    ols_f_test,
+    pair_design,
+    phase3_policy,
+    primary_reference,
+    rolling_folds_for_horizon,
+    run_granger_family,
+)
+from abacus_core.asof_history import one_month_change
 
 
 def t312_cpi_point(levels, period):
@@ -1918,57 +1359,17 @@ def t312_fold_inputs(fold_id):
     rep = represent_levels(hist, t311_policies)
     z = apply_arm1(rep, t311_flags)
     d = one_month_change(rep)
-    asof_level = hist["CPIAUCNS"].astype(float)
     proxy_flag = flags.groupby("series")["vintage_proxy"].any()
     proxy = set(proxy_flag.index[proxy_flag.astype(bool)])
-    lines = []
-    compared_by_h = {}
-    for h in HORIZONS:
-        cpi = horizon_dependent(d["CPIAUCNS"], h, 1200.0)
-        for origin, dep in cpi.dropna().items():
-            formula = t312_cpi_formula(asof_level, origin, h)
-            if not np.isfinite(formula) or abs(formula - float(dep)) > 1e-9:
-                raise AssertionError(
-                    f"STOP-312-CPI as-of formula fold {fold_id} h {h} origin {origin} "
-                    f"dependent {float(dep)} formula {formula}"
-                )
-        frame = cpi_pi_target_frames[h]
-        target = pd.Series(
-            frame["target_value"].to_numpy(dtype=float),
-            index=pd.PeriodIndex(pd.to_datetime(frame["origin"]), freq="M"),
-        )
-        both = pd.concat([cpi.rename("dep"), target.rename("target")], axis=1).dropna()
-        compared = exact = explained = unexplained = 0
-        for origin, pair in both.iterrows():
-            compared += 1
-            observed = float(pair["dep"]) - float(pair["target"])
-            window = pd.period_range(origin, origin + h, freq="M")
-            identical = True
-            for month in window:
-                a = t312_cpi_point(asof_level, month)
-                b = t312_cpi_point(t312_fd_level, month)
-                if not (np.isfinite(a) and np.isfinite(b) and abs(a - b) <= 1e-9):
-                    identical = False
-                    break
-            if abs(observed) <= 1e-9:
-                exact += 1
-            elif identical:
-                unexplained += 1
-            else:
-                gap = t312_cpi_formula(asof_level, origin, h) - t312_cpi_formula(t312_fd_level, origin, h)
-                if np.isfinite(gap) and abs(gap - observed) <= 1e-9:
-                    explained += 1
-                else:
-                    unexplained += 1
-            if unexplained:
-                raise AssertionError(
-                    f"STOP-312-CPI unexplained fold {fold_id} h {h} origin {origin} diff {observed}"
-                )
-        compared_by_h[h] = compared
-        lines.append(
-            f"t312_cpi fold {fold_id} h {h} compared {compared} "
-            f"exact_match {exact} explained_revision {explained} unexplained {unexplained}"
-        )
+    from abacus_core.phase3_build import audit_phase3_fold
+
+    lines, compared_by_h = audit_phase3_fold(
+        fold_id,
+        hist,
+        d,
+        target_frames={h: cpi_pi_target_frames[h] for h in HORIZONS},
+        first_disclosed_level=t312_fd_level,
+    )
     return z, d, proxy, lines, compared_by_h
 
 
@@ -1993,6 +1394,7 @@ def t312_family_keys(key):
 # 3.1.2-exec fold checks, demos, then the real Granger families
 import types
 
+from abacus_core import arm1_graph
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.model.invariants import CONSTRUCTION_OVERLAP_PAIRS
 import time
@@ -2222,7 +1624,7 @@ t312_short_rows = granger_rows(t312_bad_fold, t312_bad_h)
 t312_short_bound = last_label_eligible_origin(t312_bad_fold, t312_bad_h).to_period("M")
 assert t312_short_rows[-1] == t312_short_bound
 assert t312_short_rows[-1] + t312_bad_h <= t312_bad_fold.train_end.to_period("M")
-t312_saved_rows = granger_rows
+t312_saved_rows = arm1_graph.granger_rows
 
 
 def t312_rows_past_bound(fold, h):
@@ -2230,17 +1632,18 @@ def t312_rows_past_bound(fold, h):
     return base.append(pd.PeriodIndex([base[-1] + 1], freq="M"))
 
 
-granger_rows = t312_rows_past_bound
+arm1_graph.granger_rows = t312_rows_past_bound
 t312_tamper_raised = False
 try:
     run_granger_family(t312_demo, t312_demo, t312_folds[1][0], 1, ["x", "y"], [], {}, cpi_id=None)
 except AssertionError:
     t312_tamper_raised = True
 finally:
-    granger_rows = t312_saved_rows
+    arm1_graph.granger_rows = t312_saved_rows
 assert t312_tamper_raised
 print("t312_demos_ok")
 
+# t312-asof
 t312_z_by_fold = {}
 t312_d_by_fold = {}
 t312_proxy_by_fold = {}
@@ -2250,7 +1653,20 @@ t312_fd_cpi = t312_fd_cpi.loc[t312_fd_cpi["series"].eq("CPIAUCNS")].set_index("p
 t312_fd_level = t312_fd_cpi["value"].astype(float)
 t312_fd_level.index = pd.PeriodIndex(t312_fd_level.index, freq="M")
 
-for t312_fold_id, t312_item in enumerate(parallel_map(t312_fold_inputs, range(len(FOLD_ASOF)), GRAPH_WORKERS)):
+if PHASE3_BUILD is None:
+    t312_fold_source = t312_fold_inputs
+else:
+    from functools import partial
+    from abacus_core.phase3_build import load_phase3_fold
+
+    t312_fold_source = partial(
+        load_phase3_fold,
+        build=PHASE3_BUILD,
+        folds=t312_folds,
+        target_frames={h: cpi_pi_target_frames[h] for h in HORIZONS},
+        first_disclosed_level=t312_fd_level,
+    )
+for t312_fold_id, t312_item in enumerate(parallel_map(t312_fold_source, range(len(FOLD_ASOF)), GRAPH_WORKERS)):
     t312_z_by_fold[t312_fold_id], t312_d_by_fold[t312_fold_id], t312_proxy_by_fold[t312_fold_id] = t312_item[:3]
     for t312_line in t312_item[3]:
         print(t312_line)
@@ -2266,17 +1682,22 @@ print(
 
 # t312-real-families
 t312_family_order = [(t312_fold_id, t312_h) for t312_fold_id in range(len(FOLD_ASOF)) for t312_h in HORIZONS]
-t312_found = parallel_map(t312_family_keys, t312_family_order, GRAPH_WORKERS)
-t312_clock = graph_wall("discovery", t312_clock)
-FIXEDB_REF = build_fixedb_refs(
-    set().union(*t312_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF, verify=FIXEDB_PINNED_QUANTILES,
-)
-assert_fixedb_pins(FIXEDB_REF)
-t312_clock = graph_wall("fixedb", t312_clock)
-GRANGER_RESULTS = dict(
-    zip(t312_family_order, parallel_map(t312_family, t312_family_order, GRAPH_WORKERS), strict=True)
-)
-t312_clock = graph_wall("families", t312_clock)
+if PHASE3_BUILD is None:
+    t312_found = parallel_map(t312_family_keys, t312_family_order, GRAPH_WORKERS)
+    t312_clock = graph_wall("discovery", t312_clock)
+    FIXEDB_REF = build_fixedb_refs(
+        set().union(*t312_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF, verify=FIXEDB_PINNED_QUANTILES,
+    )
+    assert_fixedb_pins(FIXEDB_REF)
+    t312_clock = graph_wall("fixedb", t312_clock)
+    GRANGER_RESULTS = dict(
+        zip(t312_family_order, parallel_map(t312_family, t312_family_order, GRAPH_WORKERS), strict=True)
+    )
+    t312_clock = graph_wall("families", t312_clock)
+else:
+    FIXEDB_REF = {**FIXEDB_REF, **(PHASE3_BUILD.fixedb or PHASE3_BUILD.regenerate_fixedb(GRAPH_WORKERS))}
+    assert_fixedb_pins(FIXEDB_REF)
+    GRANGER_RESULTS = PHASE3_BUILD.tables
 
 assert len(GRANGER_RESULTS) == 416
 for (t312_fold_id, t312_h), t312_table in GRANGER_RESULTS.items():
@@ -2333,133 +1754,7 @@ print("t312_real_ok")
 import numpy as np
 import pandas as pd
 from abacus_core.experiment_contracts import EdgeSet, last_label_eligible_origin
-
-
-def bh_select(p, q=BH_Q):
-    values = np.asarray(p, dtype=float)
-    if values.ndim != 1:
-        raise ValueError("p must be one-dimensional")
-    if np.isnan(values).any():
-        raise ValueError("p contains NaN")
-    m = values.size
-    reject = np.zeros(m, dtype=bool)
-    adjusted = np.ones(m, dtype=float)
-    if m == 0:
-        return reject, adjusted
-    order = np.argsort(values)
-    ranked = values[order]
-    ranks = np.arange(1, m + 1, dtype=float)
-    below = ranked <= (ranks / m) * q
-    reject_sorted = np.zeros(m, dtype=bool)
-    if below.any():
-        reject_sorted[: int(np.max(np.nonzero(below)[0])) + 1] = True
-    raw = ranked * m / ranks
-    adjusted_sorted = np.minimum.accumulate(raw[::-1])[::-1]
-    adjusted_sorted = np.minimum(adjusted_sorted, 1.0)
-    reject[order] = reject_sorted
-    adjusted[order] = adjusted_sorted
-    return reject, adjusted
-
-
-def by_select(p, q=BH_Q):
-    values = np.asarray(p, dtype=float)
-    if values.ndim != 1:
-        raise ValueError("p must be one-dimensional")
-    if np.isnan(values).any():
-        raise ValueError("p contains NaN")
-    m = values.size
-    reject = np.zeros(m, dtype=bool)
-    if m == 0:
-        return reject
-    order = np.argsort(values)
-    ranked = values[order]
-    ranks = np.arange(1, m + 1, dtype=float)
-    penalty = np.sum(1.0 / ranks)
-    below = ranked <= (ranks / m) * q / penalty
-    if below.any():
-        reject_sorted = np.zeros(m, dtype=bool)
-        reject_sorted[: int(np.max(np.nonzero(below)[0])) + 1] = True
-        reject[order] = reject_sorted
-    return reject
-
-
-def raw_arm1_edgeset(results, fold, h, nodes, overlap_pairs):
-    tested = results.loc[results["status"] == "tested"].sort_values(
-        ["cause", "effect"], kind="mergesort",
-    )
-    p_raw = tested["p_raw"].to_numpy(dtype=float)
-    reject, adjusted = bh_select(p_raw, BH_Q)
-    by_reject = by_select(p_raw, BH_Q)
-    f_reject, _f_adjusted = bh_select(tested["p_F"].to_numpy(dtype=float), BH_Q)
-    edges = []
-    statistic = {}
-    p_value = {}
-    q_bh = {}
-    weight = {}
-    binary = {}
-    for row, keep, q_value in zip(tested.itertuples(index=False), reject, adjusted):
-        if not keep:
-            continue
-        pair = (row.cause, row.effect)
-        edges.append(pair)
-        statistic[pair] = float(row.stat_primary)
-        p_value[pair] = float(row.p_raw)
-        q_bh[pair] = float(q_value)
-        weight[pair] = float(-np.log10(q_value))
-        binary[pair] = 1
-    if len(results):
-        reference = str(results["reference"].iloc[0])
-    else:
-        reference = primary_reference(h)
-    record = {
-        "node_set": tuple(nodes),
-        "N": len(nodes),
-        "arm_label": "arm1",
-        "reference": reference,
-        "m_tested": int(len(tested)),
-        "n_bh": int(reject.sum()),
-        "n_by": int(by_reject.sum()),
-        "n_bh_F": int(f_reject.sum()),
-        "q_bh": q_bh,
-        "weight": weight,
-        "binary": binary,
-        "fallback": False,
-    }
-    edgeset = EdgeSet(
-        fold=fold,
-        edges=edges,
-        estimator="granger",
-        arm="arm1",
-        lag_order=GRANGER_P,
-        estimation_start=fold.train_start,
-        estimation_end=last_label_eligible_origin(fold, h),
-        horizon=h,
-        statistic=statistic,
-        p_value=p_value,
-        excluded_pairs=frozenset(tuple(pair) for pair in overlap_pairs),
-    )
-    return edgeset, record
-
-
-class GrangerArm1Estimator:
-    name = "granger-bh-arm1"
-    arm = "arm1"
-
-    def __init__(self, horizon, ref_cache=None, overlap_pairs=()):
-        self.horizon = horizon
-        self.ref_cache = {} if ref_cache is None else ref_cache
-        self.overlap_pairs = overlap_pairs
-
-    def estimate(self, fold, series_ids, data):
-        ids = sorted(series_ids)
-        frame = pd.DataFrame(
-            {series_id: data[series_id] for series_id in ids},
-            index=pd.DatetimeIndex(fold.month_ends).to_period("M"),
-        )
-        results = run_granger_family(
-            frame, frame, fold, self.horizon, ids, self.overlap_pairs, self.ref_cache, cpi_id=None,
-        )
-        return raw_arm1_edgeset(results, fold, self.horizon, ids, self.overlap_pairs)[0]
+from abacus_core.arm1_graph import GrangerArm1Estimator, bh_select, by_select, raw_arm1_edgeset
 
 
 # In[ ]:
@@ -2574,17 +1869,21 @@ for t313_h in (1, 6):
 print("t313_demos_ok")
 
 # t313-real
-RAW_EDGES = {}
+if PHASE3_BUILD is None:
+    RAW_EDGES = {}
+    for t313_fold_id, t313_h in sorted(GRANGER_RESULTS):
+        RAW_EDGES[(t313_fold_id, t313_h)] = raw_arm1_edgeset(
+            GRANGER_RESULTS[(t313_fold_id, t313_h)],
+            t312_folds[t313_h][t313_fold_id],
+            t313_h,
+            t312_nodes,
+            t312_overlap,
+        )
+else:
+    RAW_EDGES = PHASE3_BUILD.raw_edges()
 t313_zero_bh = []
-for t313_fold_id, t313_h in sorted(GRANGER_RESULTS):
-    t313_es, t313_rec = raw_arm1_edgeset(
-        GRANGER_RESULTS[(t313_fold_id, t313_h)],
-        t312_folds[t313_h][t313_fold_id],
-        t313_h,
-        t312_nodes,
-        t312_overlap,
-    )
-    RAW_EDGES[(t313_fold_id, t313_h)] = (t313_es, t313_rec)
+for t313_fold_id, t313_h in sorted(RAW_EDGES):
+    t313_es, t313_rec = RAW_EDGES[(t313_fold_id, t313_h)]
     if t313_rec["n_bh"] == 0:
         t313_zero_bh.append((t313_fold_id, t313_h))
     print(
@@ -2617,185 +1916,14 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 from abacus_core.experiment_contracts import EdgeSet, last_label_eligible_origin
-
-
-SPEARMAN_LAG = 1
-MIN_CORR_OBS = 30
-SA_EXCEPTION_SERIES = ("MEDCPIM158SFRBCLE", "TRMMEANCPIM158SFRBCLE", "CORESTICKM159SFRBATL")
-
-
-def _period_series(values):
-    series = pd.Series(values, dtype=float)
-    if isinstance(series.index, pd.DatetimeIndex):
-        series = series.copy()
-        series.index = series.index.to_period("M")
-    return series
-
-
-def _lexical_pair(left, right):
-    return (left, right) if left <= right else (right, left)
-
-
-def _pair_set(edges):
-    values = edges.edges if isinstance(edges, EdgeSet) else edges
-    return {tuple(edge) for edge in values}
-
-
-def lead_lag_spearman(z_x, z_y, rows, lag=SPEARMAN_LAG):
-    origins = pd.PeriodIndex(rows, freq="M")
-    cause = _period_series(z_x).reindex(origins - lag)
-    effect = _period_series(z_y).reindex(origins)
-    paired = pd.DataFrame({"cause": cause.to_numpy(dtype=float), "effect": effect.to_numpy(dtype=float)}).dropna()
-    n_obs = int(len(paired))
-    if n_obs < MIN_CORR_OBS or paired["cause"].nunique() < 2 or paired["effect"].nunique() < 2:
-        return float("nan"), float("nan"), n_obs
-    rho, p_value = stats.spearmanr(paired["cause"], paired["effect"])
-    return float(rho), float(p_value), n_obs
-
-
-def fallback_edgeset(z, fold, h, nodes, overlap_pairs):
-    rows = granger_rows(fold, h)
-    blocked = {_lexical_pair(left, right) for left, right in overlap_pairs}
-    edges = []
-    statistic = {}
-    p_value = {}
-    weight = {}
-    for effect in nodes:
-        best = None
-        for cause in sorted(nodes):
-            if cause == effect or _lexical_pair(cause, effect) in blocked:
-                continue
-            rho, p_raw, _n_obs = lead_lag_spearman(z[cause], z[effect], rows)
-            if not np.isfinite(rho):
-                continue
-            magnitude = abs(rho)
-            if best is None or magnitude > best[0]:
-                best = (magnitude, cause, rho, p_raw)
-        if best is None:
-            continue
-        pair = (best[1], effect)
-        edges.append(pair)
-        statistic[pair] = float(best[2])
-        p_value[pair] = float(best[3])
-        weight[pair] = float(best[0])
-    record = {
-        "node_set": tuple(nodes),
-        "N": len(tuple(nodes)),
-        "arm_label": "arm1",
-        "reference": "spearman",
-        "m_tested": 0,
-        "n_bh": 0,
-        "n_by": 0,
-        "n_bh_F": 0,
-        "q_bh": {},
-        "weight": weight,
-        "binary": {pair: 1 for pair in edges},
-        "fallback": True,
-    }
-    edgeset = EdgeSet(
-        fold=fold,
-        edges=edges,
-        estimator="correlation",
-        arm="arm1",
-        lag_order=SPEARMAN_LAG,
-        estimation_start=fold.train_start,
-        estimation_end=last_label_eligible_origin(fold, h),
-        horizon=h,
-        statistic=statistic,
-        p_value=p_value,
-        excluded_pairs=frozenset(tuple(pair) for pair in overlap_pairs),
-    )
-    return edgeset, record
-
-
-def final_arm1_graph(raw, raw_record, z, fold, h, nodes, overlap_pairs):
-    if len(raw.edges) >= 1:
-        return raw, raw_record
-    edgeset, record = fallback_edgeset(z, fold, h, nodes, overlap_pairs)
-    record["n_bh"] = int(raw_record["n_bh"])
-    record["n_by"] = int(raw_record["n_by"])
-    record["n_bh_F"] = int(raw_record["n_bh_F"])
-    record["m_tested"] = int(raw_record["m_tested"])
-    record["reference"] = raw_record["reference"]
-    record["node_set"] = tuple(raw_record["node_set"])
-    record["N"] = int(raw_record["N"])
-    return edgeset, record
-
-
-def edge_jaccard(a, b):
-    left = _pair_set(a)
-    right = _pair_set(b)
-    if not left and not right:
-        return 1.0
-    return len(left & right) / len(left | right)
-
-
-def fold_diagnostics(results, final_es, final_record, prev_final_es, nodes, proxy_series):
-    tested = results.loc[results["status"] == "tested"]
-    present = set(tested["cause"]).union(set(tested["effect"]))
-    incoming = {node: 0 for node in nodes}
-    outgoing = {node: 0 for node in nodes}
-    for cause, effect in final_es.edges:
-        outgoing[cause] = outgoing.get(cause, 0) + 1
-        incoming[effect] = incoming.get(effect, 0) + 1
-    n_nodes = len(tuple(nodes))
-    n_isolate = sum(1 for node in nodes if incoming[node] == 0 and outgoing[node] == 0)
-    sa_nodes = set(SA_EXCEPTION_SERIES)
-    n_sa = sum(1 for cause, effect in final_es.edges if cause in sa_nodes or effect in sa_nodes)
-    if prev_final_es is None:
-        jaccard = float("nan")
-    else:
-        jaccard = edge_jaccard(final_es, prev_final_es)
-    return {
-        "fold_id": int(final_es.fold.fold_id),
-        "h": int(final_es.horizon),
-        "candidate_tests": int((results["status"] == "tested").sum()),
-        "n_bh": int(final_record["n_bh"]),
-        "n_by": int(final_record["n_by"]),
-        "in_degree": tuple(incoming[node] for node in nodes),
-        "out_degree": tuple(outgoing[node] for node in nodes),
-        "n_isolate": int(n_isolate),
-        "isolate_fraction": float(n_isolate / n_nodes) if n_nodes else float("nan"),
-        "jaccard": float(jaccard),
-        "fallback": bool(final_record["fallback"]),
-        "n_present": int(len(present)),
-        "n_sa_exception": int(n_sa),
-        "n_proxy": int(len(proxy_series)),
-        "n_bh_F": int(final_record["n_bh_F"]),
-    }
-
-
-def diagnostics_table(rows):
-    columns = (
-        "fold_id", "h", "candidate_tests", "n_bh", "n_by",
-        "in_degree", "out_degree", "n_isolate", "isolate_fraction",
-        "jaccard", "fallback", "n_present", "n_sa_exception", "n_proxy", "n_bh_F",
-    )
-    return pd.DataFrame(list(rows), columns=columns)
-
-
-def expectation_findings(table):
-    columns = ("h", "n_folds", "fallback_rate", "fallback_finding", "folds_outside_isolate_band", "isolate_finding")
-    if table.empty:
-        return pd.DataFrame(columns=columns)
-    found = []
-    for horizon, group in table.groupby("h", sort=True):
-        rate = float(group["fallback"].mean())
-        outside = int(((group["isolate_fraction"] < 0.30) | (group["isolate_fraction"] > 0.60)).sum())
-        if rate < 0.10:
-            fallback_text = "fallback rate is below 10% of folds"
-        else:
-            fallback_text = "fallback rate is 10% of folds or higher"
-        isolate_text = f"{outside} of {len(group)} folds have an isolate fraction outside 30–60%"
-        found.append({
-            "h": int(horizon),
-            "n_folds": int(len(group)),
-            "fallback_rate": rate,
-            "fallback_finding": fallback_text,
-            "folds_outside_isolate_band": outside,
-            "isolate_finding": isolate_text,
-        })
-    return pd.DataFrame(found, columns=columns)
+from abacus_core.arm1_graph import (
+    diagnostics_table,
+    edge_jaccard,
+    expectation_findings,
+    fallback_edgeset,
+    final_arm1_graph,
+    fold_diagnostics,
+)
 
 
 # In[ ]:
@@ -2892,18 +2020,21 @@ assert t342_passed_rec is t342_raw_record
 print("t342_demos_ok")
 
 # t342-real
-FINAL_EDGES = {}
-for t342_fold_id, t342_h in sorted(RAW_EDGES):
-    t342_raw_es, t342_raw_rec = RAW_EDGES[(t342_fold_id, t342_h)]
-    FINAL_EDGES[(t342_fold_id, t342_h)] = final_arm1_graph(
-        t342_raw_es,
-        t342_raw_rec,
-        t312_z_by_fold[t342_fold_id],
-        t342_raw_es.fold,
-        t342_h,
-        t342_raw_rec["node_set"],
-        t342_raw_es.excluded_pairs,
-    )
+if PHASE3_BUILD is None:
+    FINAL_EDGES = {}
+    for t342_fold_id, t342_h in sorted(RAW_EDGES):
+        t342_raw_es, t342_raw_rec = RAW_EDGES[(t342_fold_id, t342_h)]
+        FINAL_EDGES[(t342_fold_id, t342_h)] = final_arm1_graph(
+            t342_raw_es,
+            t342_raw_rec,
+            t312_z_by_fold[t342_fold_id],
+            t342_raw_es.fold,
+            t342_h,
+            t342_raw_rec["node_set"],
+            t342_raw_es.excluded_pairs,
+        )
+else:
+    FINAL_EDGES = PHASE3_BUILD.final_edges()
 
 t342_rows = []
 for t342_fold_id, t342_h in sorted(FINAL_EDGES):
@@ -2942,13 +2073,13 @@ print("t342_real_ok")
 import contextlib
 import hashlib
 import json
-
 import numpy as np
 import pandas as pd
 from scipy import stats
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.model.graph_parallel import KeyRecorder, parallel_map, tables_digest
 from abacus_core.model.invariants import assert_no_overlap_anywhere
+from abacus_core.arm1_graph import build_edge_cache, edge_cache_coverage, edge_cache_get, edges_digest
 
 
 SYNTHETIC_GATES = {
@@ -2958,6 +2089,8 @@ SYNTHETIC_GATES = {
     "d": 0.90,
     "alpha": 0.05,
 }
+
+
 _CAUSE = tuple(range(7, 13))
 
 
@@ -3283,60 +2416,6 @@ def synthetic_trials(tasks, outputs):
     return trials
 
 
-def edges_canonical(final_edges):
-    rows = []
-    for fold_id, h in sorted(final_edges):
-        edgeset, record = final_edges[(fold_id, h)]
-        edges = sorted((str(cause), str(effect)) for cause, effect in edgeset.edges)
-        rows.append({
-            "edges": edges,
-            "fallback": bool(record["fallback"]),
-            "fold_id": int(fold_id),
-            "h": int(h),
-        })
-    return json.dumps(rows, sort_keys=True, separators=(",", ":"))
-
-
-def edges_digest(final_edges):
-    return hashlib.sha256(edges_canonical(final_edges).encode("utf-8")).hexdigest()
-
-
-def build_edge_cache(folds_by_h, final_edges, granger_results, overlap_pairs, nodes):
-    cache = {}
-    for fold_id, h in final_edges:
-        edgeset, record = final_edges[(fold_id, h)]
-        family, _excluded = candidate_pairs(nodes, overlap_pairs)
-        cache[(fold_id, h)] = {
-            "fold": folds_by_h[h][fold_id],
-            "edgeset": edgeset,
-            "record": record,
-            "family": family,
-            "results": granger_results[(fold_id, h)],
-        }
-    return cache
-
-
-def edge_cache_get(cache, fold_id, h):
-    return cache[(fold_id, h)]
-
-
-def edge_cache_family(cache, fold_id, h):
-    return edge_cache_get(cache, fold_id, h)["family"]
-
-
-def edge_cache_coverage(cache):
-    rows = []
-    for fold_id, h in sorted(cache):
-        record = cache[(fold_id, h)]["record"]
-        rows.append({
-            "fold_id": int(fold_id),
-            "h": int(h),
-            "N": int(record["N"]),
-            "arm": "arm1",
-        })
-    return pd.DataFrame(rows)
-
-
 # In[ ]:
 
 
@@ -3444,14 +2523,24 @@ t341_clock = graph_wall("leak", t341_clock)
 print("t341_leak_ok")
 
 # t341-determinism
-t341_pass2_ids, t341_pass2_workers = pass2_plan(len(FOLD_ASOF), GRAPH_WORKERS)
-print(f"t341_pass2 order=reversed workers={t341_pass2_workers}")
-t341_second, t341_second_tables = t341_second_build(t341_pass2_ids, t341_pass2_workers)
-t341_assert_same_build(FINAL_EDGES, GRANGER_RESULTS, t341_second, t341_second_tables)
-t341_digest = edges_digest(FINAL_EDGES)
-t341_second_digest = edges_digest(t341_second)
-t341_clock = graph_wall("pass2", t341_clock)
-t341_serial_control(GRANGER_RESULTS, (0, len(FOLD_ASOF) // 2, len(FOLD_ASOF) - 1))
+if PHASE3_BUILD is None:
+    t341_pass2_ids, t341_pass2_workers = pass2_plan(len(FOLD_ASOF), GRAPH_WORKERS)
+    print(f"t341_pass2 order=reversed workers={t341_pass2_workers}")
+    t341_second, t341_second_tables = t341_second_build(t341_pass2_ids, t341_pass2_workers)
+    t341_assert_same_build(FINAL_EDGES, GRANGER_RESULTS, t341_second, t341_second_tables)
+    t341_digest = edges_digest(FINAL_EDGES)
+    t341_second_digest = edges_digest(t341_second)
+    t341_clock = graph_wall("pass2", t341_clock)
+    t341_serial_control(GRANGER_RESULTS, (0, len(FOLD_ASOF) // 2, len(FOLD_ASOF) - 1))
+else:
+    print(
+        "t341_determinism_skipped: the build was loaded; `python -m abacus_core.phase3_build check` "
+        "rebuilds it and compares every digest"
+    )
+    t341_second = FINAL_EDGES
+    t341_second_digest = edges_digest(FINAL_EDGES)
+
+# t341-pinned-digest
 EDGES_DIGEST = "ad3da7a483c2738af48bbbed962195c94a774434db8116bbf19ac43c7013c353"
 assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
 for t341_h in HORIZONS:
@@ -3489,7 +2578,10 @@ assert edges_digest(t341_tampered) != t341_second_digest
 print("t341_determinism_ok")
 
 # t341-cache
-EDGE_CACHE = build_edge_cache(t312_folds, FINAL_EDGES, GRANGER_RESULTS, t312_overlap, t312_nodes)
+EDGE_CACHE = (
+    build_edge_cache(t312_folds, FINAL_EDGES, GRANGER_RESULTS, t312_overlap, t312_nodes)
+    if PHASE3_BUILD is None else PHASE3_BUILD.edge_cache()
+)
 t341_coverage = edge_cache_coverage(EDGE_CACHE)
 print(t341_coverage.to_string(index=False))
 assert len(t341_coverage) == 416
@@ -3504,6 +2596,7 @@ except KeyError:
 assert t341_cache_raised
 print("t341_cache_ok")
 
+# t341-diagnostics
 # D-082 diagnostics: printed beside the pinned EDGES_DIGEST, never pinned themselves
 FIXEDB_DIGEST = fixedb_digest(FIXEDB_REF)
 TABLES_DIGEST = tables_digest(GRANGER_RESULTS)
@@ -5234,11 +4327,44 @@ if "ABACUS_6A_ROOT" in os.environ:
 from abacus_core.tuning.oos import load_authority
 
 T6A_TEST_PERIOD = False
+T6A_FREEZE_RECORD = None
 if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD", "test") == "test":
     if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
         raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
-    load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
+    t6a_authority = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
+    T6A_FREEZE_RECORD = t6a_authority[0] if isinstance(t6a_authority, tuple) else None
     T6A_TEST_PERIOD = True
+
+
+# In[ ]:
+
+
+# t5bench-load: with ABACUS_BENCH_ROOT set, SARIMA, full-pool XGBoost and the gasoline-oil bridge are read from a
+# recorded run's benchmark panels instead of tuned and refit (5.1.3, 5.1.1-run, 5.2.1-run), and 6a.2.4 audits the
+# cheap benchmarks and active MASE scales against the same panels. Unset, every benchmark is fit in this run. A root
+# that is absent, altered, or recorded under another freeze raises: nothing falls back to fitting. The panels are
+# needed for the periods this run scores: validation, and test only with T6A_TEST_PERIOD. SARIMA is not written as a
+# derived file; its forecasts are not deterministic across hosts (#241), so a recorded run is the only way to reuse them.
+T5_BENCH_ROOT = os.environ.get("ABACUS_BENCH_ROOT")
+T5_RECORDED = None
+if T5_BENCH_ROOT is not None:
+    from abacus_core.model.artefacts import read_benchmark_freeze
+    from abacus_core.recorded_benchmarks import RecordedBenchmarkError, load_recorded_benchmarks
+
+    t5_root = Path(T5_BENCH_ROOT)
+    t5_tuning_freeze = globals().get("T6A_FREEZE_RECORD") if T6A_TEST_PERIOD else None
+    if T6A_TEST_PERIOD and t5_tuning_freeze is None:
+        raise RecordedBenchmarkError("test-period recorded replay requires a verified tuning freeze (T6A_FREEZE_RECORD)")
+    # The benchmarks-test panel names the SHA-256 of the root's benchmarks/freeze.json (model/artefacts.py).
+    T5_RECORDED = load_recorded_benchmarks(
+        t5_root,
+        freeze_digest=read_benchmark_freeze(t5_root).digest,
+        periods=("validation", "test") if T6A_TEST_PERIOD else ("validation",),
+        tuning_freeze=t5_tuning_freeze,
+    )
+    print("5-bench: benchmark panels read from", T5_BENCH_ROOT)
+    for t5_period, t5_digests in T5_RECORDED.digests.items():
+        print(f"  {t5_period}: panel_digest {t5_digests['panel_digest']} freeze_digest {t5_digests['freeze_digest']}")
 
 
 # In[ ]:
@@ -5280,91 +4406,94 @@ def t513_harness_frame(t513_raw_frames_by_h):
     return t513_combined
 
 
-BRIDGE_CANDIDATE_VALIDATION_RAW = {}
-BRIDGE_CANDIDATE_VALIDATION_HARNESS = {}
-for t513_candidate in BRIDGE_CANDIDATES:
-    t513_raw = bridge_benchmark(
-        cpi_pi_target_frames,
-        T513_VALIDATION_FOLDS,
-        events_by_series=t311_events_by_series,
-        policies=t311_policies,
-        first_vintages=t311_first_vintages,
-        monthly_history_asof=monthly_history_asof,
-        ar_lags=t513_candidate.ar_lags,
-        market_lag_count=t513_candidate.market_lag_count,
-    )
-    BRIDGE_CANDIDATE_VALIDATION_RAW[t513_candidate.candidate_id] = t513_raw
-    BRIDGE_CANDIDATE_VALIDATION_HARNESS[t513_candidate.candidate_id] = t513_harness_frame(t513_raw)
-
-BRIDGE_SELECTIONS = {}
-BRIDGE_FROZEN = {}
-for t513_h in HORIZONS:
-    t513_required = validation_required_mask(T513_VALIDATION_FOLDS[t513_h], t513_h, t312_trim[t513_h])
-    t513_result = select_candidate("bridge", t513_h, t513_required, BRIDGE_CANDIDATE_VALIDATION_HARNESS)
-    BRIDGE_SELECTIONS[t513_h] = t513_result
-    t513_winner = next(c for c in BRIDGE_CANDIDATES if c.candidate_id == t513_result.selected_candidate_id)
-    BRIDGE_FROZEN[t513_h] = freeze_selection(
-        t513_result,
-        candidate_params={"ar_lags": list(t513_winner.ar_lags), "market_lag_count": t513_winner.market_lag_count},
-    )
-
-if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
-    BRIDGE_FROZEN = persist_benchmark_freeze(T6A_ROOT, BRIDGE_FROZEN)
-
-print("Gasoline-oil bridge: per-horizon tuned selection (B1-B6, DU-009)")
-for t513_h, t513_result in BRIDGE_SELECTIONS.items():
-    print(f"  h={t513_h}: winner={t513_result.selected_candidate_id} pooled_mse={t513_result.pooled_mse:.6f}")
-    for t513_row in t513_result.trace:
-        print(f"    {t513_row.candidate_id}: eligible={t513_row.eligible} reason={t513_row.reason!r} "
-              f"n_scored={t513_row.n_scored}/{t513_row.n_required} pooled_mse={t513_row.pooled_mse}")
-
-# OOS rerun: only the frozen winner is fit on the test folds, and only with T6A_TEST_PERIOD (6a-root); its
-# validation-fold forecasts are already computed above and are reused rather than refit.
-bridge_frames = {}
-for t513_h in HORIZONS:
-    t513_winner_id = BRIDGE_SELECTIONS[t513_h].selected_candidate_id
-    t513_winner = next(c for c in BRIDGE_CANDIDATES if c.candidate_id == t513_winner_id)
-    verify_freeze(
-        BRIDGE_FROZEN[t513_h], candidate_id=t513_winner_id,
-        candidate_params={"ar_lags": list(t513_winner.ar_lags), "market_lag_count": t513_winner.market_lag_count},
-    )
-    t513_validation_raw = BRIDGE_CANDIDATE_VALIDATION_RAW[t513_winner_id][t513_h]
-    if T6A_TEST_PERIOD and T513_TEST_FOLDS[t513_h]:
-        t513_test_raw = bridge_benchmark(
+if T5_RECORDED is not None:
+    print("5.1.3 gasoline-oil bridge: not fitted; the recorded panel at", T5_BENCH_ROOT, "is read in 6a.2.4")
+else:
+    BRIDGE_CANDIDATE_VALIDATION_RAW = {}
+    BRIDGE_CANDIDATE_VALIDATION_HARNESS = {}
+    for t513_candidate in BRIDGE_CANDIDATES:
+        t513_raw = bridge_benchmark(
             cpi_pi_target_frames,
-            {t513_h: T513_TEST_FOLDS[t513_h]},
+            T513_VALIDATION_FOLDS,
             events_by_series=t311_events_by_series,
             policies=t311_policies,
             first_vintages=t311_first_vintages,
             monthly_history_asof=monthly_history_asof,
-            ar_lags=t513_winner.ar_lags,
-            market_lag_count=t513_winner.market_lag_count,
-        )[t513_h]
-        bridge_frames[t513_h] = pd.concat([t513_validation_raw, t513_test_raw], ignore_index=True)
-    else:
-        bridge_frames[t513_h] = t513_validation_raw
+            ar_lags=t513_candidate.ar_lags,
+            market_lag_count=t513_candidate.market_lag_count,
+        )
+        BRIDGE_CANDIDATE_VALIDATION_RAW[t513_candidate.candidate_id] = t513_raw
+        BRIDGE_CANDIDATE_VALIDATION_HARNESS[t513_candidate.candidate_id] = t513_harness_frame(t513_raw)
 
-bridge_summary = pd.DataFrame([
-    {
-        "horizon_m": horizon_m,
-        "test_origins": len(frame),
-        "forecasts": int(frame["bridge_forecast"].notna().sum()),
-        "scoreable": int((frame["bridge_forecast"].notna() & frame["target_value"].notna()).sum()),
-        "missing_predictors": int(frame["status"].eq("missing_predictors").sum()),
-        "training_failures": int(frame["status"].isin(["insufficient_training", "rank_deficient_training"]).sum()),
-    }
-    for horizon_m, frame in bridge_frames.items()
-])
+    BRIDGE_SELECTIONS = {}
+    BRIDGE_FROZEN = {}
+    for t513_h in HORIZONS:
+        t513_required = validation_required_mask(T513_VALIDATION_FOLDS[t513_h], t513_h, t312_trim[t513_h])
+        t513_result = select_candidate("bridge", t513_h, t513_required, BRIDGE_CANDIDATE_VALIDATION_HARNESS)
+        BRIDGE_SELECTIONS[t513_h] = t513_result
+        t513_winner = next(c for c in BRIDGE_CANDIDATES if c.candidate_id == t513_result.selected_candidate_id)
+        BRIDGE_FROZEN[t513_h] = freeze_selection(
+            t513_result,
+            candidate_params={"ar_lags": list(t513_winner.ar_lags), "market_lag_count": t513_winner.market_lag_count},
+        )
 
-print("\nGasoline-oil bridge: tuned specification per horizon (validation, and OOS test with T6A_TEST_PERIOD)")
-print(bridge_summary.to_string(index=False))
+    if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
+        BRIDGE_FROZEN = persist_benchmark_freeze(T6A_ROOT, BRIDGE_FROZEN)
 
-print("\nFold 0 training rows:")
-for horizon_m, frame in bridge_frames.items():
-    counts = frame.loc[frame["fold_id"] == 0, "training_rows"].unique()
-    print(f"h={horizon_m}: {counts.tolist()}")
+    print("Gasoline-oil bridge: per-horizon tuned selection (B1-B6, DU-009)")
+    for t513_h, t513_result in BRIDGE_SELECTIONS.items():
+        print(f"  h={t513_h}: winner={t513_result.selected_candidate_id} pooled_mse={t513_result.pooled_mse:.6f}")
+        for t513_row in t513_result.trace:
+            print(f"    {t513_row.candidate_id}: eligible={t513_row.eligible} reason={t513_row.reason!r} "
+                  f"n_scored={t513_row.n_scored}/{t513_row.n_required} pooled_mse={t513_row.pooled_mse}")
 
-bridge_frames[12].head()
+    # OOS rerun: only the frozen winner is fit on the test folds, and only with T6A_TEST_PERIOD (6a-root); its
+    # validation-fold forecasts are already computed above and are reused rather than refit.
+    bridge_frames = {}
+    for t513_h in HORIZONS:
+        t513_winner_id = BRIDGE_SELECTIONS[t513_h].selected_candidate_id
+        t513_winner = next(c for c in BRIDGE_CANDIDATES if c.candidate_id == t513_winner_id)
+        verify_freeze(
+            BRIDGE_FROZEN[t513_h], candidate_id=t513_winner_id,
+            candidate_params={"ar_lags": list(t513_winner.ar_lags), "market_lag_count": t513_winner.market_lag_count},
+        )
+        t513_validation_raw = BRIDGE_CANDIDATE_VALIDATION_RAW[t513_winner_id][t513_h]
+        if T6A_TEST_PERIOD and T513_TEST_FOLDS[t513_h]:
+            t513_test_raw = bridge_benchmark(
+                cpi_pi_target_frames,
+                {t513_h: T513_TEST_FOLDS[t513_h]},
+                events_by_series=t311_events_by_series,
+                policies=t311_policies,
+                first_vintages=t311_first_vintages,
+                monthly_history_asof=monthly_history_asof,
+                ar_lags=t513_winner.ar_lags,
+                market_lag_count=t513_winner.market_lag_count,
+            )[t513_h]
+            bridge_frames[t513_h] = pd.concat([t513_validation_raw, t513_test_raw], ignore_index=True)
+        else:
+            bridge_frames[t513_h] = t513_validation_raw
+
+    bridge_summary = pd.DataFrame([
+        {
+            "horizon_m": horizon_m,
+            "test_origins": len(frame),
+            "forecasts": int(frame["bridge_forecast"].notna().sum()),
+            "scoreable": int((frame["bridge_forecast"].notna() & frame["target_value"].notna()).sum()),
+            "missing_predictors": int(frame["status"].eq("missing_predictors").sum()),
+            "training_failures": int(frame["status"].isin(["insufficient_training", "rank_deficient_training"]).sum()),
+        }
+        for horizon_m, frame in bridge_frames.items()
+    ])
+
+    print("\nGasoline-oil bridge: tuned specification per horizon (validation, and OOS test with T6A_TEST_PERIOD)")
+    print(bridge_summary.to_string(index=False))
+
+    print("\nFold 0 training rows:")
+    for horizon_m, frame in bridge_frames.items():
+        counts = frame.loc[frame["fold_id"] == 0, "training_rows"].unique()
+        print(f"h={horizon_m}: {counts.tolist()}")
+
+    bridge_frames[12].head()
 
 
 # In[ ]:
@@ -6483,120 +5612,123 @@ def t511_candidate_harness_frame(t511_forecasts_by_key):
     return t511_frame
 
 
-SARIMA_CANDIDATE_VALIDATION_FORECASTS = {}
-SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES = {}
-SARIMA_CANDIDATE_VALIDATION_FALLBACKS = {}
-for t511_candidate in SARIMA_ORDER_RULES:
-    t511_forecasts, t511_failures, t511_fallbacks = t511_fit_candidate_on_folds(
-        t511_candidate, T511_VALIDATION_FOLDS,
-    )
-    SARIMA_CANDIDATE_VALIDATION_FORECASTS[t511_candidate.candidate_id] = t511_forecasts
-    SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES[t511_candidate.candidate_id] = t511_failures
-    SARIMA_CANDIDATE_VALIDATION_FALLBACKS[t511_candidate.candidate_id] = t511_fallbacks
-    print(f"sarima candidate {t511_candidate.candidate_id} (validation): "
-          f"{len(t511_forecasts)} fitted, {len(t511_failures)} fit failures, "
-          f"{len(t511_fallbacks)} airline fallbacks")
-
-SARIMA_CANDIDATE_VALIDATION_HARNESS = {
-    t511_candidate_id: t511_candidate_harness_frame(t511_forecasts_by_key)
-    for t511_candidate_id, t511_forecasts_by_key in SARIMA_CANDIDATE_VALIDATION_FORECASTS.items()
-}
-
-SARIMA_SELECTIONS = {}
-SARIMA_FROZEN = {}
-for t511_h in HORIZONS:
-    t511_required = validation_required_mask(T511_VALIDATION_FOLDS[t511_h], t511_h, t312_trim[t511_h])
-    t511_result = select_candidate(
-        "sarima", t511_h, t511_required, SARIMA_CANDIDATE_VALIDATION_HARNESS,
-        fallbacks=fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h),
-    )
-    SARIMA_SELECTIONS[t511_h] = t511_result
-    t511_winner = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == t511_result.selected_candidate_id)
-    SARIMA_FROZEN[t511_h] = freeze_selection(
-        t511_result,
-        candidate_params={
-            "order": list(t511_winner.order) if t511_winner.order is not None else None,
-            "seasonal_order": (
-                list(t511_winner.seasonal_order) if t511_winner.seasonal_order is not None else None
-            ),
-        },
-    )
-
-if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
-    SARIMA_FROZEN = persist_benchmark_freeze(T6A_ROOT, SARIMA_FROZEN)
-
-print("\nsarima selections (S1-S4, DU-009):")
-for t511_h, t511_result in SARIMA_SELECTIONS.items():
-    print(f"  h={t511_h}: winner={t511_result.selected_candidate_id} pooled_mse={t511_result.pooled_mse:.6f}")
-
-# OOS rerun: only the frozen winner per horizon is fit on the test folds, and only with T6A_TEST_PERIOD (6a-root).
-SARIMA_FORECASTS = {}
-SARIMA_FIT_FAILURES = {}
-SARIMA_TEST_FALLBACKS = {}
-for t511_h in HORIZONS:
-    t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
-    t511_winner = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == t511_winner_id)
-    verify_freeze(
-        SARIMA_FROZEN[t511_h], candidate_id=t511_winner_id,
-        candidate_params={
-            "order": list(t511_winner.order) if t511_winner.order is not None else None,
-            "seasonal_order": (
-                list(t511_winner.seasonal_order) if t511_winner.seasonal_order is not None else None
-            ),
-        },
-    )
-    for t511_key, t511_forecast in SARIMA_CANDIDATE_VALIDATION_FORECASTS[t511_winner_id].items():
-        if t511_key[1] == t511_h:
-            SARIMA_FORECASTS[t511_key] = t511_forecast
-    for t511_key, t511_reason in SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES[t511_winner_id].items():
-        if t511_key[1] == t511_h:
-            SARIMA_FIT_FAILURES[t511_key] = t511_reason
-    if T6A_TEST_PERIOD and T511_TEST_FOLDS[t511_h]:
-        t511_test_forecasts, t511_test_failures, t511_test_fallbacks = t511_fit_candidate_on_folds(
-            t511_winner, {t511_h: T511_TEST_FOLDS[t511_h]},
+if T5_RECORDED is not None:
+    print("5.1.1-run SARIMA: not fitted; the recorded panel at", T5_BENCH_ROOT, "is read in 6a.2.4")
+else:
+    SARIMA_CANDIDATE_VALIDATION_FORECASTS = {}
+    SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES = {}
+    SARIMA_CANDIDATE_VALIDATION_FALLBACKS = {}
+    for t511_candidate in SARIMA_ORDER_RULES:
+        t511_forecasts, t511_failures, t511_fallbacks = t511_fit_candidate_on_folds(
+            t511_candidate, T511_VALIDATION_FOLDS,
         )
-        SARIMA_FORECASTS.update(t511_test_forecasts)
-        SARIMA_FIT_FAILURES.update(t511_test_failures)
-        SARIMA_TEST_FALLBACKS[t511_h] = t511_test_fallbacks
+        SARIMA_CANDIDATE_VALIDATION_FORECASTS[t511_candidate.candidate_id] = t511_forecasts
+        SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES[t511_candidate.candidate_id] = t511_failures
+        SARIMA_CANDIDATE_VALIDATION_FALLBACKS[t511_candidate.candidate_id] = t511_fallbacks
+        print(f"sarima candidate {t511_candidate.candidate_id} (validation): "
+              f"{len(t511_forecasts)} fitted, {len(t511_failures)} fit failures, "
+              f"{len(t511_fallbacks)} airline fallbacks")
 
-print("\nsarima airline fallbacks per horizon (Amendment 4: both periods):")
-for t511_h in HORIZONS:
-    t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
-    t511_validation_ids = fallback_ids_at_horizon(
-        SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h,
-    ).get(t511_winner_id, ())
-    t511_test_ids = tuple(sorted(
-        t511_fold_id for (t511_fold_id, t511_key_h) in SARIMA_TEST_FALLBACKS.get(t511_h, {})
-        if t511_key_h == t511_h
-    ))
-    print(f"  h={t511_h} winner={t511_winner_id}: validation folds={list(t511_validation_ids)}; "
-          f"test folds={list(t511_test_ids)}")
+    SARIMA_CANDIDATE_VALIDATION_HARNESS = {
+        t511_candidate_id: t511_candidate_harness_frame(t511_forecasts_by_key)
+        for t511_candidate_id, t511_forecasts_by_key in SARIMA_CANDIDATE_VALIDATION_FORECASTS.items()
+    }
 
-t511_rows = []
-for (t511_fold_id, t511_h), t511_forecasts in SARIMA_FORECASTS.items():
-    t511_frame = cpi_pi_target_frames[t511_h].iloc[list(t312_folds[t511_h][t511_fold_id].test_positions)]
-    t511_actual = t511_frame["target_value"].to_numpy(dtype=float)
-    t511_pred = np.array([forecast.value for forecast in t511_forecasts])
-    t511_available = t511_frame["target_available"].to_numpy(dtype=bool) & np.isfinite(t511_actual)
-    t511_abs_error = np.abs(t511_pred[t511_available] - t511_actual[t511_available])
-    t511_rows.append({
-        "h": t511_h,
-        "fold_id": t511_fold_id,
-        "n_scored": int(t511_available.sum()),
-        "mae": float(t511_abs_error.mean()) if t511_available.any() else np.nan,
-    })
+    SARIMA_SELECTIONS = {}
+    SARIMA_FROZEN = {}
+    for t511_h in HORIZONS:
+        t511_required = validation_required_mask(T511_VALIDATION_FOLDS[t511_h], t511_h, t312_trim[t511_h])
+        t511_result = select_candidate(
+            "sarima", t511_h, t511_required, SARIMA_CANDIDATE_VALIDATION_HARNESS,
+            fallbacks=fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h),
+        )
+        SARIMA_SELECTIONS[t511_h] = t511_result
+        t511_winner = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == t511_result.selected_candidate_id)
+        SARIMA_FROZEN[t511_h] = freeze_selection(
+            t511_result,
+            candidate_params={
+                "order": list(t511_winner.order) if t511_winner.order is not None else None,
+                "seasonal_order": (
+                    list(t511_winner.seasonal_order) if t511_winner.seasonal_order is not None else None
+                ),
+            },
+        )
 
-SARIMA_SUMMARY = pd.DataFrame(t511_rows)
-# every fold fit once per horizon: the validation folds, and the test folds only with T6A_TEST_PERIOD
-assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == sum(
-    len(T511_VALIDATION_FOLDS[t511_h]) + (len(T511_TEST_FOLDS[t511_h]) if T6A_TEST_PERIOD else 0) for t511_h in HORIZONS)
-# A fold's whole test block can predate h months before the data ends (pi_summary's
-# missing_labels above), so a scored fold with zero available labels is expected
-# near the end, not a bug; a fit failure is tracked separately, above.
-print(SARIMA_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
-print("sarima_forecasts", len(SARIMA_FORECASTS), "sarima_fit_failures", len(SARIMA_FIT_FAILURES))
-for t511_key, t511_reason in sorted(SARIMA_FIT_FAILURES.items()):
-    print("  failed fold", t511_key[0], "h", t511_key[1], ":", t511_reason)
+    if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
+        SARIMA_FROZEN = persist_benchmark_freeze(T6A_ROOT, SARIMA_FROZEN)
+
+    print("\nsarima selections (S1-S4, DU-009):")
+    for t511_h, t511_result in SARIMA_SELECTIONS.items():
+        print(f"  h={t511_h}: winner={t511_result.selected_candidate_id} pooled_mse={t511_result.pooled_mse:.6f}")
+
+    # OOS rerun: only the frozen winner per horizon is fit on the test folds, and only with T6A_TEST_PERIOD (6a-root).
+    SARIMA_FORECASTS = {}
+    SARIMA_FIT_FAILURES = {}
+    SARIMA_TEST_FALLBACKS = {}
+    for t511_h in HORIZONS:
+        t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
+        t511_winner = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == t511_winner_id)
+        verify_freeze(
+            SARIMA_FROZEN[t511_h], candidate_id=t511_winner_id,
+            candidate_params={
+                "order": list(t511_winner.order) if t511_winner.order is not None else None,
+                "seasonal_order": (
+                    list(t511_winner.seasonal_order) if t511_winner.seasonal_order is not None else None
+                ),
+            },
+        )
+        for t511_key, t511_forecast in SARIMA_CANDIDATE_VALIDATION_FORECASTS[t511_winner_id].items():
+            if t511_key[1] == t511_h:
+                SARIMA_FORECASTS[t511_key] = t511_forecast
+        for t511_key, t511_reason in SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES[t511_winner_id].items():
+            if t511_key[1] == t511_h:
+                SARIMA_FIT_FAILURES[t511_key] = t511_reason
+        if T6A_TEST_PERIOD and T511_TEST_FOLDS[t511_h]:
+            t511_test_forecasts, t511_test_failures, t511_test_fallbacks = t511_fit_candidate_on_folds(
+                t511_winner, {t511_h: T511_TEST_FOLDS[t511_h]},
+            )
+            SARIMA_FORECASTS.update(t511_test_forecasts)
+            SARIMA_FIT_FAILURES.update(t511_test_failures)
+            SARIMA_TEST_FALLBACKS[t511_h] = t511_test_fallbacks
+
+    print("\nsarima airline fallbacks per horizon (Amendment 4: both periods):")
+    for t511_h in HORIZONS:
+        t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
+        t511_validation_ids = fallback_ids_at_horizon(
+            SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h,
+        ).get(t511_winner_id, ())
+        t511_test_ids = tuple(sorted(
+            t511_fold_id for (t511_fold_id, t511_key_h) in SARIMA_TEST_FALLBACKS.get(t511_h, {})
+            if t511_key_h == t511_h
+        ))
+        print(f"  h={t511_h} winner={t511_winner_id}: validation folds={list(t511_validation_ids)}; "
+              f"test folds={list(t511_test_ids)}")
+
+    t511_rows = []
+    for (t511_fold_id, t511_h), t511_forecasts in SARIMA_FORECASTS.items():
+        t511_frame = cpi_pi_target_frames[t511_h].iloc[list(t312_folds[t511_h][t511_fold_id].test_positions)]
+        t511_actual = t511_frame["target_value"].to_numpy(dtype=float)
+        t511_pred = np.array([forecast.value for forecast in t511_forecasts])
+        t511_available = t511_frame["target_available"].to_numpy(dtype=bool) & np.isfinite(t511_actual)
+        t511_abs_error = np.abs(t511_pred[t511_available] - t511_actual[t511_available])
+        t511_rows.append({
+            "h": t511_h,
+            "fold_id": t511_fold_id,
+            "n_scored": int(t511_available.sum()),
+            "mae": float(t511_abs_error.mean()) if t511_available.any() else np.nan,
+        })
+
+    SARIMA_SUMMARY = pd.DataFrame(t511_rows)
+    # every fold fit once per horizon: the validation folds, and the test folds only with T6A_TEST_PERIOD
+    assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == sum(
+        len(T511_VALIDATION_FOLDS[t511_h]) + (len(T511_TEST_FOLDS[t511_h]) if T6A_TEST_PERIOD else 0) for t511_h in HORIZONS)
+    # A fold's whole test block can predate h months before the data ends (pi_summary's
+    # missing_labels above), so a scored fold with zero available labels is expected
+    # near the end, not a bug; a fit failure is tracked separately, above.
+    print(SARIMA_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
+    print("sarima_forecasts", len(SARIMA_FORECASTS), "sarima_fit_failures", len(SARIMA_FIT_FAILURES))
+    for t511_key, t511_reason in sorted(SARIMA_FIT_FAILURES.items()):
+        print("  failed fold", t511_key[0], "h", t511_key[1], ":", t511_reason)
 
 
 # ### Task 5.2.1 — Full-pool XGBoost feature table
@@ -6673,148 +5805,151 @@ T522_TEST_FOLDS = {
     for t522_h in HORIZONS
 }
 
-XGBOOST_FEATURE_TABLES = {
-    t522_lags: t521_build_features(t522_lags)
-    for t522_lags in sorted({t522_c.lags_per_node for t522_c in XGBOOST_CANDIDATES})
-}
-
-# A missing lag is missing history. Record which lags each table has; do not fail the run.
-t522_validation_positions = sorted({p for h in HORIZONS for p in t312_trim[h].positions})
-for t522_lags, t522_table in XGBOOST_FEATURE_TABLES.items():
-    t522_coverage = lag_coverage(t522_table, rows=t522_validation_positions)
-    print(f"xgb lag coverage, {t522_lags} lags per node:")
-    print(t522_coverage.to_string(index=False))
-    t522_dark = t522_coverage.loc[~t522_coverage["live"], "node"].tolist()
-    if t522_dark:
-        print(f"flag: nodes with no live lag at {t522_lags} lags per node:", t522_dark)
-
-
-def t522_xgb_params_for(t522_candidate):
-    return {
-        **DEFAULT_XGBOOST_PARAMS,
-        "learning_rate": t522_candidate.learning_rate,
-        "n_estimators": t522_candidate.n_estimators,
-        "max_depth": t522_candidate.max_depth,
-        "min_child_weight": t522_candidate.min_child_weight,
+if T5_RECORDED is not None:
+    print("5.2.1-run XGBoost: not fitted; the recorded panel at", T5_BENCH_ROOT, "is read in 6a.2.4")
+else:
+    XGBOOST_FEATURE_TABLES = {
+        t522_lags: t521_build_features(t522_lags)
+        for t522_lags in sorted({t522_c.lags_per_node for t522_c in XGBOOST_CANDIDATES})
     }
 
-
-def t522_fit_candidate_on_folds(t522_candidate, t522_folds_by_h):
-    """One candidate's {(fold_id, h): (Forecast, ...)}, over `t522_folds_by_h`."""
-    t522_features = XGBOOST_FEATURE_TABLES[t522_candidate.lags_per_node]
-    t522_xgb_params = t522_xgb_params_for(t522_candidate)
-    t522_forecasts_by_key = {}
-    for t522_h, t522_folds in t522_folds_by_h.items():
-        t522_target = cpi_pi_target_frames[t522_h]["target_value"]
-        t522_known_at = cpi_pi_target_frames[t522_h]["target_known_at"]
-        assert len(t522_target) == len(month_ends)
-        for t522_fold in t522_folds:
-            assert len(t522_features) == len(t522_fold.month_ends)
-            t522_model = FullPoolXGBoostBenchmark.fit(
-                t522_fold, t522_h, t522_features, t522_target, t522_known_at,
-                seed=0, xgb_params=t522_xgb_params,
-            )
-            t522_forecasts = t522_model.predict(t522_features)
-            t522_forecasts_by_key[(t522_fold.fold_id, t522_h)] = t522_forecasts
-            assert len(t522_forecasts) == len(t522_fold.test_positions)
-            assert all(np.isfinite(f.value) for f in t522_forecasts)
-    return t522_forecasts_by_key
+    # A missing lag is missing history. Record which lags each table has; do not fail the run.
+    t522_validation_positions = sorted({p for h in HORIZONS for p in t312_trim[h].positions})
+    for t522_lags, t522_table in XGBOOST_FEATURE_TABLES.items():
+        t522_coverage = lag_coverage(t522_table, rows=t522_validation_positions)
+        print(f"xgb lag coverage, {t522_lags} lags per node:")
+        print(t522_coverage.to_string(index=False))
+        t522_dark = t522_coverage.loc[~t522_coverage["live"], "node"].tolist()
+        if t522_dark:
+            print(f"flag: nodes with no live lag at {t522_lags} lags per node:", t522_dark)
 
 
-def t522_candidate_harness_frame(t522_forecasts_by_key):
-    """Adapt one candidate's {(fold_id, h): (Forecast, ...)} into the harness's own row shape."""
+    def t522_xgb_params_for(t522_candidate):
+        return {
+            **DEFAULT_XGBOOST_PARAMS,
+            "learning_rate": t522_candidate.learning_rate,
+            "n_estimators": t522_candidate.n_estimators,
+            "max_depth": t522_candidate.max_depth,
+            "min_child_weight": t522_candidate.min_child_weight,
+        }
+
+
+    def t522_fit_candidate_on_folds(t522_candidate, t522_folds_by_h):
+        """One candidate's {(fold_id, h): (Forecast, ...)}, over `t522_folds_by_h`."""
+        t522_features = XGBOOST_FEATURE_TABLES[t522_candidate.lags_per_node]
+        t522_xgb_params = t522_xgb_params_for(t522_candidate)
+        t522_forecasts_by_key = {}
+        for t522_h, t522_folds in t522_folds_by_h.items():
+            t522_target = cpi_pi_target_frames[t522_h]["target_value"]
+            t522_known_at = cpi_pi_target_frames[t522_h]["target_known_at"]
+            assert len(t522_target) == len(month_ends)
+            for t522_fold in t522_folds:
+                assert len(t522_features) == len(t522_fold.month_ends)
+                t522_model = FullPoolXGBoostBenchmark.fit(
+                    t522_fold, t522_h, t522_features, t522_target, t522_known_at,
+                    seed=0, xgb_params=t522_xgb_params,
+                )
+                t522_forecasts = t522_model.predict(t522_features)
+                t522_forecasts_by_key[(t522_fold.fold_id, t522_h)] = t522_forecasts
+                assert len(t522_forecasts) == len(t522_fold.test_positions)
+                assert all(np.isfinite(f.value) for f in t522_forecasts)
+        return t522_forecasts_by_key
+
+
+    def t522_candidate_harness_frame(t522_forecasts_by_key):
+        """Adapt one candidate's {(fold_id, h): (Forecast, ...)} into the harness's own row shape."""
+        t522_rows = []
+        for (t522_fold_id, t522_h), t522_forecasts in t522_forecasts_by_key.items():
+            t522_indexed = cpi_pi_target_frames[t522_h].set_index("origin")
+            for t522_forecast in t522_forecasts:
+                t522_target_row = t522_indexed.loc[t522_forecast.origin]
+                t522_rows.append({
+                    "fold_id": t522_fold_id, "h": t522_h, "origin": t522_forecast.origin,
+                    "target_value": (
+                        float(t522_target_row["target_value"]) if pd.notna(t522_target_row["target_value"]) else np.nan
+                    ),
+                    "forecast": float(t522_forecast.value),
+                })
+        t522_frame = pd.DataFrame(t522_rows, columns=["fold_id", "h", "origin", "target_value", "forecast"])
+        t522_frame["fold_id"] = t522_frame["fold_id"].astype(int)
+        t522_frame["h"] = t522_frame["h"].astype(int)
+        return t522_frame
+
+
+    XGBOOST_CANDIDATE_VALIDATION_FORECASTS = {}
+    for t522_candidate in XGBOOST_CANDIDATES:
+        t522_forecasts = t522_fit_candidate_on_folds(t522_candidate, T522_VALIDATION_FOLDS)
+        XGBOOST_CANDIDATE_VALIDATION_FORECASTS[t522_candidate.candidate_id] = t522_forecasts
+        print(f"xgboost candidate {t522_candidate.candidate_id} (validation): {len(t522_forecasts)} fitted")
+
+    XGBOOST_CANDIDATE_VALIDATION_HARNESS = {
+        t522_candidate_id: t522_candidate_harness_frame(t522_forecasts_by_key)
+        for t522_candidate_id, t522_forecasts_by_key in XGBOOST_CANDIDATE_VALIDATION_FORECASTS.items()
+    }
+
+    XGBOOST_SELECTIONS = {}
+    XGBOOST_FROZEN = {}
+    for t522_h in HORIZONS:
+        t522_required = validation_required_mask(T522_VALIDATION_FOLDS[t522_h], t522_h, t312_trim[t522_h])
+        t522_result = select_candidate("xgboost", t522_h, t522_required, XGBOOST_CANDIDATE_VALIDATION_HARNESS)
+        XGBOOST_SELECTIONS[t522_h] = t522_result
+        t522_winner = next(c for c in XGBOOST_CANDIDATES if c.candidate_id == t522_result.selected_candidate_id)
+        XGBOOST_FROZEN[t522_h] = freeze_selection(
+            t522_result,
+            candidate_params={
+                "learning_rate": t522_winner.learning_rate, "n_estimators": t522_winner.n_estimators,
+                "max_depth": t522_winner.max_depth, "min_child_weight": t522_winner.min_child_weight,
+                "lags_per_node": t522_winner.lags_per_node,
+            },
+        )
+
+    if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
+        XGBOOST_FROZEN = persist_benchmark_freeze(T6A_ROOT, XGBOOST_FROZEN)
+
+    print("\nxgboost selections (X1-X13, DU-009):")
+    for t522_h, t522_result in XGBOOST_SELECTIONS.items():
+        print(f"  h={t522_h}: winner={t522_result.selected_candidate_id} pooled_mse={t522_result.pooled_mse:.6f}")
+
+    # OOS rerun: only the frozen winner per horizon is fit on the test folds.
+    XGBOOST_FORECASTS = {}
+    for t522_h in HORIZONS:
+        t522_winner_id = XGBOOST_SELECTIONS[t522_h].selected_candidate_id
+        t522_winner = next(c for c in XGBOOST_CANDIDATES if c.candidate_id == t522_winner_id)
+        verify_freeze(
+            XGBOOST_FROZEN[t522_h], candidate_id=t522_winner_id,
+            candidate_params={
+                "learning_rate": t522_winner.learning_rate, "n_estimators": t522_winner.n_estimators,
+                "max_depth": t522_winner.max_depth, "min_child_weight": t522_winner.min_child_weight,
+                "lags_per_node": t522_winner.lags_per_node,
+            },
+        )
+        for t522_key, t522_forecast in XGBOOST_CANDIDATE_VALIDATION_FORECASTS[t522_winner_id].items():
+            if t522_key[1] == t522_h:
+                XGBOOST_FORECASTS[t522_key] = t522_forecast
+        if T6A_TEST_PERIOD and T522_TEST_FOLDS[t522_h]:
+            XGBOOST_FORECASTS.update(t522_fit_candidate_on_folds(t522_winner, {t522_h: T522_TEST_FOLDS[t522_h]}))
+
     t522_rows = []
-    for (t522_fold_id, t522_h), t522_forecasts in t522_forecasts_by_key.items():
-        t522_indexed = cpi_pi_target_frames[t522_h].set_index("origin")
-        for t522_forecast in t522_forecasts:
-            t522_target_row = t522_indexed.loc[t522_forecast.origin]
-            t522_rows.append({
-                "fold_id": t522_fold_id, "h": t522_h, "origin": t522_forecast.origin,
-                "target_value": (
-                    float(t522_target_row["target_value"]) if pd.notna(t522_target_row["target_value"]) else np.nan
-                ),
-                "forecast": float(t522_forecast.value),
-            })
-    t522_frame = pd.DataFrame(t522_rows, columns=["fold_id", "h", "origin", "target_value", "forecast"])
-    t522_frame["fold_id"] = t522_frame["fold_id"].astype(int)
-    t522_frame["h"] = t522_frame["h"].astype(int)
-    return t522_frame
+    for (t522_fold_id, t522_h), t522_forecasts in XGBOOST_FORECASTS.items():
+        t522_frame = cpi_pi_target_frames[t522_h].iloc[list(t312_folds[t522_h][t522_fold_id].test_positions)]
+        t522_actual = t522_frame["target_value"].to_numpy(dtype=float)
+        t522_pred = np.array([forecast.value for forecast in t522_forecasts])
+        t522_available = t522_frame["target_available"].to_numpy(dtype=bool) & np.isfinite(t522_actual)
+        t522_abs_error = np.abs(t522_pred[t522_available] - t522_actual[t522_available])
+        t522_rows.append({
+            "h": t522_h,
+            "fold_id": t522_fold_id,
+            "n_scored": int(t522_available.sum()),
+            "mae": float(t522_abs_error.mean()) if t522_available.any() else np.nan,
+        })
 
-
-XGBOOST_CANDIDATE_VALIDATION_FORECASTS = {}
-for t522_candidate in XGBOOST_CANDIDATES:
-    t522_forecasts = t522_fit_candidate_on_folds(t522_candidate, T522_VALIDATION_FOLDS)
-    XGBOOST_CANDIDATE_VALIDATION_FORECASTS[t522_candidate.candidate_id] = t522_forecasts
-    print(f"xgboost candidate {t522_candidate.candidate_id} (validation): {len(t522_forecasts)} fitted")
-
-XGBOOST_CANDIDATE_VALIDATION_HARNESS = {
-    t522_candidate_id: t522_candidate_harness_frame(t522_forecasts_by_key)
-    for t522_candidate_id, t522_forecasts_by_key in XGBOOST_CANDIDATE_VALIDATION_FORECASTS.items()
-}
-
-XGBOOST_SELECTIONS = {}
-XGBOOST_FROZEN = {}
-for t522_h in HORIZONS:
-    t522_required = validation_required_mask(T522_VALIDATION_FOLDS[t522_h], t522_h, t312_trim[t522_h])
-    t522_result = select_candidate("xgboost", t522_h, t522_required, XGBOOST_CANDIDATE_VALIDATION_HARNESS)
-    XGBOOST_SELECTIONS[t522_h] = t522_result
-    t522_winner = next(c for c in XGBOOST_CANDIDATES if c.candidate_id == t522_result.selected_candidate_id)
-    XGBOOST_FROZEN[t522_h] = freeze_selection(
-        t522_result,
-        candidate_params={
-            "learning_rate": t522_winner.learning_rate, "n_estimators": t522_winner.n_estimators,
-            "max_depth": t522_winner.max_depth, "min_child_weight": t522_winner.min_child_weight,
-            "lags_per_node": t522_winner.lags_per_node,
-        },
-    )
-
-if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
-    XGBOOST_FROZEN = persist_benchmark_freeze(T6A_ROOT, XGBOOST_FROZEN)
-
-print("\nxgboost selections (X1-X13, DU-009):")
-for t522_h, t522_result in XGBOOST_SELECTIONS.items():
-    print(f"  h={t522_h}: winner={t522_result.selected_candidate_id} pooled_mse={t522_result.pooled_mse:.6f}")
-
-# OOS rerun: only the frozen winner per horizon is fit on the test folds.
-XGBOOST_FORECASTS = {}
-for t522_h in HORIZONS:
-    t522_winner_id = XGBOOST_SELECTIONS[t522_h].selected_candidate_id
-    t522_winner = next(c for c in XGBOOST_CANDIDATES if c.candidate_id == t522_winner_id)
-    verify_freeze(
-        XGBOOST_FROZEN[t522_h], candidate_id=t522_winner_id,
-        candidate_params={
-            "learning_rate": t522_winner.learning_rate, "n_estimators": t522_winner.n_estimators,
-            "max_depth": t522_winner.max_depth, "min_child_weight": t522_winner.min_child_weight,
-            "lags_per_node": t522_winner.lags_per_node,
-        },
-    )
-    for t522_key, t522_forecast in XGBOOST_CANDIDATE_VALIDATION_FORECASTS[t522_winner_id].items():
-        if t522_key[1] == t522_h:
-            XGBOOST_FORECASTS[t522_key] = t522_forecast
-    if T6A_TEST_PERIOD and T522_TEST_FOLDS[t522_h]:
-        XGBOOST_FORECASTS.update(t522_fit_candidate_on_folds(t522_winner, {t522_h: T522_TEST_FOLDS[t522_h]}))
-
-t522_rows = []
-for (t522_fold_id, t522_h), t522_forecasts in XGBOOST_FORECASTS.items():
-    t522_frame = cpi_pi_target_frames[t522_h].iloc[list(t312_folds[t522_h][t522_fold_id].test_positions)]
-    t522_actual = t522_frame["target_value"].to_numpy(dtype=float)
-    t522_pred = np.array([forecast.value for forecast in t522_forecasts])
-    t522_available = t522_frame["target_available"].to_numpy(dtype=bool) & np.isfinite(t522_actual)
-    t522_abs_error = np.abs(t522_pred[t522_available] - t522_actual[t522_available])
-    t522_rows.append({
-        "h": t522_h,
-        "fold_id": t522_fold_id,
-        "n_scored": int(t522_available.sum()),
-        "mae": float(t522_abs_error.mean()) if t522_available.any() else np.nan,
-    })
-
-XGBOOST_SUMMARY = pd.DataFrame(t522_rows)
-assert len(XGBOOST_FORECASTS) == sum(                              # as SARIMA: test folds only with T6A_TEST_PERIOD
-    len(T522_VALIDATION_FOLDS[t522_h]) + (len(T522_TEST_FOLDS[t522_h]) if T6A_TEST_PERIOD else 0) for t522_h in HORIZONS)
-# Same end-of-sample shortfall as the SARIMA summary above: expected, not a bug.
-print(XGBOOST_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
-print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",
-      int(XGBOOST_SUMMARY["n_scored"].eq(0).sum()))
+    XGBOOST_SUMMARY = pd.DataFrame(t522_rows)
+    assert len(XGBOOST_FORECASTS) == sum(                              # as SARIMA: test folds only with T6A_TEST_PERIOD
+        len(T522_VALIDATION_FOLDS[t522_h]) + (len(T522_TEST_FOLDS[t522_h]) if T6A_TEST_PERIOD else 0) for t522_h in HORIZONS)
+    # Same end-of-sample shortfall as the SARIMA summary above: expected, not a bug.
+    print(XGBOOST_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
+    print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",
+          int(XGBOOST_SUMMARY["n_scored"].eq(0).sum()))
 
 
 # ## Phase 5 outcomes
@@ -6831,47 +5966,50 @@ print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",
 # Required: every (fold, h) either model found scoreable (a target label exists),
 # not just the ones SARIMA happened to converge on -- a fit failure must shrink
 # the comparison's scope, never silently shrink only one side of it.
-t5_sarima_valid = {(row.fold_id, row.h) for row in SARIMA_SUMMARY.itertuples() if row.n_scored > 0}
-t5_xgboost_valid = {(row.fold_id, row.h) for row in XGBOOST_SUMMARY.itertuples() if row.n_scored > 0}
-t5_required_scoreable = t5_sarima_valid | t5_xgboost_valid
-t5_common_valid = t5_sarima_valid & t5_xgboost_valid
-t5_missing = t5_required_scoreable - t5_common_valid
-
-if t5_missing:
-    print(
-        f"t5_comparison INCOMPLETE: {len(t5_missing)} of {len(t5_required_scoreable)} "
-        f"required, scoreable (fold, h) combinations lack a valid forecast from both "
-        f"models (see SARIMA_FIT_FAILURES above); the cross-model MAE table is not "
-        f"produced, since it would average the two models over different evaluation "
-        f"samples rather than a common-fold comparison."
-    )
-    for t5_fold_id, t5_h in sorted(t5_missing):
-        t5_reason = "no SARIMA fit" if (t5_fold_id, t5_h) not in t5_sarima_valid else "no XGBoost score"
-        print("  missing fold", t5_fold_id, "h", t5_h, ":", t5_reason)
+if T5_RECORDED is not None:
+    print("5-summary: skipped; the recorded panel at", T5_BENCH_ROOT, "holds no per-fold fit summaries, and 6a.2.4 compares the models from its rows")
 else:
-    # Restrict each summary to the required (fold, h) pairs before concatenating: either
-    # summary can also carry an end-of-sample (fold, h) with n_scored == 0 (expected, not
-    # a bug), which is correctly excluded from the comparison, not counted as a common row.
-    t5_sarima_restricted = SARIMA_SUMMARY[
-        SARIMA_SUMMARY.apply(lambda row: (row.fold_id, row.h) in t5_required_scoreable, axis=1)
-    ]
-    t5_xgboost_restricted = XGBOOST_SUMMARY[
-        XGBOOST_SUMMARY.apply(lambda row: (row.fold_id, row.h) in t5_required_scoreable, axis=1)
-    ]
-    t5_comparison = pd.concat([
-        t5_sarima_restricted.assign(model_id=SARIMABenchmark.MODEL_ID),
-        t5_xgboost_restricted.assign(model_id=FullPoolXGBoostBenchmark.MODEL_ID),
-    ], ignore_index=True)
-    t5_by_horizon = (
-        t5_comparison.groupby(["h", "model_id"])["mae"]
-        .mean()
-        .unstack("model_id")
-        .sort_index()
-    )
-    assert set(t5_comparison["model_id"]) == {SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID}
-    assert len(t5_comparison) == 2 * len(t5_required_scoreable)
-    print("t5_comparison complete:", len(t5_required_scoreable), "common scoreable folds")
-    print(t5_by_horizon.to_string())
+    t5_sarima_valid = {(row.fold_id, row.h) for row in SARIMA_SUMMARY.itertuples() if row.n_scored > 0}
+    t5_xgboost_valid = {(row.fold_id, row.h) for row in XGBOOST_SUMMARY.itertuples() if row.n_scored > 0}
+    t5_required_scoreable = t5_sarima_valid | t5_xgboost_valid
+    t5_common_valid = t5_sarima_valid & t5_xgboost_valid
+    t5_missing = t5_required_scoreable - t5_common_valid
+
+    if t5_missing:
+        print(
+            f"t5_comparison INCOMPLETE: {len(t5_missing)} of {len(t5_required_scoreable)} "
+            f"required, scoreable (fold, h) combinations lack a valid forecast from both "
+            f"models (see SARIMA_FIT_FAILURES above); the cross-model MAE table is not "
+            f"produced, since it would average the two models over different evaluation "
+            f"samples rather than a common-fold comparison."
+        )
+        for t5_fold_id, t5_h in sorted(t5_missing):
+            t5_reason = "no SARIMA fit" if (t5_fold_id, t5_h) not in t5_sarima_valid else "no XGBoost score"
+            print("  missing fold", t5_fold_id, "h", t5_h, ":", t5_reason)
+    else:
+        # Restrict each summary to the required (fold, h) pairs before concatenating: either
+        # summary can also carry an end-of-sample (fold, h) with n_scored == 0 (expected, not
+        # a bug), which is correctly excluded from the comparison, not counted as a common row.
+        t5_sarima_restricted = SARIMA_SUMMARY[
+            SARIMA_SUMMARY.apply(lambda row: (row.fold_id, row.h) in t5_required_scoreable, axis=1)
+        ]
+        t5_xgboost_restricted = XGBOOST_SUMMARY[
+            XGBOOST_SUMMARY.apply(lambda row: (row.fold_id, row.h) in t5_required_scoreable, axis=1)
+        ]
+        t5_comparison = pd.concat([
+            t5_sarima_restricted.assign(model_id=SARIMABenchmark.MODEL_ID),
+            t5_xgboost_restricted.assign(model_id=FullPoolXGBoostBenchmark.MODEL_ID),
+        ], ignore_index=True)
+        t5_by_horizon = (
+            t5_comparison.groupby(["h", "model_id"])["mae"]
+            .mean()
+            .unstack("model_id")
+            .sort_index()
+        )
+        assert set(t5_comparison["model_id"]) == {SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID}
+        assert len(t5_comparison) == 2 * len(t5_required_scoreable)
+        print("t5_comparison complete:", len(t5_required_scoreable), "common scoreable folds")
+        print(t5_by_horizon.to_string())
 
 
 # ## Phase 6a · Task 6a.2.4 — The baseline harness: six mandatory benchmarks on identical folds
@@ -6926,20 +6064,64 @@ def t6a24_forecast_dict_frame(forecasts_by_key):
     return frame
 
 
-t6a24_bridge = pd.concat(bridge_frames.values(), ignore_index=True).rename(
-    columns={"horizon_m": "h", "bridge_forecast": "forecast"},
-)[["fold_id", "h", "origin", "target_value", "forecast"]].copy()
-t6a24_bridge["fold_id"] = t6a24_bridge["fold_id"].astype(int)
-t6a24_bridge["h"] = t6a24_bridge["h"].astype(int)
-
-t6a24_frames = {
+t6a24_cheap_frames = {
     "matched_rw": t6a24_fold_frame(rw_frames, "rw_forecast", t312_folds),
     "atkeson_ohanian": t6a24_fold_frame(ao_frames, "ao_forecast", t312_folds),
     "seasonal_naive": t6a24_fold_frame(seasonal_frames, "seasonal_forecast", t312_folds),
-    "bridge_regression": t6a24_bridge,
-    SARIMABenchmark.MODEL_ID: t6a24_forecast_dict_frame(SARIMA_FORECASTS),
-    FullPoolXGBoostBenchmark.MODEL_ID: t6a24_forecast_dict_frame(XGBOOST_FORECASTS),
 }
+if T5_RECORDED is None:
+    t6a24_bridge = pd.concat(bridge_frames.values(), ignore_index=True).rename(
+        columns={"horizon_m": "h", "bridge_forecast": "forecast"},
+    )[["fold_id", "h", "origin", "target_value", "forecast"]].copy()
+    t6a24_bridge["fold_id"] = t6a24_bridge["fold_id"].astype(int)
+    t6a24_bridge["h"] = t6a24_bridge["h"].astype(int)
+    t6a24_fitted_frames = {
+        "bridge_regression": t6a24_bridge,
+        SARIMABenchmark.MODEL_ID: t6a24_forecast_dict_frame(SARIMA_FORECASTS),
+        FullPoolXGBoostBenchmark.MODEL_ID: t6a24_forecast_dict_frame(XGBOOST_FORECASTS),
+    }
+    t6a24_frames = {**t6a24_cheap_frames, **t6a24_fitted_frames}
+else:
+    # The three benchmarks above are recomputed from this tree's folds and targets; rows equal to the recorded
+    # ones are what show the recorded run was scored on them. Restrict each inline frame with the same PR-3.14
+    # split and active period(s) the recorded panel holds (validation alone, or validation + test under
+    # T6A_TEST_PERIOD). SARIMA is read, never persisted as a derived file: its forecasts are not deterministic
+    # across hosts (#241).
+    t6a24_audit_scoreable = {t6a24_h: set(t312_trim[t6a24_h].origins) for t6a24_h in HORIZONS}
+    t6a24_cheap_recorded = {}
+    for t6a24_model_id, t6a24_frame in t6a24_cheap_frames.items():
+        t6a24_val, t6a24_test = split_validation_test(
+            t6a24_frame, validation_scoreable_origins=t6a24_audit_scoreable,
+        )
+        t6a24_cheap_recorded[t6a24_model_id] = (
+            pd.concat([t6a24_val, t6a24_test], ignore_index=True)
+            if T6A_TEST_PERIOD
+            else t6a24_val.reset_index(drop=True)
+        )
+    T5_RECORDED.check_against_inline(t6a24_cheap_recorded)
+    print("6a.2.4: matched_rw, atkeson_ohanian and seasonal_naive equal the recorded panel's rows within 1e-12")
+    # Honor the recorded scored mask across all six models: the harness scores finite (target, forecast) pairs,
+    # so unscored rows have their forecast masked to NaN (leaving target_value intact for target-consistency
+    # checks) and any non-boolean mask or non-finite scored row is rejected as unrepresentable.
+    from abacus_core.recorded_benchmarks import RecordedBenchmarkError
+    t6a24_frames = {}
+    for t6a24_model_id in (
+        "matched_rw", "atkeson_ohanian", "seasonal_naive",
+        "bridge_regression", SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID,
+    ):
+        t6a24_frame = T5_RECORDED.frame(t6a24_model_id).copy()
+        t6a24_scored = T5_RECORDED.scored(t6a24_model_id)
+        if len(t6a24_scored) != len(t6a24_frame) or not pd.api.types.is_bool_dtype(t6a24_scored) or bool(t6a24_scored.isna().any()):
+            raise RecordedBenchmarkError(f"{t6a24_model_id}: recorded scored mask must be boolean with one entry per row")
+        t6a24_mask = t6a24_scored.to_numpy(dtype=bool)
+        t6a24_target = pd.to_numeric(t6a24_frame["target_value"], errors="coerce").to_numpy(dtype=float)
+        t6a24_forecast = pd.to_numeric(t6a24_frame["forecast"], errors="coerce").to_numpy(dtype=float)
+        if bool((t6a24_mask & ~(np.isfinite(t6a24_target) & np.isfinite(t6a24_forecast))).any()):
+            raise RecordedBenchmarkError(f"{t6a24_model_id}: recorded panel marks a non-finite target or forecast as scored")
+        if not bool(t6a24_mask.all()):
+            t6a24_frame["forecast"] = t6a24_forecast
+            t6a24_frame.loc[~t6a24_mask, "forecast"] = np.nan
+        t6a24_frames[t6a24_model_id] = t6a24_frame
 for t6a24_model_id, t6a24_frame in t6a24_frames.items():
     t6a24_summary = summarize(t6a24_frame, model_id=t6a24_model_id)
     print(t6a24_model_id, "rows:", len(t6a24_frame), "scored:", int(t6a24_summary["n_scored"].sum()))
@@ -6984,6 +6166,11 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
     # paired significance test across the whole panel), but ratio_vs_ao is pairwise -- each
     # model's own ratio against Atkeson-Ohanian uses only the origins that model and AO share,
     # never narrowed by some other model's own poor coverage (HTM3 review of PR #221; D-094).
+    t6a24_recorded = globals().get("T5_RECORDED")
+    if t6a24_recorded is not None:
+        t6a24_recorded.check_mase_denominators(
+            t6a24_label, t6a24_period_frames, t6a24_required[t6a24_label], mase_denominators,
+        )
     t6a24_headline = headline_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         required=t6a24_required[t6a24_label], prior_actuals=t6a24_prior_actuals,
@@ -7058,7 +6245,9 @@ t6a24_validation_paired_loss.head()
 from abacus_core.benchmarks.tuning import sarima_fallback_frame, selection_trace_frame
 from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
 
-if T6A_ROOT is not None:
+if T5_RECORDED is not None:
+    print("6a.2.4-persist: skipped; the benchmark panels, tables and selection trace are the recorded run's, at", T5_BENCH_ROOT)
+elif T6A_ROOT is not None:
     t6a24_freeze = read_benchmark_freeze(T6A_ROOT)
     if set(t6a24_freeze.configs) != {(f, h) for f in ("bridge", "sarima", "xgboost") for h in HORIZONS}:
         raise RuntimeError(f"the benchmark freeze holds {sorted(t6a24_freeze.configs)}, not every family at every horizon")
@@ -7112,6 +6301,7 @@ if os.environ.get("ABACUS_6A_WRITE_FREEZE_INPUTS") != "1":
     print("6a freeze-inputs: skipped; set ABACUS_6A_WRITE_FREEZE_INPUTS=1 to write the freeze CLI files")
 else:
     t6a_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6a_benchmark_root = Path(T5_BENCH_ROOT) if T5_BENCH_ROOT is not None else t6a_root
     t6a_inputs = t6a_root / "freeze-inputs"
     t6a_inputs.mkdir(parents=True, exist_ok=True)
     write_freeze_input(
@@ -7133,7 +6323,7 @@ else:
         )
     write_freeze_input(
         t6a_inputs / "benchmark-status.json",
-        list(benchmark_status_from_harness(read_benchmark_freeze(t6a_root).configs)),
+        list(benchmark_status_from_harness(read_benchmark_freeze(t6a_benchmark_root).configs)),
     )
     print("6a freeze-inputs: wrote", t6a_inputs)
 
@@ -7213,10 +6403,12 @@ print(f"6b.2.1 smoke: h=6 gate = {t6b21_gate.status} (synthetic - not an empiric
 # In[ ]:
 
 
-# 6b.2.1-run: the off-by-default real-data path. With ABACUS_6B_INFERENCE=1 it reads the two verified
-# panels under ABACUS_6B_ROOT (default ABACUS_6A_ROOT), requires ABACUS_6B_CASE and ABACUS_6B_ARM by name, and compares the
-# selected model against the six mandatory benchmarks on the notebook's own timing geometry. It fits
-# nothing, writes nothing, turns on no training flag and never falls back to synthetic or smoke.
+# 6b.2.1-run: the off-by-default real-data path. With ABACUS_6B_INFERENCE=1 it reads the verified model
+# panel under ABACUS_6B_ROOT (default ABACUS_6A_ROOT). It reads the verified benchmark panel and its test
+# freeze under T5_BENCH_ROOT when configured, or under the model root otherwise. It requires ABACUS_6B_CASE
+# and ABACUS_6B_ARM by name and compares the selected model against the six mandatory benchmarks on the
+# notebook's own timing geometry. It fits nothing, writes nothing, turns on no training flag and never
+# falls back to synthetic or smoke.
 import os
 from pathlib import Path
 
@@ -7229,6 +6421,8 @@ from abacus_core.tuning.oos import load_authority
 if os.environ.get("ABACUS_6B_INFERENCE") != "1":
     print("6b.2.1: skipped; set ABACUS_6B_INFERENCE=1 (with ABACUS_6B_ROOT or ABACUS_6A_ROOT, ABACUS_6B_CASE and ABACUS_6B_ARM) to read a verified panel pair")
 else:
+    from abacus_core.recorded_benchmarks import RecordedBenchmarkError, check_benchmark_freeze_matches_tuning
+
     t6b21_missing = [
         t6b21_name
         for t6b21_name in ("ABACUS_6B_CASE", "ABACUS_6B_ARM")
@@ -7245,10 +6439,11 @@ else:
     if not os.environ.get(t6b21_root_name):
         raise RuntimeError("STOP-6B21-INPUT: set ABACUS_6B_ROOT (a recorded run) or ABACUS_6A_ROOT to read a verified panel pair")
     t6b21_root = Path(os.environ[t6b21_root_name])
+    t6b21_benchmark_root = Path(T5_BENCH_ROOT) if T5_BENCH_ROOT is not None else t6b21_root
     t6b21_case = os.environ["ABACUS_6B_CASE"]
     t6b21_arm = os.environ["ABACUS_6B_ARM"]
     t6b21_model_dir = t6b21_root / "panels" / "stgnn"
-    t6b21_benchmark_dir = t6b21_root / "panels" / f"benchmarks-{t6b21_period}"
+    t6b21_benchmark_dir = t6b21_benchmark_root / "panels" / f"benchmarks-{t6b21_period}"
     for t6b21_dir in (t6b21_model_dir, t6b21_benchmark_dir):
         if not t6b21_dir.is_dir():
             raise RuntimeError(f"STOP-6B21-INPUT: no verified panel at {t6b21_dir}")
@@ -7260,19 +6455,86 @@ else:
             )
         t6b21_freeze, t6b21_freeze_expect = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
         t6b21_model_freeze = t6b21_freeze.freeze_digest
-        t6b21_benchmark_freeze_path = t6b21_root / "benchmarks" / "freeze.json"
+        t6b21_benchmark_freeze_path = t6b21_benchmark_root / "benchmarks" / "freeze.json"
         if not t6b21_benchmark_freeze_path.is_file():
             raise RuntimeError(f"STOP-6B21-INPUT: no benchmark freeze at {t6b21_benchmark_freeze_path}")
-        t6b21_benchmark_freeze = read_benchmark_freeze(t6b21_root).digest
+        t6b21_benchmark_stored_freeze = read_benchmark_freeze(t6b21_benchmark_root)
+        check_benchmark_freeze_matches_tuning(t6b21_benchmark_stored_freeze.configs, t6b21_freeze)
+        t6b21_benchmark_freeze = t6b21_benchmark_stored_freeze.digest
+        t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
+        t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
     else:
         t6b21_model_freeze, t6b21_benchmark_freeze = None, None
-    t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
-    t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
+        t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
+        try:
+            t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=None)
+        except ValueError as t6b21_err:
+            if "ran under freeze" not in str(t6b21_err):
+                raise
+            t6b21_benchmark_freeze_path = t6b21_benchmark_root / "benchmarks" / "freeze.json"
+            if not t6b21_benchmark_freeze_path.is_file():
+                raise RecordedBenchmarkError(
+                    f"{t6b21_benchmark_dir}: freeze_digest mismatch: "
+                    f"no benchmark freeze at {t6b21_benchmark_freeze_path} ({t6b21_err})"
+                ) from t6b21_err
+            t6b21_benchmark_freeze = read_benchmark_freeze(t6b21_benchmark_root).digest
+            try:
+                t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
+            except ValueError as t6b21_freeze_err:
+                if "ran under freeze" in str(t6b21_freeze_err):
+                    raise RecordedBenchmarkError(
+                        f"{t6b21_benchmark_dir}: freeze_digest mismatch: {t6b21_freeze_err}"
+                    ) from t6b21_freeze_err
+                raise
+    if t6b21_benchmark.manifest["period"] != t6b21_period:
+        raise RecordedBenchmarkError(
+            f"{t6b21_benchmark_dir}: period is {t6b21_benchmark.manifest['period']!r}, not {t6b21_period!r}"
+        )
+    if t6b21_benchmark.manifest["freeze_digest"] != t6b21_benchmark_freeze and not (
+        t6b21_period == "validation" and t6b21_benchmark.manifest["freeze_digest"] is None
+    ):
+        raise RecordedBenchmarkError(
+            f"{t6b21_benchmark_dir}: freeze_digest is {t6b21_benchmark.manifest['freeze_digest']}, "
+            f"not {t6b21_benchmark_freeze}"
+        )
+    if t6b21_period == "test":
+        check_benchmark_freeze_matches_tuning(
+            t6b21_benchmark_stored_freeze.configs,
+            t6b21_freeze,
+            panel=t6b21_benchmark.panel,
+        )
     t6b21_benchmarks = t6b21_inference.mandatory_benchmarks()
-    # 6a.2.4 persists the benchmarks under their harness model ids; the battery names them by registry id.
-    # compare_panels still refuses any id set that is not exactly the six, so a missed rename cannot pass.
-    t6b21_registry_ids = {"matched_rw": "matched_random_walk", "bridge_regression": "bridge",
-                          "sarima_univariate": "sarima", "xgboost_full_pool": "xgboost"}
+    t6b21_benchmark_aliases = {
+        "matched_rw": "matched_random_walk",
+        "bridge_regression": "bridge",
+        "sarima_univariate": "sarima",
+        "xgboost_full_pool": "xgboost",
+    }
+    t6b21_benchmark_id_map = {
+        **{t6b21_id: t6b21_id for t6b21_id in t6b21_benchmarks},
+        **t6b21_benchmark_aliases,
+    }
+    t6b21_raw_benchmark_ids = set(t6b21_benchmark.panel["model_id"].tolist())
+    t6b21_extra_benchmark_ids = sorted(
+        t6b21_raw_benchmark_ids - set(t6b21_benchmark_id_map),
+        key=repr,
+    )
+    if t6b21_extra_benchmark_ids:
+        raise ValueError(
+            f"STOP-6B21-INPUT: benchmark panel carries unexpected model_id value(s) {t6b21_extra_benchmark_ids}"
+        )
+    t6b21_alias_collisions = sorted(
+        (t6b21_alias, t6b21_canonical)
+        for t6b21_alias, t6b21_canonical in t6b21_benchmark_aliases.items()
+        if t6b21_alias in t6b21_raw_benchmark_ids and t6b21_canonical in t6b21_raw_benchmark_ids
+    )
+    if t6b21_alias_collisions:
+        raise ValueError(
+            "STOP-6B21-INPUT: benchmark panel collides persisted and catalogue model_id aliases "
+            f"{t6b21_alias_collisions}"
+        )
+    t6b21_benchmark_panel = t6b21_benchmark.panel.copy()
+    t6b21_benchmark_panel["model_id"] = t6b21_benchmark_panel["model_id"].map(t6b21_benchmark_id_map)
     t6b21_reports = {}
     for t6b21_h in HORIZONS:
         if t6b21_period == "test":
@@ -7305,10 +6567,11 @@ else:
             & (t6b21_model.panel["case"] == t6b21_case)
             & (t6b21_model.panel["arm"] == t6b21_arm)
         ]
-        t6b21_benchmark_rows = t6b21_benchmark.panel.loc[t6b21_benchmark.panel["h"] == t6b21_h].replace({"model_id": t6b21_registry_ids})
+        t6b21_benchmark_rows = t6b21_benchmark_panel.loc[t6b21_benchmark_panel["h"] == t6b21_h]
         if t6b21_model_rows.empty or t6b21_benchmark_rows.empty:
             raise RuntimeError(
-                f"STOP-6B21-INPUT: no h={t6b21_h} rows for case {t6b21_case!r} arm {t6b21_arm!r} under {t6b21_root}"
+                f"STOP-6B21-INPUT: no h={t6b21_h} rows for case {t6b21_case!r} arm {t6b21_arm!r} "
+                f"under model root {t6b21_root} and benchmark root {t6b21_benchmark_root}"
             )
         t6b21_reports[t6b21_h] = t6b21_inference.compare_panels(
             t6b21_model_rows,
