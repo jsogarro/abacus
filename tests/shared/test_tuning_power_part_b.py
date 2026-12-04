@@ -15,7 +15,7 @@ from abacus_core.attribution import ARM_MODEL_IDS
 from abacus_core.model.artefacts import panel_model_id
 from abacus_core.model.decoder import ZERO_GRAPH_ARM, build_stgnn
 from abacus_core.model.edges import EdgeIndex, EdgeKey, RELATION_MACRO_TO_CORPORATE, RELATION_MACRO_TO_MACRO
-from abacus_core.model.fold_fit import FoldGraph
+from abacus_core.model.fold_fit import FoldGraph, V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS
 from abacus_core.model.loss import TargetScale
 from abacus_core.model.run_specs import RunSpec, enumerate_runs
 from abacus_core.model.walkforward import run_matrix
@@ -344,6 +344,32 @@ class PowerLauncherBoundaryTests(unittest.TestCase):
                          code_commit=COMMIT, project_root=PROJECT_ROOT, screen="power")
         self.assertFalse((self.root / "mislabeled").exists())
 
+    def test_registered_validation_uses_bundle_graphs_with_same_fold_dates(self) -> None:
+        from abacus_core.tuning.bundle import load_bundle
+        from abacus_core.tuning.power_launch import _provider_for_power_validation
+        from abacus_core.tuning.providers import canonical_provider
+
+        path = self.root / "power-provider"
+        write_bundle(self.inputs, self.records, path, code_commit=COMMIT,
+                     project_root=PROJECT_ROOT, screen="power")
+        bundle = load_bundle(path)
+        key = next(iter(bundle.inputs.graphs))
+        graph = bundle.inputs.graphs[key]
+        changed_edges = torch.zeros((2, 0), dtype=torch.int64) if graph.edge_index.numel() else (
+            torch.tensor([[0], [1]], dtype=torch.int64)
+        )
+        different = replace(graph, edge_index=changed_edges,
+                            edge_type=torch.zeros(changed_edges.shape[1], dtype=torch.int64),
+                            record_digest="")
+        supplied_inputs = replace(bundle.inputs, graphs={**bundle.inputs.graphs, key: different})
+        supplied = canonical_provider(supplied_inputs)
+        self.assertEqual(supplied.fold(key[0], key[1]).test_positions,
+                         canonical_provider(bundle.inputs).fold(key[0], key[1]).test_positions)
+        self.assertNotEqual(supplied.graph(*key).edge_index.tolist(), graph.edge_index.tolist())
+        selected = _provider_for_power_validation(supplied, bundle, allow_unregistered_device=False)
+        self.assertEqual(selected.graph(*key).edge_index.tolist(), graph.edge_index.tolist())
+        self.assertIs(_provider_for_power_validation(supplied, bundle, allow_unregistered_device=True), supplied)
+
     def test_retry_preserves_selection_receipt_and_freeze(self) -> None:
         from abacus_core.experiment_contracts import ContractViolation
         from abacus_core.tuning.power_launch import _commit_recorded_selection
@@ -520,6 +546,7 @@ class V11FreezeRoundTripTests(unittest.TestCase):
             "plan_digest": SearchPlan.baseline().digest,
             "registry_digest": v11_registry_digest(self.registry),
             "device": "cpu",
+            "development_run": True,
             "started_at_utc": STARTED,
             "bundle": {"content_digest": self.bundle.manifest.content_digest},
             "selections": cells,
@@ -607,11 +634,13 @@ class V21FreezeRoundTripTests(unittest.TestCase):
 
     def _lock_trace(self, winner: str) -> dict[str, object]:
         layers, _, _, _ = decode_pass1_id(winner)
-        other = pass1_id(rgat_layers=layers, learning_rate=0.03, weight_decay=3.0, epochs=200)
+        rows = next(iter(self.registry.pass1_by_horizon.values()))
         return {
             "evaluations": [
-                {"candidate_id": winner, "loss": 0.2, "complete": True},
-                {"candidate_id": other, "loss": 0.9, "complete": True},
+                {"candidate_id": row.candidate_id,
+                 "loss": 0.2 if row.candidate_id == winner else 0.9,
+                 "complete": True}
+                for row in rows if row.rgat_layers == layers
             ],
             "winner": winner,
         }
@@ -630,9 +659,7 @@ class V21FreezeRoundTripTests(unittest.TestCase):
                     rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
                 )
                 g15, g20 = floor_cross_ids(g30)
-                other = pass2_id(
-                    rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
-                )
+                pass2_rows = self.registry.pass2_by_cell[(horizon, case)]
                 cells.append({
                     "cell_id": Cell(horizon=horizon, supervision=case).cell_id,
                     "horizon": horizon,
@@ -644,8 +671,11 @@ class V21FreezeRoundTripTests(unittest.TestCase):
                     "df_floor": 15,
                     "lock": lock,
                     "trace": [
-                        {"candidate_id": g30, "loss": 0.5, "complete": True, "eligible": True},
-                        {"candidate_id": other, "loss": 0.8, "complete": True, "eligible": True},
+                        {"candidate_id": row.candidate_id,
+                         "loss": 0.5 if row.candidate_id == g30 else 0.8,
+                         "complete": True, "eligible": True}
+                        for row in pass2_rows
+                    ] + [
                         {"candidate_id": g15, "loss": 0.3, "complete": True, "eligible": True},
                         {"candidate_id": g20, "loss": 0.6, "complete": True, "eligible": True},
                     ],
@@ -654,9 +684,12 @@ class V21FreezeRoundTripTests(unittest.TestCase):
             "plan_digest": v2_search_plan().digest,
             "registry_digest": v21_registry_digest(self.registry),
             "device": "cpu",
+            "development_run": True,
             "started_at_utc": STARTED,
             "bundle": {"content_digest": self.bundle.manifest.content_digest},
-            "pass1": {str(h): {"trace": lock["1"]["evaluations"], "lock": {"1": lock_winner_1, "2": lock_winner_2}} for h in HORIZONS},
+            "pass1": {str(h): {"rows": [dict(row, eligible=True) for depth in ("1", "2")
+                                            for row in lock[depth]["evaluations"]],
+                                "lock": lock} for h in HORIZONS},
             "selections": cells,
         }
         document[SELECTION_SEAL_FIELD] = selection_seal(document)
@@ -714,7 +747,7 @@ class V21FreezeRoundTripTests(unittest.TestCase):
                 freeze_id="registered-validation-2026-12-v2.1", mase_reference=MASE,
                 allow_unregistered_device=True, selection_path=path,
             )
-        self.assertIn("not the -G15 or -G20 row of the Pass 2 winner", str(refused.exception))
+        self.assertIn("Pass 2 rows differ from the approved table", str(refused.exception))
     def test_v21_budget_hours_cover_pass2_and_the_floor_cross(self) -> None:
         import inspect
 
@@ -746,10 +779,7 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         from abacus_core.tuning.power_launch import _pass2_new_fits
         from abacus_core.tuning.protocol import HORIZONS, VALIDATION_SEEDS
         from abacus_core.tuning.v2_launch import _is_held_pass2
-        from abacus_core.tuning.v2_registry import cell_settings_from_v1_cells
-
-        settings = cell_settings_from_v1_cells(load_frozen(V1_FREEZE).cells)
-        registry = build_v21_registry(settings)
+        registry = build_v21_registry(_settings())
         held = sum(
             1
             for (_horizon, case), rows in registry.pass2_by_cell.items()
@@ -796,10 +826,12 @@ class V21FreezeRoundTripTests(unittest.TestCase):
             self: ProviderStagedRunner, cell: Cell, config_id: str, seed: int, folds: tuple[int, ...],
         ) -> ResultRecord:
             level = 0.0 if config_id == v11_baseline_id(HEAD) else 1.0
-            values = np.full(2, level, dtype=np.float64)
+            count = sum(len(fold.test_positions) for fold in self.fold_windows(cell.horizon)
+                        if fold.fold_id in folds)
+            values = np.full(count, level, dtype=np.float64)
             return ResultRecord(
                 cell=cell, config_id=config_id, seed=seed, folds=folds,
-                predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+                predictions=values, labels=np.zeros(count, dtype=np.float64), mask=np.ones(count, dtype=bool),
             )
 
         with mock.patch.object(ProviderStagedRunner, "run", fake_run):
@@ -847,8 +879,6 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         from abacus_core.tuning.power_launch import run_v11_test, run_v11_validation
         from abacus_core.tuning.runner import ProviderStagedRunner
         from abacus_core.tuning.search import ResultRecord
-        from abacus_core.tuning.v2_registry import cell_settings_from_v1_cells
-
         synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
         records = records_for(synthetic.canonical_inputs)
         temporary = tempfile.TemporaryDirectory()
@@ -863,11 +893,11 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         }
         expect = root / "expect.json"
         expect.write_text(json.dumps({"manifests": manifests}), encoding="utf-8")
-        settings = cell_settings_from_v1_cells(load_frozen(V1_FREEZE).cells)
+        settings = _settings()
         registry = build_v11_registry({key: head for key, (head, _floor) in settings.items()})
         expected = ExpectedContext.approved(
             variant={"network": "v1", "screen": "power", "screen_policy": dict(SCREEN_POLICY)},
-            v1_freeze_path=V1_FREEZE,
+            cell_settings=settings,
             manifests=expected_context(str(expect)).manifests,
         )
 
@@ -875,10 +905,12 @@ class V21FreezeRoundTripTests(unittest.TestCase):
             self: ProviderStagedRunner, cell: Cell, config_id: str, seed: int, folds: tuple[int, ...],
         ) -> ResultRecord:
             level = 0.0 if config_id.endswith(f"-{BASELINE_NEURAL_ID}-G{INITIAL_DF_FLOOR}") else 1.0
-            values = np.full(2, level, dtype=np.float64)
+            count = sum(len(fold.test_positions) for fold in self.fold_windows(cell.horizon)
+                        if fold.fold_id in folds)
+            values = np.full(count, level, dtype=np.float64)
             return ResultRecord(
                 cell=cell, config_id=config_id, seed=seed, folds=folds,
-                predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+                predictions=values, labels=np.zeros(count, dtype=np.float64), mask=np.ones(count, dtype=bool),
             )
 
         with mock.patch.object(ProviderStagedRunner, "run", fake_run):
@@ -903,10 +935,12 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         expect.write_text(json.dumps({
             "manifests": manifests, "geometry": geometry, "masks": masks,
         }), encoding="utf-8")
-        checked = expected_context(
-            str(expect), variant={"network": "v1", "screen": "power", "screen_policy": dict(SCREEN_POLICY)},
-        )
+        checked = replace(expected, geometry={key: OriginGeometry.from_dict(value) for key, value in geometry.items()},
+                          masks=masks)
         self.assertIsInstance(next(iter(checked.geometry.values())), OriginGeometry)  # type: ignore[union-attr]
+        context_patch = mock.patch("abacus_core.tuning.cli.expected_context", return_value=checked)
+        context_patch.start()
+        self.addCleanup(context_patch.stop)
 
         calls: list[tuple[int, int, int]] = []
 
@@ -957,8 +991,6 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         self.assertEqual(manifest[0]["floor"], INITIAL_DF_FLOOR)
         self.assertIn("mde", manifest[0])
 
-        from dataclasses import replace
-
         def mismatched(horizon: int, fold_id: int, floor: int) -> PowerGraphRecord:
             return replace(build_test_graph(horizon, fold_id, floor), n_obs=(100,))
 
@@ -989,7 +1021,7 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         from abacus_core.tuning.power_launch import run_v21_validation
         from abacus_core.tuning.search import ResultRecord
         from abacus_core.tuning.v2_launch import V2HorizonLock, V2Selection, evaluations_from_records
-        from abacus_core.tuning.v2_registry import cell_settings_from_v1_cells, pass1_lock
+        from abacus_core.tuning.v2_registry import pass1_lock
 
         synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
         records = records_for(synthetic.canonical_inputs)
@@ -1006,7 +1038,7 @@ class V21FreezeRoundTripTests(unittest.TestCase):
                 "overlap_pairs_digest": "4" * 64,
             }
         }), encoding="utf-8")
-        settings = cell_settings_from_v1_cells(load_frozen(V1_FREEZE).cells)
+        settings = _settings()
         registry = build_v21_registry(settings)
         expected = ExpectedContext.approved(
             variant={
@@ -1015,7 +1047,7 @@ class V21FreezeRoundTripTests(unittest.TestCase):
                 "screen": "power",
                 "screen_policy": dict(SCREEN_POLICY),
             },
-            v1_freeze_path=V1_FREEZE,
+            cell_settings=settings,
             manifests=expected_context(str(expect)).manifests,
         )
         lock_1 = pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20)
@@ -1023,11 +1055,12 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         other_1 = pass1_id(rgat_layers=1, learning_rate=0.03, weight_decay=3.0, epochs=200)
 
         def one(cell: Cell, config_id: str, level: float) -> tuple[ResultRecord, ...]:
-            values = np.full(2, level, dtype=np.float64)
+            count = len(synthetic.fold(cell.horizon, 0).test_positions)
+            values = np.full(count, level, dtype=np.float64)
             return tuple(
                 ResultRecord(
                     cell=cell, config_id=config_id, seed=seed, folds=(0,),
-                    predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+                    predictions=values, labels=np.zeros(count, dtype=np.float64), mask=np.ones(count, dtype=bool),
                 )
                 for seed in (0, 1, 2)
             )
@@ -1041,7 +1074,10 @@ class V21FreezeRoundTripTests(unittest.TestCase):
             rows = one(cpi, lock_1, 0.1) + one(cpi, other_1, 0.9) + one(cpi, lock_2, 0.1)
             pass1[horizon] = rows
             locks[horizon] = V2HorizonLock(
-                horizon=horizon, by_depth=pass1_lock(evaluations_from_records(rows, {}, cpi)),
+                horizon=horizon,
+                by_depth=pass1_lock(evaluations_from_records(
+                    rows, {0: synthetic.fold(horizon, 0)}, cpi,
+                )),
             )
             for case, lam in (("cpi_only", 0.0), ("forecast_all", 0.2)):
                 cell = Cell(horizon=horizon, supervision=case)
@@ -1050,9 +1086,15 @@ class V21FreezeRoundTripTests(unittest.TestCase):
                 )
                 pass2[(horizon, case)] = one(cell, g30, 0.5)
                 winners[(horizon, case)] = g30
+        expected = replace(
+            expected,
+            v2_pass1_ids=dict.fromkeys(HORIZONS, (lock_1, other_1, lock_2)),
+            v2_pass2_ids={key: (candidate,) for key, candidate in winners.items()},
+        )
         prepared = V2Selection(
             plan_digest=expected.plan_digest, registry_digest=expected.registry_digest,
-            device="cpu", pass1=pass1, locks=locks, pass2=pass2, winners=winners,
+            device="cpu", pass1=pass1, pass1_evaluations={}, locks=locks,
+            pass2=pass2, pass2_evaluations={}, winners=winners, development_run=True,
         )
 
         def fake_dispatch(jobs: list[tuple[object, ...]], *, workers: int) -> list[ResultRecord]:
@@ -1064,23 +1106,33 @@ class V21FreezeRoundTripTests(unittest.TestCase):
                 seed = int(job[5])  # type: ignore[arg-type]
                 fold_id = int(job[6])  # type: ignore[arg-type]
                 level = 0.1 if config_id.endswith("-G15") else 0.9
-                values = np.full(2, level, dtype=np.float64)
+                count = len(synthetic.fold(cell.horizon, fold_id).test_positions)
+                values = np.full(count, level, dtype=np.float64)
                 out.append(ResultRecord(
                     cell=cell, config_id=config_id, seed=seed, folds=(fold_id,),  # type: ignore[arg-type]
-                    predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+                    predictions=values, labels=np.zeros(count, dtype=np.float64), mask=np.ones(count, dtype=bool),
                 ))
             return out
 
-        with mock.patch("abacus_core.tuning.power_launch.run_v2_validation", return_value=prepared), \
+        def search_after_clock(*_args: object, **_kwargs: object) -> V2Selection:
+            clock.assert_called_once()
+            return prepared
+
+        with mock.patch("abacus_core.tuning.power_launch._utc_now", return_value=STARTED) as clock, \
+                mock.patch("abacus_core.tuning.power_launch._run_v2_search", side_effect=search_after_clock) as search, \
                 mock.patch("abacus_core.tuning.v2_launch._dispatch", fake_dispatch):
             run_v21_validation(
                 synthetic, registry, seconds_per_fit=1.0, workers=1, device="cpu",
                 selection_path=root / "selection.json", freeze_path=root / "freeze.json",
                 freeze_id="registered-validation-2026-12-v2.1", expected=expected, mase_reference=MASE,
-                allow_unregistered_device=True, started_at_utc=STARTED,
+                allow_unregistered_device=True,
                 bundle_out=root / "bundle", bundle_inputs=synthetic.canonical_inputs,
                 bundle_records=records, code_commit=COMMIT, project_root=PROJECT_ROOT,
             )
+        self.assertIs(search.call_args.args[0], synthetic)
+        clock.assert_called_once()
+        self.assertEqual(search.call_args.kwargs["checkpoints"], V2_EPOCH_CHECKPOINTS)
+        self.assertEqual(search.call_args.kwargs["pass1_epochs"], V2_MAX_EPOCHS)
         loaded = load_frozen(root / "freeze.json")
         self.assertEqual(loaded.variant.network, "v2")  # type: ignore[union-attr]
         self.assertEqual(loaded.variant.screen, "power")  # type: ignore[union-attr]

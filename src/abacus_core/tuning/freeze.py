@@ -1661,7 +1661,11 @@ def write_freeze(record: FreezeRecord, path: str | Path) -> str:
         indent=2,
         allow_nan=False,
     )
-    target.write_text(text + "\n", encoding="utf-8", newline="\n")
+    try:
+        with target.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(text + "\n")
+    except FileExistsError as error:
+        raise FreezeViolation(f"refusing to overwrite the existing freeze {target.name!r}") from error
     return record.freeze_digest
 
 
@@ -1796,6 +1800,10 @@ class ExpectedContext:
     masks: Mapping[str, str] | None = None
     variant: FreezeVariant | None = None
     v2_pass2_ids: Mapping[tuple[int, str], tuple[str, ...]] | None = None
+    v2_pass1_ids: Mapping[int, tuple[str, ...]] | None = None
+    v1_graphs: Mapping[tuple[int, str], GraphProvenance] | None = None
+    v1_benchmarks: tuple[BenchmarkFreeze, ...] | None = None
+    cell_heads: Mapping[tuple[int, str], HeadProfile] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.policy, FixedPolicy):
@@ -1812,6 +1820,26 @@ class ExpectedContext:
         _require_int_tuple("expected folds", self.folds)
         if self.manifests is not None and not isinstance(self.manifests, FreezeManifests):
             raise FreezeViolation("expected manifests must be FreezeManifests")
+        if self.v1_graphs is not None:
+            if not isinstance(self.v1_graphs, Mapping) or not self.v1_graphs:
+                raise FreezeViolation("v1_graphs must be a nonempty mapping")
+            for graph in self.v1_graphs.values():
+                if not isinstance(graph, GraphProvenance):
+                    raise FreezeViolation("v1_graphs values must be GraphProvenance")
+        if self.v1_benchmarks is not None:
+            if not isinstance(self.v1_benchmarks, tuple):
+                raise FreezeViolation("v1_benchmarks must be a tuple")
+            for item in self.v1_benchmarks:
+                if not isinstance(item, BenchmarkFreeze):
+                    raise FreezeViolation("v1_benchmarks must be BenchmarkFreeze records")
+        if self.variant is not None and self.cell_heads is None:
+            raise FreezeViolation("a variant context must bind each frozen v1 cell head")
+        if self.cell_heads is not None:
+            wanted = {(cell.horizon, cell.supervision) for cell in self.cells}
+            if set(self.cell_heads) != wanted or any(
+                not isinstance(head, HeadProfile) for head in self.cell_heads.values()
+            ):
+                raise FreezeViolation("cell_heads must name one HeadProfile for every approved cell")
 
     @classmethod
     def approved(
@@ -1887,10 +1915,14 @@ class ExpectedContext:
                     network=str(variant["network"]),
                     network_policy=dict(policy_raw),
                 )
+        v1_graphs: dict[tuple[int, str], GraphProvenance] | None = None
+        v1_benchmarks = None
         if cell_settings is None:
             record = v1_freeze
             if record is None:
-                path = Path(v1_freeze_path or "verification/6a-freeze/freeze.json")
+                if v1_freeze_path is None:
+                    raise FreezeViolation("v2 requires an explicit v1 freeze record or metadata path")
+                path = Path(v1_freeze_path)
                 record = load_frozen(path)
             v1_check = check_freeze(record, cls.approved())
             if not v1_check.ok:
@@ -1899,6 +1931,12 @@ class ExpectedContext:
                     + "; ".join(v1_check.reasons)
                 )
             cell_settings = cell_settings_from_v1_cells(record.cells)
+            if parsed.screen == "original":
+                v1_graphs = {
+                    (item.cell.horizon, item.cell.supervision): item.graph
+                    for item in record.cells
+                }
+            v1_benchmarks = tuple(record.benchmarks)
         if parsed.screen == "power" and parsed.network == "v1":
             heads = {key: head for key, (head, _floor) in cell_settings.items()}
             v11 = build_v11_registry(heads)
@@ -1916,6 +1954,7 @@ class ExpectedContext:
                 geometry=geometry,
                 masks=masks,
                 variant=parsed,
+                cell_heads={key: head for key, (head, _floor) in cell_settings.items()},
             )
         if parsed.screen == "power":
             registry = build_v21_registry(cell_settings)
@@ -1942,6 +1981,11 @@ class ExpectedContext:
                 key: tuple(row.candidate_id for row in registry.pass2_by_cell[key])
                 for key in registry.pass2_by_cell
             },
+            v1_graphs=v1_graphs,
+            v2_pass1_ids={h: tuple(row.candidate_id for row in rows)
+                          for h, rows in registry.pass1_by_horizon.items()},
+            v1_benchmarks=v1_benchmarks,
+            cell_heads={key: head for key, (head, _floor) in cell_settings.items()},
         )
 
 
@@ -1968,37 +2012,22 @@ class FreezeCheck:
         return "FAIL: " + "; ".join(self.reasons)
 
 
-def _is_pass2_winner_floor_cross(
-    item: CellFreeze,
-    allowed: tuple[str, ...],
-    cid: str,
-    *,
-    layers: int,
-    lags: int,
-    hidden: int,
-    dropout: float,
-    lam: float,
-) -> bool:
-    """A power-screen floor row is only the Pass 2 winner's ``-G15`` or ``-G20``."""
-    from .power_registry import floor_cross_ids
-    from .v2_registry import pass2_id as _pass2_id
-
-    try:
-        g30 = _pass2_id(
-            rgat_layers=layers, lags=lags, hidden=hidden, dropout=dropout,
-            lam=lam, df_floor=INITIAL_DF_FLOOR,
-        )
-        crossed = floor_cross_ids(g30)
-    except ContractViolation:
-        return False
-    pass2_rows = tuple(row for row in item.selection.evaluations if row.candidate_id in allowed)
-    if not pass2_rows:
-        return False
-    try:
-        pass2_winner = select_min_mse(pass2_rows)
-    except ContractViolation:
-        return False
-    return g30 == pass2_winner and cid in crossed
+def _check_v2_horizon_locks(record: FreezeRecord, reasons: list[str]) -> None:
+    """Both cells of a horizon carry the same Pass 1 lock (DU-020)."""
+    by_horizon: dict[int, dict[str, Mapping[int, SelectionTrace]]] = {}
+    for item in record.cells:
+        if item.lock is None:
+            continue
+        by_horizon.setdefault(item.cell.horizon, {})[item.cell.supervision] = item.lock
+    for horizon, locks in sorted(by_horizon.items()):
+        cpi = locks.get("cpi_only")
+        forecast = locks.get("forecast_all")
+        if cpi is None or forecast is None:
+            continue
+        if dict(cpi) != dict(forecast):
+            reasons.append(
+                f"horizon {horizon}: CPI-only and forecast-all Pass 1 locks differ"
+            )
 
 
 def _check_v2_cell(
@@ -2031,50 +2060,69 @@ def _check_v2_cell(
         reasons.append(
             f"{cell_id}: selected settings do not match Pass 2 id {item.selected_candidate_id!r}"
         )
-    lock_trace = item.lock.get(layers)
-    if lock_trace is None:
+    from .v2_registry import decode_pass1_id
+
+    if expected.v2_pass1_ids is not None:
+        approved = expected.v2_pass1_ids.get(item.cell.horizon, ())
+        depths = {decode_pass1_id(candidate)[0] for candidate in approved}
+        if set(item.lock) != depths:
+            reasons.append(f"{cell_id}: Pass 1 lock depths differ from the approved table")
+        for depth, trace in item.lock.items():
+            required = {candidate for candidate in approved if decode_pass1_id(candidate)[0] == depth}
+            if {row.candidate_id for row in trace.evaluations} != required:
+                reasons.append(f"{cell_id}: Pass 1 rows differ from the approved table")
+    if layers not in item.lock:
         reasons.append(f"{cell_id}: Pass 1 lock has no depth {layers}")
-    else:
+    for depth, lock_trace in sorted(item.lock.items()):
         reproduced = select_min_mse(lock_trace.evaluations)
         if reproduced != lock_trace.winner:
             reasons.append(
-                f"{cell_id}: lock depth {layers} records {lock_trace.winner!r} but the "
+                f"{cell_id}: lock depth {depth} records {lock_trace.winner!r} but the "
                 f"minimum is {reproduced!r}"
             )
-        from .v2_registry import decode_pass1_id
-
         try:
             lock_layers, lr, wd, epochs = decode_pass1_id(lock_trace.winner)
         except ContractViolation as error:
             reasons.append(f"{cell_id}: {error}")
-        else:
-            if lock_layers != layers:
-                reasons.append(f"{cell_id}: lock winner depth {lock_layers} is not {layers}")
-            if (
-                neural.learning_rate != lr
-                or neural.weight_decay != wd
-                or neural.epochs != epochs
-            ):
-                reasons.append(
-                    f"{cell_id}: Pass 2 (lr, wd, epochs) disagree with the Pass 1 lock"
-                )
+            continue
+        if lock_layers != depth:
+            reasons.append(f"{cell_id}: lock winner depth {lock_layers} is not {depth}")
+        if depth == layers and (
+            neural.learning_rate != lr
+            or neural.weight_decay != wd
+            or neural.epochs != epochs
+        ):
+            reasons.append(
+                f"{cell_id}: Pass 2 (lr, wd, epochs) disagree with the Pass 1 lock"
+            )
+    for evaluation in item.selection.evaluations:
+        try:
+            row_layers = decode_pass2_id(evaluation.candidate_id)[0]
+        except ContractViolation as error:
+            reasons.append(f"{cell_id}: {error}")
+            continue
+        if row_layers not in item.lock:
+            reasons.append(
+                f"{cell_id}: Pass 2 row {evaluation.candidate_id!r} has no Pass 1 lock"
+            )
     if expected.v2_pass2_ids is not None:
         allowed = expected.v2_pass2_ids.get((item.cell.horizon, item.cell.supervision))
         cid = item.selected_candidate_id
-        in_table = allowed is not None and cid in allowed
         power = expected.variant is not None and expected.variant.screen == "power"
-        if not in_table and power and allowed is not None:
-            if _is_pass2_winner_floor_cross(
-                item, allowed, cid,
-                layers=layers, lags=lags, hidden=hidden, dropout=dropout, lam=lam,
-            ):
-                in_table = True
-            else:
-                reasons.append(
-                    f"{cell_id}: {cid!r} is not the -G15 or -G20 row of the Pass 2 winner"
-                )
-                in_table = True
-        if not in_table:
+        required = set(allowed or ())
+        if power and allowed is not None:
+            from .power_registry import floor_cross_ids
+
+            pass2_rows = tuple(
+                row for row in item.selection.evaluations if row.candidate_id in required
+            )
+            try:
+                required.update(floor_cross_ids(select_min_mse(pass2_rows)))
+            except ContractViolation as error:
+                reasons.append(f"{cell_id}: cannot reconstruct the Pass 2 floor cross: {error}")
+        if allowed is None or {row.candidate_id for row in item.selection.evaluations} != required:
+            reasons.append(f"{cell_id}: Pass 2 rows differ from the approved table")
+        if cid not in required:
             reasons.append(
                 f"{cell_id}: {cid!r} is not in the v2 Pass 2 table"
             )
@@ -2098,6 +2146,10 @@ def _check_cell(
             f"{cell_id}: head {item.selected.head.candidate_id!r} records "
             f"{item.selected.head.to_dict()} but the approved row is {head.to_dict()}"
         )
+    if expected.cell_heads is not None:
+        cell_head = expected.cell_heads[(item.cell.horizon, item.cell.supervision)]
+        if item.selected.head != cell_head:
+            reasons.append(f"{cell_id}: head differs from the frozen v1 cell head")
 
     if expected.variant is None or expected.variant.network == "v1":
         neural = expected.neural.get(item.selected.neural.candidate_id)
@@ -2271,6 +2323,8 @@ def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck
 
     for item in record.cells:
         _check_cell(item, expected, reasons)
+    if record.variant is not None:
+        _check_v2_horizon_locks(record, reasons)
 
     if not record.complete:
         reasons.append("the freeze records an incomplete result set")

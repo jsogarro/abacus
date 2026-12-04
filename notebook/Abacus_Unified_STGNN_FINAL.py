@@ -6348,18 +6348,20 @@ else:
 # In[ ]:
 
 
-# Arm 1 v2 light network (DU-020). Off unless ABACUS_6A_NETWORK=v2.
-# The notebook calls the factory, the v2 registry builder and the two launchers; it defines none of them.
+# Arm 1 v2 validation (DU-020). Supply explicit inputs in a setup cell before opting in.
 import os
 
-from abacus_core.model.artefacts import panel_model_id
-from abacus_core.model.decoder import build_stgnn
-from abacus_core.tuning.v2_launch import run_v2_test, run_v2_validation
+from abacus_core.tuning.v2_launch import run_v2_validation
 from abacus_core.tuning.v2_registry import build_v2_registry
 
 if os.environ.get("ABACUS_6A_NETWORK") == "v2":
-    raise RuntimeError(
-        "the v2 validation and test launchers are wired; this PR does not run them on real folds"
+    if "v2_cell_settings" not in globals() or "v2_validation_options" not in globals():
+        raise RuntimeError(
+            "Set v2_cell_settings and v2_validation_options in a setup cell before enabling v2; "
+            "see docs/module-reference.md for the explicit bundle, context and output inputs"
+        )
+    t6a_v2_selection = run_v2_validation(
+        build_v2_registry(globals()["v2_cell_settings"]), **globals()["v2_validation_options"],
     )
 
 

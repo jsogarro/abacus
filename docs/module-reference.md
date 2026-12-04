@@ -4546,8 +4546,9 @@ budget is data rather than control flow: no module may hardcode 24,000, 40,
   computed in `__post_init__` from the canonical JSON payload, so a changed
   field is a new digest. Rounds must nest (each keeps every earlier seed and
   cannot drop folds). `validate(extra_digests=())` refuses any digest outside
-  `APPROVED_DIGESTS` plus the named extras, so the v2 plan is admitted without
-  mutating the v1 set. `require_active()` additionally refuses an inactive
+  `APPROVED_DIGESTS`. The only extra digest that counts is
+  `SearchPlan.v2_light().digest`, and only when the caller passes that digest;
+  a plan cannot admit itself by handing in its own hash. `require_active()` additionally refuses an inactive
   record, and `to_dict()` emits the payload plus the digest.
   `SearchPlan.baseline()` is the active record (one round, 40 folds, seeds
   0–2, 200 configurations, digest `dcea3099…6f81`, 24,000 fits);
@@ -5117,7 +5118,10 @@ is claimed. That is why verification takes an external context.
   `"original"`. v1.1 is `{network: v1, screen: power, screen_policy}`; v2.1
   is the light-network block plus those two keys. `class ExpectedContext(...,
   variant=None)` with `approved()` and `approved(variant=...)` for the v2,
-  v1.1 or v2.1 context: the approved sources the caller supplies.
+  v1.1 or v2.1 context: the approved sources the caller supplies. A v2
+  context built from the verified v1 freeze keeps its graph block per cell and
+  benchmark rows. Variant contexts keep the approved head for each cell.
+  Power-screen contexts use their own graph block.
   Verification never trusts a copy of the approved policy, registry or
   manifest digests stored inside the document being checked.
 - `class FreezeCheck(ok, reasons, unverified, test_only, complete,
@@ -5293,14 +5297,49 @@ takes, for each `(horizon, case)`, the AR head and df floor as arguments.
 Validation and test launchers, wired and not run on real folds. Default
 `workers=4` spawned CUDA (D-083). `workers=1` is in-process serial.
 
-- `V2_DEFAULT_WORKERS = 4`
+- `V2_DEFAULT_WORKERS = 4`, `V2_PASS1_FITS = 11520`, `V2_PASS2_NEW_SETTINGS = 568`
 - `class V2HorizonLock(horizon, by_depth)`, `class V2Selection(plan_digest,
-  registry_digest, device, pass1, locks, pass2, winners)`
-- `report_pass1_budget(*, seconds_per_fit, workers=4)`: 11,520 Pass 1 fits
-- `run_v2_validation(provider, registry, *, workers=4, device="cpu") -> V2Selection`
-- `run_v2_test(freeze_path, expect_path, fold_ids, inputs_for, *, cases, arms=("arm1",), workers=4, device="cuda")`
+  registry_digest, device, pass1, pass1_evaluations, locks, pass2, pass2_evaluations, winners, development_run=False)`
+- `report_pass1_budget(*, seconds_per_fit=None, workers=4, n_fits=11520, epochs=200)`:
+  fit count and, when a pilot time is supplied, wall-clock hours divided by `workers`
+- `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
+  new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
+  On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
+- `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
+  The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
+  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
+- `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
+  the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256
+- `run_v2_test(...)`: `load_frozen`, `require_frozen`, `require_test_graph_access`,
+  `frozen_specs`, `run_frozen_matrix`. When `panel_root` is set, `write_v2_panels`
+  then writes one panel per arm. CUDA-only
+- `write_v2_panels(forecasts, target_frames, mase_reference, root, *, code_commit, freeze_digest, period, config_id)`:
+  `panel_from_ensemble(model_id=panel_model_id("v2", arm))` and
+  `write_panel(name=panel_model_id("v2", arm))`. It does not fit a fold
 - `selection_fingerprint(selection)`: worker-count-independent hash of the scored records
+- `evaluations_from_records`, `decode_winner_lambda`
 - Pass 2 jobs for a horizon are queued only after that horizon's Pass 1 lock exists.
+
+CUDA pilots and search fits run in spawned workers, even with `workers=1`.
+The parent sets `cuda_determinism` before spawning so workers inherit the
+cuBLAS environment and torch flags. CPU development runs may run serially.
+`allow_unregistered_device=True` is sealed as `development_run`; rebuilding
+that selection with default options still produces a `test_only` freeze.
+V2 freezes require all expected Pass 1 checkpoint rows and Pass 2 setting
+rows, including diverged rows with `complete=False` and a null loss. The
+Pass 1 summary and per-cell locks must agree.
+
+The notebook's `t6a-v2-run` cell calls validation when
+`ABACUS_6A_NETWORK=v2`. Before enabling it, supply `v2_cell_settings` (the
+verified v1 head and df floor for each cell) and `v2_validation_options` in
+a setup cell. The options are the keyword arguments to `run_v2_validation`:
+`bundle` (a loaded bundle), `expected` (a v2 `ExpectedContext`),
+`mase_reference`, `selection_path`, `freeze_path`, and `freeze_id`, plus any
+explicit timing or worker options. No input or output path is inferred.
+Construct the expected context with an explicit `v1_freeze` record or
+`v1_freeze_path`; the v2 context no longer reads a default v1 metadata path.
+The test launcher likewise requires an explicit `v1_freeze_path` and remains
+a separate call after freeze verification.
 
 ### tuning/power_registry.py — DU-021
 
@@ -5347,7 +5386,9 @@ them on real folds.
   then write the sealed selection, `write_selection_receipt`, `build_freeze`
   with the power variant, and `write_freeze`. v1.1 spawns when `workers` is
   above 1. v2.1 is the floor-30 v2 search plus two new floor-cross rows.
-  Pass 1 cannot win that union. Both validation defaults are CUDA.
+  Pass 1 cannot win that union. Both validation defaults are CUDA. A CPU
+  development selection records `development_run` and remains test-only when
+  rebuilt. Registered fits use the power bundle's canonical inputs and graphs.
 - `run_v11_test` / `run_v21_test`: `load_frozen`, `require_frozen`,
   `require_test_graph_access`, then `feasibility_gate` on each horizon's
   `screen_n_obs`. A horizon above the ceiling is refused before any test graph

@@ -1,7 +1,7 @@
 """v1.1 and v2.1 validation and test launchers. They wire the searches; they do not run them here.
 
 v1.1 runs the existing ``ProviderStagedRunner`` → ``fit_one_fold`` path on the
-composite ``C-<head>-<profile>-Gdd`` ids. v2.1 calls ``run_v2_validation`` at
+composite ``C-<head>-<profile>-Gdd`` ids. v2.1 reuses the v2 search at
 floor 30, then crosses floors {15, 20} at the one Pass 2 winner. Both write the
 power bundle, the sealed selection, its receipt, and the freeze. The test
 launchers run the feasibility gate, build the 240-month graphs, and write the
@@ -13,16 +13,20 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
-from ..experiment_contracts import ContractViolation
+import pandas as pd
+
+from ..experiment_contracts import ContractViolation, ExperimentRun
 from ..timing import FoldWindow
+from ..model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS
 from ..model.run_specs import RunSpec, budget_hours
 from ..model.walkforward import FitResult as WalkFit, FoldInputs, RunKey, batches_for_shared_inputs
-from .bundle import LoadedBundle, fold_graph_from_record, load_bundle, write_bundle
+from .bundle import LoadedBundle, code_digest, fold_graph_from_record, load_bundle, write_bundle
 from .candidate_ids import profile_lambda
 from .freeze import (
     BenchmarkFreeze,
@@ -42,9 +46,11 @@ from .power_registry import (
     POWER_SCREEN,
     SCREEN_POLICY,
     V11Registry,
+    build_v21_registry,
     cross_new_ids,
     floor_cross_ids,
     v11_baseline_id,
+    v21_registry_digest,
 )
 from .power_screen import (
     POWER_BH_Q_RELAXED,
@@ -53,8 +59,8 @@ from .power_screen import (
     feasibility_gate,
     feasibility_mde,
 )
-from .protocol import HORIZONS, VALIDATION_SEEDS, Cell
-from .providers import CanonicalInputs, DataProvider
+from .protocol import HORIZONS, VALIDATION_FOLD_IDS, VALIDATION_SEEDS, Cell, scoring_membership
+from .providers import CanonicalInputs, DataProvider, canonical_provider
 from .runner import ProviderStagedRunner
 from .search import ResultRecord, _retain_baseline_plus_best
 from .selection import Evaluation, select_min_mse
@@ -62,10 +68,10 @@ from .v2_launch import (
     V2_DEFAULT_WORKERS,
     V2Selection,
     _is_held_pass2,
+    _run_v2_search,
     evaluations_from_records,
-    run_v2_validation,
 )
-from .v2_registry import V2Registry, decode_pass1_id, decode_pass2_id, profile_from_pass2
+from .v2_registry import V2Registry, decode_pass1_id, decode_pass2_id, profile_from_pass2, v2_search_plan
 
 __all__ = (
     "V11Selection",
@@ -97,6 +103,7 @@ class V11Selection:
     neural_stage: Mapping[tuple[int, str], tuple[ResultRecord, ...]]
     cross_new: Mapping[tuple[int, str], tuple[ResultRecord, ...]]
     winners: Mapping[tuple[int, str], str]
+    development_run: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,10 +149,11 @@ def report_v21_budget(
     if type(n_pass2) is not int or n_pass2 < 0 or type(n_floor_cross) is not int or n_floor_cross < 0:
         raise ContractViolation("Pass 2 and floor-cross fit counts must be non-negative integers")
     pass1 = report_pass1_budget(seconds_per_fit=seconds_per_fit, workers=workers)
-    fits = int(pass1["fits"]) + n_pass2 + n_floor_cross
+    pass1_fits = cast(float, pass1["fits"])
+    fits = int(pass1_fits) + n_pass2 + n_floor_cross
     return {
         "fits": float(fits),
-        "pass1_fits": float(pass1["fits"]),
+        "pass1_fits": float(pass1_fits),
         "pass2_fits": float(n_pass2),
         "floor_cross_fits": float(n_floor_cross),
         "hours": budget_hours(fits, seconds_per_fit),
@@ -210,6 +218,13 @@ def _prepare_power_bundle(
     if bundle.screen != POWER_SCREEN:
         raise ContractViolation("the launcher requires a power-screen bundle")
     return bundle
+
+
+def _provider_for_power_validation(
+    supplied: DataProvider, bundle: LoadedBundle, *, allow_unregistered_device: bool,
+) -> DataProvider:
+    """Registered fits use the verified bundle's inputs and power graphs."""
+    return supplied if allow_unregistered_device else canonical_provider(bundle.inputs)
 
 
 def _trace_rows(evaluations: Sequence[Evaluation]) -> list[dict[str, object]]:
@@ -344,6 +359,7 @@ def _v11_document(
         "plan_digest": expected.plan_digest,
         "registry_digest": expected.registry_digest,
         "device": device,
+        "development_run": selection.development_run,
         "started_at_utc": started_at_utc,
         "bundle": {"content_digest": bundle.manifest.content_digest},
         "selections": cells,
@@ -385,6 +401,10 @@ def run_v11_validation(
         bundle, bundle_out=bundle_out, bundle_inputs=bundle_inputs, bundle_records=bundle_records,
         code_commit=code_commit, project_root=project_root,
     )
+    provider = _provider_for_power_validation(
+        provider, loaded, allow_unregistered_device=allow_unregistered_device,
+    )
+    started = started_at_utc or _utc_now()
     n_fits = 0
     for item in registry.cells:
         n_fits += (len(item.neural_stage_ids) + 4) * len(VALIDATION_SEEDS) * len(provider.fold_ids(item.horizon))
@@ -439,8 +459,8 @@ def run_v11_validation(
         neural_stage=neural_stage,
         cross_new=cross_new,
         winners=winners,
+        development_run=allow_unregistered_device,
     )
-    started = started_at_utc or _utc_now()
     _commit_recorded_selection(
         _v11_document(selection, registry, provider, loaded, expected, device=device, started_at_utc=started),
         selection_path=selection_path, freeze_path=freeze_path, freeze_id=freeze_id,
@@ -493,12 +513,20 @@ def _v21_document(
     """Pass 1 lock, Pass 2 at floor 30, and the floor cross. The cell trace omits Pass 1."""
     runner = ProviderStagedRunner(provider=provider, device=device)
     pass1: dict[str, object] = {}
+    pass1_locks: dict[int, dict[str, object]] = {}
     cells: list[dict[str, object]] = []
     for (horizon, case), winner in sorted(selection.winners.items()):
         cell = Cell(horizon=horizon, supervision=case)  # type: ignore[arg-type]
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
         if str(horizon) not in pass1:
-            pass1[str(horizon)] = _lock_document(selection.v2.pass1[horizon], fold_windows, horizon)
+            pass1_rows = selection.v2.pass1[horizon]
+            pass1_locks[horizon] = _lock_document(pass1_rows, fold_windows, horizon)
+            pass1[str(horizon)] = {
+                "rows": _trace_rows(evaluations_from_records(
+                    pass1_rows, fold_windows, Cell(horizon=horizon, supervision="cpi_only"),
+                )),
+                "lock": pass1_locks[horizon],
+            }
         evaluations = evaluations_from_records(
             tuple(selection.v2.pass2[(horizon, case)]) + tuple(selection.floor_cross[(horizon, case)]),
             fold_windows,
@@ -515,13 +543,14 @@ def _v21_document(
             "neural_id": winner,
             "lambda_weight": lam,
             "df_floor": floor,
-            "lock": pass1[str(horizon)],
+            "lock": pass1_locks[horizon],
             "trace": _trace_rows(evaluations),
         })
     return {
         "plan_digest": expected.plan_digest,
         "registry_digest": expected.registry_digest,
         "device": device,
+        "development_run": selection.v2.development_run,
         "started_at_utc": started_at_utc,
         "bundle": {"content_digest": bundle.manifest.content_digest},
         "pass1": pass1,
@@ -719,6 +748,42 @@ def run_v21_validation(
         bundle, bundle_out=bundle_out, bundle_inputs=bundle_inputs, bundle_records=bundle_records,
         code_commit=code_commit, project_root=project_root,
     )
+    provider = _provider_for_power_validation(
+        provider, loaded, allow_unregistered_device=allow_unregistered_device,
+    )
+    if expected.variant is None or (expected.variant.network, expected.variant.screen) != ("v2", "power"):
+        raise ContractViolation("v2.1 validation requires a power-screen v2 expected context")
+    if expected.manifests is None or expected.manifests.code_digest != loaded.manifest.code_digest or (
+        code_digest(Path(__file__).resolve().parents[3]) != loaded.manifest.code_digest
+    ):
+        raise ContractViolation("v2.1 bundle and expected context must match this source tree")
+    prereg_digest = hashlib.sha256(
+        (Path(__file__).resolve().parents[3] / "docs" / "preregistration.md").read_bytes()
+    ).hexdigest()
+    if ExperimentRun.FROZEN_PREREG_HASH is not None and prereg_digest != ExperimentRun.FROZEN_PREREG_HASH:
+        raise ContractViolation("the pre-registration has changed from its frozen digest")
+    if not allow_unregistered_device:
+        if device != "cuda":
+            raise ContractViolation("registered v2.1 validation requires CUDA")
+        approved_registry = build_v21_registry(registry.cell_settings)
+        if registry != approved_registry or v21_registry_digest(approved_registry) != expected.registry_digest:
+            raise ContractViolation("the v2.1 registry differs from the approved search table")
+        if expected.plan_digest != v2_search_plan().digest:
+            raise ContractViolation("the v2.1 search plan differs from the approved plan")
+        for horizon in registry.pass1_by_horizon:
+            fold_ids = tuple(provider.fold_ids(horizon))
+            if fold_ids != VALIDATION_FOLD_IDS:
+                raise ContractViolation(f"horizon {horizon} must use the 40 registered validation folds")
+            folds = tuple(provider.fold(horizon, fold_id) for fold_id in fold_ids)
+            for fold in folds:
+                actual_months = tuple(fold.month_ends[position].to_period("M") for position in fold.test_positions)
+                registered_months = tuple(month + 3 * fold.fold_id for month in pd.period_range(
+                    "2000-01", periods=3, freq="M",
+                ))
+                if actual_months != registered_months:
+                    raise ContractViolation(f"horizon {horizon} fold {fold.fold_id} is not a registered quarter")
+            scoring_membership(folds, horizon)
+    started = started_at_utc or _utc_now()
     n_folds = {horizon: len(provider.fold_ids(horizon)) for horizon in HORIZONS}
     n_pass2 = _pass2_new_fits(registry, n_folds)
     n_cross = sum(
@@ -735,9 +800,13 @@ def run_v21_validation(
         f"pass2_fits={int(budget['pass2_fits'])} floor_cross_fits={int(budget['floor_cross_fits'])} "
         f"hours={budget['hours']:.6g} workers={int(budget['workers'])}"
     )
-    v2 = run_v2_validation(
+    v2 = _run_v2_search(
         provider, registry, workers=workers, device=device,
-        plan_digest=plan_digest, registry_digest=registry_digest,
+        plan_digest=plan_digest or expected.plan_digest,
+        registry_digest=registry_digest or expected.registry_digest,
+        pass1_epochs=V2_MAX_EPOCHS, checkpoints=V2_EPOCH_CHECKPOINTS,
+        seconds_per_fit=seconds_per_fit,
+        allow_unregistered_device=allow_unregistered_device,
     )
     runner = ProviderStagedRunner(provider=provider, device=device)
     floor_cross: dict[tuple[int, str], tuple[ResultRecord, ...]] = {}
@@ -769,7 +838,6 @@ def run_v21_validation(
         cross_eval = evaluations_from_records(records, fold_windows, cell)
         winners[(horizon, case)] = v21_union_winner(pass2_eval, cross_eval)
     selection = V21Selection(v2=v2, floor_cross=floor_cross, winners=winners)
-    started = started_at_utc or _utc_now()
     _commit_recorded_selection(
         _v21_document(
             selection, registry, provider, loaded, expected, device=device, started_at_utc=started,
