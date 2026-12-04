@@ -1757,6 +1757,7 @@ class ExpectedContext:
     masks: Mapping[str, str] | None = None
     variant: FreezeVariant | None = None
     v2_pass2_ids: Mapping[tuple[int, str], tuple[str, ...]] | None = None
+    v2_pass1_ids: Mapping[int, tuple[str, ...]] | None = None
     v1_graphs: Mapping[tuple[int, str], GraphProvenance] | None = None
     v1_benchmarks: tuple[BenchmarkFreeze, ...] | None = None
 
@@ -1845,7 +1846,9 @@ class ExpectedContext:
         if cell_settings is None:
             record = v1_freeze
             if record is None:
-                path = Path(v1_freeze_path or "verification/6a-freeze/freeze.json")
+                if v1_freeze_path is None:
+                    raise FreezeViolation("v2 requires an explicit v1 freeze record or metadata path")
+                path = Path(v1_freeze_path)
                 record = load_frozen(path)
             v1_check = check_freeze(record, cls.approved())
             if not v1_check.ok:
@@ -1879,6 +1882,8 @@ class ExpectedContext:
                 for key in registry.pass2_by_cell
             },
             v1_graphs=v1_graphs,
+            v2_pass1_ids={h: tuple(row.candidate_id for row in rows)
+                          for h, rows in registry.pass1_by_horizon.items()},
             v1_benchmarks=v1_benchmarks,
         )
 
@@ -1956,6 +1961,15 @@ def _check_v2_cell(
         )
     from .v2_registry import decode_pass1_id
 
+    if expected.v2_pass1_ids is not None:
+        approved = expected.v2_pass1_ids.get(item.cell.horizon, ())
+        depths = {decode_pass1_id(candidate)[0] for candidate in approved}
+        if set(item.lock) != depths:
+            reasons.append(f"{cell_id}: Pass 1 lock depths differ from the approved table")
+        for depth, trace in item.lock.items():
+            required = {candidate for candidate in approved if decode_pass1_id(candidate)[0] == depth}
+            if {row.candidate_id for row in trace.evaluations} != required:
+                reasons.append(f"{cell_id}: Pass 1 rows differ from the approved table")
     if layers not in item.lock:
         reasons.append(f"{cell_id}: Pass 1 lock has no depth {layers}")
     for depth, lock_trace in sorted(item.lock.items()):
@@ -1992,6 +2006,8 @@ def _check_v2_cell(
             )
     if expected.v2_pass2_ids is not None:
         allowed = expected.v2_pass2_ids.get((item.cell.horizon, item.cell.supervision))
+        if allowed is None or {row.candidate_id for row in item.selection.evaluations} != set(allowed):
+            reasons.append(f"{cell_id}: Pass 2 rows differ from the approved table")
         if allowed is None or item.selected_candidate_id not in allowed:
             reasons.append(
                 f"{cell_id}: {item.selected_candidate_id!r} is not in the v2 Pass 2 table"

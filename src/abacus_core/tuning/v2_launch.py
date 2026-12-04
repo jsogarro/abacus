@@ -19,29 +19,31 @@ from pathlib import Path
 import time
 from typing import Final
 
-import numpy as np
 import pandas as pd
 
-from ..experiment_contracts import ContractViolation
+from ..experiment_contracts import ContractViolation, ExperimentRun
 from ..model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS, HeadSpec, NeuralSpec
 from ..model.run_specs import budget_hours
 from ..model.walkforward import EnsembleForecast, FitResult as WalkFit, FoldInputs, RunKey
 from ..timing import FoldWindow
-from .protocol import VALIDATION_SEEDS, Cell
-from .providers import DataProvider
+from .protocol import VALIDATION_FOLD_IDS, VALIDATION_SEEDS, Cell, all_cells, scoring_fold_masks, scoring_membership
+from .providers import DataProvider, canonical_provider
 from .runner import ProviderStagedRunner
-from .search import ResultRecord
-from .selection import Evaluation, pooled_ensemble_mse, select_min_mse
+from .search import LabelReference, ResultRecord, _evaluate
+from .selection import Evaluation, select_min_mse
 from .v2_registry import (
     V2_HELD_DROPOUT,
     V2_HELD_HIDDEN,
     V2_HELD_LAGS,
     V2Pass2Setting,
     V2Registry,
+    build_v2_registry,
     decode_pass1_id,
     decode_pass2_id,
     pass1_lock,
     profile_from_pass2,
+    v2_registry_digest,
+    v2_search_plan,
 )
 
 __all__ = (
@@ -83,9 +85,12 @@ class V2Selection:
     registry_digest: str
     device: str
     pass1: Mapping[int, tuple[ResultRecord, ...]]
+    pass1_evaluations: Mapping[int, tuple[Evaluation, ...]]
     locks: Mapping[int, V2HorizonLock]
     pass2: Mapping[tuple[int, str], tuple[ResultRecord, ...]]
+    pass2_evaluations: Mapping[tuple[int, str], tuple[Evaluation, ...]]
     winners: Mapping[tuple[int, str], str]
+    development_run: bool = False
 
 
 def _seconds(seconds_per_fit: float | None) -> float | None:
@@ -221,31 +226,30 @@ def _records_to_evaluations(
     records: Sequence[ResultRecord],
     fold_windows: Mapping[int, FoldWindow],
     cell: Cell,
+    label_reference: LabelReference | None = None,
 ) -> tuple[Evaluation, ...]:
-    del fold_windows, cell
+    windows = tuple(fold_windows.values())
+    membership = scoring_fold_masks(scoring_membership(windows, cell.horizon), windows)
+    labels_shared = {} if label_reference is None else label_reference
+    expected_pairs = {(seed, fold_id) for seed in VALIDATION_SEEDS for fold_id in fold_windows}
     by_id: dict[str, list[ResultRecord]] = {}
     for record in records:
+        if record.cell != cell or len(record.folds) != 1:
+            raise ContractViolation("v2 result record disagrees with the requested cell or fold geometry")
         by_id.setdefault(record.config_id, []).append(record)
     out: list[Evaluation] = []
     for config_id, group in by_id.items():
-        seeds = {item.seed for item in group}
-        complete = all(item.complete for item in group) and seeds == set(VALIDATION_SEEDS)
-        if not complete:
-            out.append(Evaluation(candidate_id=config_id, loss=float("inf"), complete=False))
-            continue
         ordered = sorted(group, key=lambda item: (item.seed, item.folds))
-        by_seed: dict[int, list[ResultRecord]] = {}
-        for item in ordered:
-            by_seed.setdefault(item.seed, []).append(item)
-        reference = by_seed[VALIDATION_SEEDS[0]]
-        labels = np.concatenate([item.labels for item in reference])
-        mask = np.concatenate([item.mask for item in reference])
-        predictions = {
-            seed: np.concatenate([item.predictions for item in rows])
-            for seed, rows in by_seed.items()
-        }
-        loss = pooled_ensemble_mse(predictions, labels, mask)
-        out.append(Evaluation(candidate_id=config_id, loss=loss, complete=True))
+        pairs = [(item.seed, item.folds[0]) for item in ordered]
+        complete = (
+            all(item.complete for item in ordered)
+            and len(pairs) == len(expected_pairs)
+            and set(pairs) == expected_pairs
+        )
+        out.append(_evaluate(
+            ordered, config_id, VALIDATION_SEEDS, complete,
+            membership=membership, horizon=cell.horizon, label_reference=labels_shared,
+        ))
     return tuple(out)
 
 
@@ -301,6 +305,8 @@ def _run_v2_job(job: tuple[object, ...]) -> object:
     """Top-level spawn target: one Pass 1 checkpoint fit or one Pass 2 fit."""
     kind = job[0]
     provider, device = job[1], job[2]
+    if kind == "pilot":
+        return _pilot_seconds(provider, job[3], device=device, pass1_epochs=job[4])  # type: ignore[arg-type]
     runner = ProviderStagedRunner(provider=provider, device=device)  # type: ignore[arg-type]
     if kind == "checkpoints":
         _, _, _, cell, base_id, seed, fold_id, head, neural, lam, floor, checkpoints = job
@@ -367,15 +373,17 @@ def _pilot_seconds(
 
 
 def _dispatch(jobs: Sequence[tuple[object, ...]], *, workers: int) -> list[object]:
-    if workers == 1:
-        return [_run_v2_job(job) for job in jobs]
+    from ..model.device import cuda_determinism
     from ..model.walkforward import _map_spawned
 
-    return list(_map_spawned(_run_v2_job, list(jobs), workers))
+    if workers == 1 and all(job[2] == "cpu" for job in jobs):
+        return [_run_v2_job(job) for job in jobs]
+    device = "cuda" if any(job[2] == "cuda" for job in jobs) else "cpu"
+    with cuda_determinism(device):
+        return list(_map_spawned(_run_v2_job, list(jobs), workers))
 
 
 def run_v2_validation(
-    provider: DataProvider,
     registry: V2Registry,
     *,
     selection_path: str | Path,
@@ -410,7 +418,7 @@ def run_v2_validation(
     verified v1 freeze's rows kept on ``expected``. This function is not called
     on real folds by this PR.
     """
-    from .bundle import LoadedBundle
+    from .bundle import LoadedBundle, code_digest
     from .freeze import BenchmarkFreeze, ExpectedContext, MaseReference, write_freeze
     from .freeze_build import build_freeze
 
@@ -424,12 +432,49 @@ def run_v2_validation(
         raise ContractViolation("freeze_id must be a nonempty string")
     if expected.variant is None:
         raise ContractViolation("a v2 validation needs a v2 expected context")
+    project_root = Path(__file__).resolve().parents[3]
+    if code_digest(project_root) != bundle.manifest.code_digest:
+        raise ContractViolation("the v2 bundle was built from another source tree")
+    if expected.manifests is None or expected.manifests.code_digest != bundle.manifest.code_digest:
+        raise ContractViolation("the v2 expected context has another source digest")
+    prereg_digest = hashlib.sha256((project_root / "docs" / "preregistration.md").read_bytes()).hexdigest()
+    if ExperimentRun.FROZEN_PREREG_HASH is not None and prereg_digest != ExperimentRun.FROZEN_PREREG_HASH:
+        raise ContractViolation("the pre-registration has changed from its frozen digest")
+    provider = canonical_provider(bundle.inputs)
+    for horizon in registry.pass1_by_horizon:
+        fold_ids = tuple(provider.fold_ids(horizon))
+        if not allow_unregistered_device and fold_ids != VALIDATION_FOLD_IDS:
+            raise ContractViolation(f"horizon {horizon} must use the 40 registered validation folds")
+        folds = tuple(provider.fold(horizon, fold_id) for fold_id in fold_ids)
+        if not allow_unregistered_device:
+            for fold in folds:
+                actual_months = tuple(fold.month_ends[position].to_period("M") for position in fold.test_positions)
+                registered_months = tuple(month + 3 * fold.fold_id for month in pd.period_range(
+                    "2000-01", periods=3, freq="M",
+                ))
+                if actual_months != registered_months:
+                    raise ContractViolation(f"horizon {horizon} fold {fold.fold_id} is not a registered quarter")
+        scoring_membership(folds, horizon)
+    if not allow_unregistered_device:
+        if device != "cuda":
+            raise ContractViolation("registered v2 validation requires CUDA")
+        if pass1_epochs != V2_MAX_EPOCHS or checkpoints != V2_EPOCH_CHECKPOINTS:
+            raise ContractViolation("registered v2 validation requires the full checkpoint schedule")
+        approved_cells = {(cell.horizon, cell.supervision) for cell in all_cells()}
+        if set(registry.cell_settings) != approved_cells:
+            raise ContractViolation("the v2 registry is missing an approved cell")
+        approved_registry = build_v2_registry(registry.cell_settings)
+        if registry != approved_registry or v2_registry_digest(approved_registry) != expected.registry_digest:
+            raise ContractViolation("the v2 registry differs from the approved search table")
+        if expected.plan_digest != v2_search_plan().digest:
+            raise ContractViolation("the v2 search plan differs from the approved plan")
     _workers(workers)
     supplied = _seconds(seconds_per_fit)
+    started = started_at_utc if started_at_utc is not None else _utc_now()
     runner = ProviderStagedRunner(provider=provider, device=device)
-    measured = supplied if supplied is not None else _pilot_seconds(
-        provider, registry, device=device, pass1_epochs=pass1_epochs,
-    )
+    measured = supplied if supplied is not None else float(_dispatch(
+        [("pilot", provider, device, registry, pass1_epochs)], workers=1,
+    )[0])  # type: ignore[arg-type]
     pass1_fits = 0
     for horizon, rows in registry.pass1_by_horizon.items():
         pass1_fits += len({row.base_id for row in rows}) * len(VALIDATION_SEEDS) * len(
@@ -448,6 +493,8 @@ def run_v2_validation(
         + ("" if pass1_hours is None else f", budget_hours={pass1_hours:.4f}")
     )
     pass1_records: dict[int, list[ResultRecord]] = {}
+    pass1_evaluations: dict[int, tuple[Evaluation, ...]] = {}
+    label_reference: LabelReference = {}
     locks: dict[int, V2HorizonLock] = {}
 
     for horizon, rows in sorted(registry.pass1_by_horizon.items()):
@@ -478,10 +525,15 @@ def run_v2_validation(
         collected_sorted = list(_sorted_records(collected))
         pass1_records[horizon] = collected_sorted
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
-        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell)
+        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell, label_reference)
+        pass1_evaluations[horizon] = evaluations
         by_depth = pass1_lock(evaluations)
         if not by_depth:
             raise ContractViolation(f"horizon {horizon} has no complete Pass 1 depth")
+        if not allow_unregistered_device:
+            registered_depths = {row.rgat_layers for row in registry.pass1_by_horizon[horizon]}
+            if set(by_depth) != registered_depths:
+                raise ContractViolation(f"horizon {horizon} has no complete Pass 1 candidate at every depth")
         locks[horizon] = V2HorizonLock(horizon=horizon, by_depth=by_depth)
 
     locked_fold_ids = {horizon: tuple(provider.fold_ids(horizon)) for horizon in locks}
@@ -500,6 +552,7 @@ def run_v2_validation(
     )
 
     pass2_records: dict[tuple[int, str], list[ResultRecord]] = {}
+    pass2_evaluations: dict[tuple[int, str], tuple[Evaluation, ...]] = {}
     winners: dict[tuple[int, str], str] = {}
     for (horizon, case), settings in sorted(registry.pass2_by_cell.items()):
         if horizon not in locks:
@@ -536,7 +589,8 @@ def run_v2_validation(
         collected_sorted = list(_sorted_records(collected))
         pass2_records[(horizon, case)] = collected_sorted
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
-        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell)
+        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell, label_reference)
+        pass2_evaluations[(horizon, case)] = evaluations
         winners[(horizon, case)] = select_min_mse(evaluations)
 
     selection = V2Selection(
@@ -544,11 +598,13 @@ def run_v2_validation(
         registry_digest=expected.registry_digest,
         device=device,
         pass1={horizon: tuple(rows) for horizon, rows in pass1_records.items()},
+        pass1_evaluations=pass1_evaluations,
         locks=locks,
         pass2={key: tuple(rows) for key, rows in pass2_records.items()},
+        pass2_evaluations=pass2_evaluations,
         winners=winners,
+        development_run=allow_unregistered_device,
     )
-    started = started_at_utc if started_at_utc is not None else _utc_now()
     selection_file = Path(selection_path)
     selection_file.parent.mkdir(parents=True, exist_ok=True)
     write_v2_selection(
@@ -697,8 +753,7 @@ def _depth_lock_document(selection: V2Selection, horizon: int) -> dict[str, obje
     """Per-depth Pass 1 ``SelectionTrace`` documents for one horizon."""
     from .freeze import SelectionTrace
 
-    cell = _cpi_cell(horizon)
-    evaluations = evaluations_from_records(selection.pass1[horizon], {}, cell)
+    evaluations = selection.pass1_evaluations[horizon]
     lock = selection.locks[horizon]
     document: dict[str, object] = {}
     for depth, (_lr, _wd, _epochs, winner) in sorted(lock.by_depth.items()):
@@ -730,8 +785,7 @@ def write_v2_selection(
         raise ContractViolation("bundle_content_digest must be a nonempty string")
     pass1: dict[str, object] = {}
     for horizon in sorted(selection.pass1):
-        cell = _cpi_cell(horizon)
-        rows = evaluations_from_records(selection.pass1[horizon], {}, cell)
+        rows = selection.pass1_evaluations[horizon]
         pass1[str(horizon)] = {"rows": _trace_rows(rows), "lock": _depth_lock_document(selection, horizon)}
     cells: list[dict[str, object]] = []
     for (horizon, case) in sorted(selection.pass2):
@@ -755,13 +809,14 @@ def write_v2_selection(
             "lambda_weight": lam,
             "df_floor": floor,
             "lock": _depth_lock_document(selection, horizon),
-            "trace": _trace_rows(evaluations_from_records(selection.pass2[(horizon, case)], {}, cell)),
+            "trace": _trace_rows(selection.pass2_evaluations[(horizon, case)]),
         })
     document: dict[str, object] = {
         "plan_digest": selection.plan_digest,
         "registry_digest": selection.registry_digest,
         "device": selection.device,
-        "registered_device": selection.device == "cuda",
+        "registered_device": selection.device == "cuda" and not selection.development_run,
+        "development_run": selection.development_run,
         "started_at_utc": started_at_utc,
         "bundle": {"content_digest": bundle_content_digest},
         "pass1": pass1,

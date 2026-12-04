@@ -5206,13 +5206,14 @@ Validation and test launchers, wired and not run on real folds. Default
 
 - `V2_DEFAULT_WORKERS = 4`, `V2_PASS1_FITS = 11520`, `V2_PASS2_NEW_SETTINGS = 568`
 - `class V2HorizonLock(horizon, by_depth)`, `class V2Selection(plan_digest,
-  registry_digest, device, pass1, locks, pass2, winners)`
+  registry_digest, device, pass1, pass1_evaluations, locks, pass2, pass2_evaluations, winners, development_run=False)`
 - `report_pass1_budget(*, seconds_per_fit=None, workers=4, n_fits=11520, epochs=200)`:
   fit count and, when a pilot time is supplied, wall-clock hours divided by `workers`
 - `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
   new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
-- `run_v2_validation(provider, registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
+- `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
+  The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
   When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
   the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256
@@ -5225,6 +5226,27 @@ Validation and test launchers, wired and not run on real folds. Default
 - `selection_fingerprint(selection)`: worker-count-independent hash of the scored records
 - `evaluations_from_records`, `decode_winner_lambda`
 - Pass 2 jobs for a horizon are queued only after that horizon's Pass 1 lock exists.
+
+CUDA pilots and search fits run in spawned workers, even with `workers=1`.
+The parent sets `cuda_determinism` before spawning so workers inherit the
+cuBLAS environment and torch flags. CPU development runs may run serially.
+`allow_unregistered_device=True` is sealed as `development_run`; rebuilding
+that selection with default options still produces a `test_only` freeze.
+V2 freezes require all expected Pass 1 checkpoint rows and Pass 2 setting
+rows, including diverged rows with `complete=False` and a null loss. The
+Pass 1 summary and per-cell locks must agree.
+
+The notebook's `t6a-v2-run` cell calls validation when
+`ABACUS_6A_NETWORK=v2`. Before enabling it, supply `v2_cell_settings` (the
+verified v1 head and df floor for each cell) and `v2_validation_options` in
+a setup cell. The options are the keyword arguments to `run_v2_validation`:
+`bundle` (a loaded bundle), `expected` (a v2 `ExpectedContext`),
+`mase_reference`, `selection_path`, `freeze_path`, and `freeze_id`, plus any
+explicit timing or worker options. No input or output path is inferred.
+Construct the expected context with an explicit `v1_freeze` record or
+`v1_freeze_path`; the v2 context no longer reads a default v1 metadata path.
+The test launcher likewise requires an explicit `v1_freeze_path` and remains
+a separate call after freeze verification.
 
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 

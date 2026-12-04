@@ -8,10 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import numpy as np
 
 from abacus_core.model.decoder import ZERO_GRAPH_ARM, build_stgnn
-from abacus_core.model.fold_fit import NeuralSpec
+from abacus_core.model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS, NeuralSpec
 from abacus_core.model.loss import TargetScale
 from abacus_core.model.run_specs import budget_hours
 from abacus_core.experiment_contracts import ContractViolation
@@ -34,11 +36,13 @@ from abacus_core.tuning.registry import (
     BASELINE_HEAD_ID, DF_FLOORS, HEAD_PROFILES, INITIAL_DF_FLOOR, NEURAL_PROFILES, registry_digest,
 )
 from abacus_core.tuning.selection import Evaluation, select_min_mse
+from abacus_core.tuning.search import ResultRecord
 from abacus_core.tuning.v2_launch import (
     V2_DEFAULT_WORKERS,
     V2_PASS1_FITS,
     V2_PASS2_NEW_SETTINGS,
     V2HorizonLock,
+    _records_to_evaluations,
     report_pass1_budget,
     report_pass2_budget,
     run_v2_test,
@@ -66,6 +70,7 @@ from abacus_core.tuning.graph import GraphRecord
 from abacus_core.tuning.cli import expected_context
 from abacus_core.tuning.freeze import MaseReference
 from abacus_core.model.fold_fit import FoldGraph
+from test_tuning_protocol import quarterly_folds
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -354,10 +359,10 @@ registry = V2Registry(
     )},
 )
 provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
-common = dict(provider=provider, registry=registry, device="cpu", pass1_epochs=20, checkpoints=(20,))
+common = dict(registry=registry, device="cpu", pass1_epochs=20, checkpoints=(20,))
 serial_kwargs = dict(common, workers=1)
 serial_kwargs.update(harness._launch_binding(Path(tempfile.mkdtemp()), provider, registry))
-spawned_kwargs = dict(common, workers=2)
+spawned_kwargs = dict(common, workers=4)
 spawned_kwargs.update(harness._launch_binding(Path(tempfile.mkdtemp()), provider, registry))
 serial = run_v2_validation(**serial_kwargs)
 spawned = run_v2_validation(**spawned_kwargs)
@@ -369,8 +374,187 @@ print(json.dumps({
 """
 
 
+class V2ScoringTests(unittest.TestCase):
+    def test_h1_whole_quarter_trim_changes_the_winner(self) -> None:
+        cell = Cell(horizon=1, supervision="cpi_only")
+        folds = quarterly_folds(1)[:40]
+        records = []
+        for candidate_id in ("A", "B"):
+            for seed in (0, 1, 2):
+                for fold in folds:
+                    count = len(fold.test_positions)
+                    predictions = np.full(count, 1.0 if candidate_id == "B" else 0.0)
+                    mask = np.ones(count, dtype=np.bool_)
+                    if fold.fold_id == 39:
+                        mask[-1] = False
+                        if candidate_id == "A":
+                            predictions[:2] = 10.0
+                    records.append(ResultRecord(
+                        cell=cell, config_id=candidate_id, seed=seed, folds=(fold.fold_id,),
+                        predictions=predictions, labels=np.zeros(count), mask=mask,
+                    ))
+        evaluations = _records_to_evaluations(
+            records, {fold.fold_id: fold for fold in folds}, cell,
+        )
+        self.assertEqual(select_min_mse(evaluations), "A")
+        self.assertEqual({item.candidate_id: item.loss for item in evaluations}, {"A": 0.0, "B": 1.0})
+
+
 class LauncherTests(unittest.TestCase):
-    def test_workers_one_and_two_agree(self) -> None:
+    def test_cuda_pilot_and_fits_spawn_even_with_one_worker(self) -> None:
+        from contextlib import contextmanager
+        from abacus_core.tuning.v2_launch import _dispatch
+
+        active = []
+
+        @contextmanager
+        def determinism(device):
+            self.assertEqual(device, "cuda")
+            active.append(True)
+            yield
+            active.pop()
+
+        def spawned(fn, jobs, workers):
+            self.assertTrue(active)
+            self.assertEqual(workers, 1)
+            return iter([2.0])
+
+        with patch("abacus_core.model.device.cuda_determinism", determinism), \
+                patch("abacus_core.model.walkforward._map_spawned", side_effect=spawned) as spawn, \
+                patch("abacus_core.tuning.v2_launch._run_v2_job") as local:
+            for kind in ("pilot", "checkpoints", "spec"):
+                self.assertEqual(_dispatch([(kind, None, "cuda")], workers=1), [2.0])
+            self.assertEqual(spawn.call_count, 3)
+            local.assert_not_called()
+        self.assertFalse(active)
+
+    def test_notebook_v2_cell_calls_validation_only_when_enabled(self) -> None:
+        import os
+
+        notebook = json.loads((PROJECT_ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb").read_text())
+        source = next("".join(cell["source"]) for cell in notebook["cells"] if cell.get("id") == "t6a-v2-run")
+        options = {"bundle": object(), "expected": object()}
+        with patch("abacus_core.tuning.v2_launch.run_v2_validation") as launch, \
+                patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="registry") as registry:
+            with patch.dict(os.environ, {"ABACUS_6A_NETWORK": "v1"}):
+                exec(source, {})
+            launch.assert_not_called()
+            with patch.dict(os.environ, {"ABACUS_6A_NETWORK": "v2"}):
+                with self.assertRaisesRegex(RuntimeError, "setup cell"):
+                    exec(source, {})
+                exec(source, {"v2_cell_settings": {}, "v2_validation_options": options})
+            registry.assert_called_once_with({})
+            launch.assert_called_once_with("registry", **options)
+
+    def test_v2_context_requires_explicit_metadata_without_loading_a_default(self) -> None:
+        with patch("abacus_core.tuning.freeze.load_frozen") as load, \
+                self.assertRaisesRegex(FreezeViolation, "explicit v1"):
+            ExpectedContext.approved(variant={"network": "v2"})
+        load.assert_not_called()
+
+    def test_stale_expected_source_stops_before_fitting(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        with tempfile.TemporaryDirectory() as root:
+            binding = _launch_binding(Path(root), provider, registry)
+            expected = binding["expected"]
+            binding["expected"] = replace(
+                expected, manifests=replace(expected.manifests, code_digest="0" * 64),
+            )
+            with patch("abacus_core.tuning.runner.ProviderStagedRunner.run_checkpoints") as fit, \
+                    self.assertRaisesRegex(ContractViolation, "expected context has another source digest"):
+                run_v2_validation(registry, workers=1, device="cpu", **binding)
+            fit.assert_not_called()
+
+    def test_bundle_source_mismatch_stops_before_fitting(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        with tempfile.TemporaryDirectory() as root:
+            binding = _launch_binding(Path(root), provider, registry)
+            bundle = binding["bundle"]
+            binding["bundle"] = replace(
+                bundle, manifest=replace(bundle.manifest, code_digest="0" * 64),
+            )
+            with patch("abacus_core.tuning.runner.ProviderStagedRunner.run_checkpoints") as fit, \
+                    self.assertRaisesRegex(ContractViolation, "another source tree"):
+                run_v2_validation(registry, workers=1, device="cpu", **binding)
+            fit.assert_not_called()
+
+    def test_registered_run_requires_the_full_validation_fold_set(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        with tempfile.TemporaryDirectory() as root:
+            binding = _launch_binding(Path(root), provider, registry)
+            binding["allow_unregistered_device"] = False
+            with patch("abacus_core.tuning.runner.ProviderStagedRunner.run_checkpoints") as fit, \
+                    self.assertRaisesRegex(ContractViolation, "40 registered validation folds"):
+                run_v2_validation(registry, workers=1, device="cuda", **binding)
+            fit.assert_not_called()
+
+    def test_registered_run_rejects_short_schedule_and_reduced_registry_before_fitting(self) -> None:
+        source = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        folds = quarterly_folds(1)[:40]
+        provider = Mock()
+        provider.fold_ids.return_value = VALIDATION_FOLD_IDS
+        provider.fold.side_effect = lambda _horizon, fold_id: folds[fold_id]
+        with tempfile.TemporaryDirectory() as root:
+            binding = _launch_binding(Path(root), source, registry)
+            binding["allow_unregistered_device"] = False
+            for epochs, checkpoints, reason in (
+                (20, (20,), "full checkpoint schedule"),
+                (V2_MAX_EPOCHS, V2_EPOCH_CHECKPOINTS, "missing an approved cell"),
+            ):
+                with self.subTest(reason=reason), \
+                        patch("abacus_core.tuning.v2_launch.canonical_provider", return_value=provider), \
+                        self.assertRaisesRegex(ContractViolation, reason):
+                    run_v2_validation(
+                        registry, workers=1, device="cuda", pass1_epochs=epochs,
+                        checkpoints=checkpoints, **binding,
+                    )
+        provider.fold_inputs.assert_not_called()
+
+    def test_registered_run_rejects_changed_fit_field_with_same_candidate_id(self) -> None:
+        source = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        approved = build_v2_registry(_settings())
+        row = approved.pass1_by_horizon[1][0]
+        altered = replace(
+            approved,
+            pass1_by_horizon={
+                **approved.pass1_by_horizon,
+                1: (replace(row, learning_rate=row.learning_rate * 2), *approved.pass1_by_horizon[1][1:]),
+            },
+        )
+        folds = {horizon: quarterly_folds(horizon)[:40] for horizon in HORIZONS}
+        provider = Mock()
+        provider.fold_ids.return_value = VALIDATION_FOLD_IDS
+        provider.fold.side_effect = lambda horizon, fold_id: folds[horizon][fold_id]
+        with tempfile.TemporaryDirectory() as root:
+            binding = _launch_binding(Path(root), source, approved)
+            binding["allow_unregistered_device"] = False
+            with patch("abacus_core.tuning.v2_launch.canonical_provider", return_value=provider), \
+                    self.assertRaisesRegex(ContractViolation, "differs from the approved search table"):
+                run_v2_validation(altered, workers=1, device="cuda", **binding)
+        provider.fold_inputs.assert_not_called()
+
+    def test_registered_run_rejects_truncated_quarter_before_fitting(self) -> None:
+        source = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = build_v2_registry(_settings())
+        folds = {horizon: quarterly_folds(horizon)[:40] for horizon in HORIZONS}
+        first = folds[1][0]
+        folds[1] = (replace(first, test_positions=first.test_positions[:2]), *folds[1][1:])
+        provider = Mock()
+        provider.fold_ids.return_value = VALIDATION_FOLD_IDS
+        provider.fold.side_effect = lambda horizon, fold_id: folds[horizon][fold_id]
+        with tempfile.TemporaryDirectory() as root:
+            binding = _launch_binding(Path(root), source, registry)
+            binding["allow_unregistered_device"] = False
+            with patch("abacus_core.tuning.v2_launch.canonical_provider", return_value=provider), \
+                    self.assertRaisesRegex(ContractViolation, "not a registered quarter"):
+                run_v2_validation(registry, workers=1, device="cuda", **binding)
+        provider.fold_inputs.assert_not_called()
+
+    def test_workers_one_and_four_agree(self) -> None:
         # Spawn refuses a `python file.py` __main__ (the required-suite runner).
         # Drive both worker counts from `python -c`, as test_model_device does.
         done = subprocess.run(
@@ -425,7 +609,7 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         with self.assertRaises(ContractViolation) as caught:
             run_v2_validation(
-                provider, registry, workers=1, device="cpu",
+                registry, workers=1, device="cpu",
                 pass1_epochs=20, checkpoints=(20,),
                 **_launch_binding(Path(temporary.name), provider, registry),
             )
@@ -445,7 +629,7 @@ class LauncherTests(unittest.TestCase):
         expected = replace(binding["expected"], v1_benchmarks=(copied,))  # type: ignore[type-arg]
         with patch("abacus_core.tuning.v2_launch._pilot_seconds") as pilot:
             selection = run_v2_validation(
-                provider, registry, workers=1, device="cpu",
+                registry, workers=1, device="cpu",
                 pass1_epochs=20, checkpoints=(20,),
                 **{**binding, "expected": expected},
             )
@@ -455,6 +639,8 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(document[SELECTION_SEAL_FIELD], selection_seal(document))
         self.assertEqual(document["plan_digest"], expected.plan_digest)
         self.assertEqual(document["registry_digest"], expected.registry_digest)
+        self.assertTrue(document["development_run"])
+        self.assertFalse(document["registered_device"])
         receipt = (root / "selection.json.sha256").read_text(encoding="ascii")
         self.assertEqual(len(receipt.split()[0]), 64)
         self.assertIn("1", document["pass1"])
@@ -473,16 +659,23 @@ class LauncherTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         binding = _launch_binding(Path(temporary.name), provider, registry)
-        with patch("abacus_core.tuning.v2_launch._pilot_seconds", return_value=4.0) as pilot:
-            with patch("abacus_core.tuning.v2_launch.print") as printed:
+        binding.pop("started_at_utc")
+        with patch("abacus_core.tuning.v2_launch._utc_now", return_value=STARTED) as clock:
+            def pilot_after_clock(*_args, **_kwargs):
+                clock.assert_called_once()
+                return 4.0
+
+            with patch("abacus_core.tuning.v2_launch._pilot_seconds", side_effect=pilot_after_clock) as pilot, \
+                    patch("abacus_core.tuning.v2_launch.print") as printed:
                 run_v2_validation(
-                    provider, registry, workers=1, device="cpu",
+                    registry, workers=1, device="cpu",
                     pass1_epochs=20, checkpoints=(20,),
                     **{**binding, "seconds_per_fit": None},
                 )
         pilot.assert_called_once()
         text = " ".join(str(call.args[0]) for call in printed.call_args_list)
         self.assertIn("budget_hours=", text)
+        self.assertEqual(json.loads(binding["selection_path"].read_text())["started_at_utc"], STARTED)
 
     def test_panel_write_uses_panel_model_id(self) -> None:
         import pandas as pd
@@ -510,6 +703,52 @@ class LauncherTests(unittest.TestCase):
 
 
 class V2FreezeRoundTripTests(unittest.TestCase):
+    def test_legacy_v2_selection_without_development_marker_is_refused(self) -> None:
+        selection = self._selection()
+        selection["device"] = "cuda"
+        del selection["development_run"]
+        with self.assertRaisesRegex(FreezeBuildError, "must record development_run"):
+            self._build_document(selection)
+
+    def test_cuda_development_selection_stays_test_only_when_rebuilt(self) -> None:
+        selection = self._selection()
+        selection["device"] = "cuda"
+        record = self._build_document(selection)
+        self.assertTrue(record.test_only)
+
+    def _build_document(self, selection):
+        selection[SELECTION_SEAL_FIELD] = selection_seal(selection)
+        path = self.root / "selection.json"
+        path.write_text(json.dumps(selection) + "\n")
+        write_selection_receipt(path, STARTED)
+        return build_freeze(
+            self.bundle, selection, self.expected, freeze_id=FREEZE_ID,
+            mase_reference=MASE, selection_path=path,
+        )
+
+    def test_missing_diverged_rows_are_rejected_in_both_passes(self) -> None:
+        for stage in ("pass1", "pass2"):
+            with self.subTest(stage=stage):
+                selection = self._selection()
+                selection["device"] = "cuda"
+                if stage == "pass1":
+                    # Remove the same row everywhere so only the approved table detects it.
+                    removed = selection["pass1"]["1"]["lock"]["1"]["evaluations"].pop()
+                    for block in selection["pass1"].values():
+                        block["rows"] = [row for row in block["rows"]
+                                         if row["candidate_id"] != removed["candidate_id"]]
+                else:
+                    selection["selections"][0]["trace"].pop()
+                with self.assertRaisesRegex(FreezeBuildError, "rows differ from the approved table"):
+                    self._build_document(selection)
+
+    def test_pass1_summary_cannot_disagree_with_the_lock(self) -> None:
+        selection = self._selection()
+        selection["device"] = "cuda"
+        selection["pass1"]["1"]["rows"].pop()
+        with self.assertRaisesRegex(FreezeBuildError, "Pass 1 rows disagree"):
+            self._build_document(selection)
+
     def setUp(self) -> None:
         synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
         self.inputs = synthetic.canonical_inputs
@@ -548,11 +787,13 @@ class V2FreezeRoundTripTests(unittest.TestCase):
         return path
 
     def _lock_trace(self, winner: str) -> dict[str, object]:
-        other = pass1_id(rgat_layers=decode_pass1_id(winner)[0], learning_rate=0.03, weight_decay=3.0, epochs=200)
         return {
             "evaluations": [
-                {"candidate_id": winner, "loss": 0.2, "complete": True},
-                {"candidate_id": other, "loss": 0.9, "complete": True},
+                {"candidate_id": row.candidate_id,
+                 "loss": 0.2 if row.candidate_id == winner else None,
+                 "complete": row.candidate_id == winner}
+                for row in self.registry.pass1_by_horizon[1]
+                if row.rgat_layers == decode_pass1_id(winner)[0]
             ],
             "winner": winner,
         }
@@ -570,9 +811,6 @@ class V2FreezeRoundTripTests(unittest.TestCase):
                 winner = pass2_id(
                     rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
                 )
-                other = pass2_id(
-                    rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
-                )
                 cells.append({
                     "cell_id": Cell(horizon=horizon, supervision=case).cell_id,
                     "horizon": horizon,
@@ -584,17 +822,24 @@ class V2FreezeRoundTripTests(unittest.TestCase):
                     "df_floor": INITIAL_DF_FLOOR,
                     "lock": lock,
                     "trace": [
-                        {"candidate_id": winner, "loss": 0.4, "complete": True, "eligible": True},
-                        {"candidate_id": other, "loss": 0.8, "complete": True, "eligible": True},
+                        {"candidate_id": row.candidate_id,
+                         "loss": 0.4 if row.candidate_id == winner else None,
+                         "complete": row.candidate_id == winner,
+                         "eligible": row.candidate_id == winner}
+                        for row in self.registry.pass2_by_cell[(horizon, case)]
                     ],
                 })
         document: dict[str, object] = {
             "plan_digest": v2_search_plan().digest,
             "registry_digest": v2_registry_digest(self.registry),
             "device": "cpu",
+            "development_run": True,
             "started_at_utc": STARTED,
             "bundle": {"content_digest": self.bundle.manifest.content_digest},
-            "pass1": {str(h): {"trace": lock["1"]["evaluations"], "lock": {"1": lock_winner_1, "2": lock_winner_2}} for h in HORIZONS},
+            "pass1": {str(h): {"rows": [
+                {**row, "eligible": row["complete"]}
+                for trace in lock.values() for row in trace["evaluations"]
+            ], "lock": lock} for h in HORIZONS},
             "selections": cells,
         }
         document[SELECTION_SEAL_FIELD] = selection_seal(document)
@@ -748,6 +993,7 @@ class V2FreezeRoundTripTests(unittest.TestCase):
                 "abacus_core.tuning.freeze.require_test_graph_access",
                 side_effect=FreezeViolation("no final graph publication"),
             ) as gate,
+            patch("abacus_core.tuning.cli.expected_context", return_value=self.expected),
         ):
             with self.assertRaisesRegex(FreezeViolation, "final graph"):
                 run_v2_test(

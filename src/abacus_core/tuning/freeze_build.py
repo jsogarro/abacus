@@ -258,7 +258,7 @@ def _cell_of(entry: Mapping[str, object]) -> Cell:
     return Cell(horizon=horizon, supervision=supervision)
 
 
-def _evaluations(entry: Mapping[str, object]) -> tuple[Evaluation, ...]:
+def _evaluations(entry: Mapping[str, object], *, retain_incomplete: bool = False) -> tuple[Evaluation, ...]:
     trace = entry.get("trace")
     if not isinstance(trace, list) or not trace:
         raise FreezeBuildError(f"cell {entry.get('cell_id')!r} records no trace")
@@ -289,7 +289,7 @@ def _evaluations(entry: Mapping[str, object]) -> tuple[Evaluation, ...]:
             raise FreezeBuildError(f"a trace row of cell {entry.get('cell_id')!r} is malformed")
         else:
             loss_value = float(loss)
-        if not eligible:
+        if not eligible and not (retain_incomplete and not complete):
             # Search marks a head-screen row, and an incomplete pipeline row,
             # ineligible. Both stay in the selection document's trace. The
             # evaluations below are what the winner, the candidate ids and both
@@ -490,6 +490,11 @@ def build_freeze(
 
     if expected.variant is not None and selection.get("pass1") is None:
         raise FreezeBuildError("a v2 selection with no Pass 1 block is refused")
+    development_run = selection.get("development_run", False)
+    if type(development_run) is not bool:
+        raise FreezeBuildError("development_run must be a boolean")
+    if expected.variant is not None and "development_run" not in selection:
+        raise FreezeBuildError("a v2 selection must record development_run")
 
     cells: list[CellFreeze] = []
     for entry in _selection_cells(selection):
@@ -510,6 +515,17 @@ def build_freeze(
         lock_map = None
         if expected.variant is not None:
             selected, lock_map = _v2_selected(entry, cell, head_id, winner, float(lambda_weight), floor)
+            pass1 = selection["pass1"]
+            block = pass1.get(str(cell.horizon)) if isinstance(pass1, dict) else None
+            if not isinstance(block, dict) or block.get("lock") != entry.get("lock"):
+                raise FreezeBuildError(f"cell {cell.cell_id}: Pass 1 block disagrees with the cell lock")
+            rows = block.get("rows")
+            locked_rows = tuple(row for trace in lock_map.values() for row in trace.evaluations)
+            scored_rows = _evaluations({"trace": rows}, retain_incomplete=True)
+            if sorted(scored_rows, key=lambda row: row.candidate_id) != sorted(
+                locked_rows, key=lambda row: row.candidate_id,
+            ):
+                raise FreezeBuildError(f"cell {cell.cell_id}: Pass 1 rows disagree with the locks")
         else:
             # ``F13``-``F18`` are the forecast-all additions: an ``N`` row evaluated at its
             # own lambda.  The search selects them by their ``F`` id, so the freeze must
@@ -535,7 +551,7 @@ def build_freeze(
             selected = SelectedConfig(
                 head=head, neural=neural, lambda_weight=float(lambda_weight), df_floor=floor
             )
-        evaluations = _evaluations(entry)
+        evaluations = _evaluations(entry, retain_incomplete=expected.variant is not None)
         try:
             reproduced = select_min_mse(evaluations)
         except Exception as error:
@@ -606,12 +622,9 @@ def build_freeze(
         benchmarks=tuple(benchmarks),
         manifests=manifests,
         complete=True,
-        # A development freeze (one built from a non-CUDA selection under
-        # ``allow_unregistered_device``) is marked test-only so the OOS gate refuses
-        # it.  ``FreezeRecord`` has no device field to carry that fact, so without
-        # this marker a CPU selection would produce a record that ``require_frozen``
-        # accepts as a complete, registered freeze.
-        test_only=allow_unregistered_device,
+        # The sealed development marker survives rebuilds without the override,
+        # including CUDA runs that used a reduced development schedule.
+        test_only=allow_unregistered_device or development_run,
         selection_sha256=file_sha,
         selection_started_at_utc=started_at,
         variant=expected.variant,
