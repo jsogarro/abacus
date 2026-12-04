@@ -26,7 +26,7 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # modules may not. The Phase 4 model subpackage and the Phase 5 benchmarks
 # subpackage are each listed module by module: both fit on tensors or frames
 # the notebook already holds and read no file, so neither can acquire, cache,
-# derive or materialize anything. `tuning.oos` is listed alone: it reads only
+# derive or materialize anything. `tuning.oos` reads only
 # the freeze and expectation files the caller names and writes nothing (D-087).
 # A new module is added here by name, never by prefix.
 READ_ONLY_CORE = (
@@ -53,6 +53,10 @@ READ_ONLY_CORE = (
     # filters frames it is handed and labels the result. Reads no file.
     "abacus_core.reporting.stratified",
     "abacus_core.tuning.oos",
+    # The full power-screen test path reads explicitly named authority files
+    # through expected_context/load_frozen, then requires a verified freeze and
+    # test-graph access. These modules do no I/O on import; no CLI is invoked.
+    "abacus_core.tuning.cli", "abacus_core.tuning.freeze",
     "abacus_core.tuning.v2_registry",
     "abacus_core.tuning.v2_launch",
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
@@ -270,6 +274,9 @@ class StarterNotebookTest(unittest.TestCase):
             "import abacus_core.tuning.power_launch": [],
             "from abacus_core.tuning.power_registry import build_v11_registry": [],
             "from abacus_core.tuning import power_launch, power_registry": [],
+            "from abacus_core.tuning.cli import expected_context": [],
+            "from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access": [],
+            "from abacus_core.tuning import cli, freeze": [],
             "from abacus_core import derived": ["abacus_core.derived"],
             "from abacus_core import timing, materialize": ["abacus_core.materialize"],
             "from abacus_core.model import edges, tensors": [],
@@ -302,6 +309,9 @@ class StarterNotebookTest(unittest.TestCase):
                           "import abacus_core.tuning.power_launch",
                           "from abacus_core.tuning.power_registry import build_v11_registry",
                           "from abacus_core.tuning import power_launch, power_registry",
+                          "from abacus_core.tuning.cli import expected_context",
+                          "from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access",
+                          "from abacus_core.tuning import cli, freeze",
                           "from abacus_core.timing import TimingPolicy",
                           "from abacus_core.model.edges import build_edge_index"):
             with self.subTest(statement=statement):
