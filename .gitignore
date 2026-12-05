@@ -329,3 +329,9 @@ data/derived-v5/*
 !/verification/6a-arm45-oos/
 !/verification/6a-arm45-oos/**
 /verification/6a-arm45-oos/**/*.ipynb
+
+# v2 Arm 1 validation: selection and freeze from one run-v2-validation command.
+# No bundle and no executed notebook.
+!/verification/v2-arm1-validation/
+!/verification/v2-arm1-validation/**
+/verification/v2-arm1-validation/**/*.ipynb
