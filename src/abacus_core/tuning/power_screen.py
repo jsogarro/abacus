@@ -424,14 +424,13 @@ class PowerGraphRecord:
 
     @property
     def final_edges(self) -> tuple[TypedEdge, ...]:
-        typed = tuple(
+        return tuple(
             TypedEdge(source, target, RELATION_MACRO_TO_MACRO)
             for source, target in self.relation_0
         ) + tuple(
             TypedEdge(source, target, RELATION_MACRO_TO_CORPORATE)
             for source, target in self.relation_1
         )
-        return typed
 
     @property
     def final_edges_digest(self) -> str:
