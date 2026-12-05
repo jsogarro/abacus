@@ -35,8 +35,11 @@ differs.
    All 15,393 output files were copied back and their SHA-256 sums matched the box before it was destroyed.
 3. Attribution, locally in the project image, offline: `ABACUS_6B_ATTRIBUTION=1`, `ABACUS_6A_ARM1_ROOTS` = the
    Arm 1 root, `ABACUS_6B_ROOT` = a copy of this control root, with the same FREEZE and EXPECT. Attribution used
-   commit `818fdbd1324e8dc71f69abc0db0537458eb3970b`, now published on the PR #242 branch
-   `fix/6b-read-recorded-root`. On `main` the attribution cell can only read a root the same run claims.
+   commit `818fdbd1324e8dc71f69abc0db0537458eb3970b` from the PR #242 branch `fix/6b-read-recorded-root`, where the
+   cell wrote `attribution.json` into `ABACUS_6B_ROOT`. This README is the only place that records that commit.
+   Since #242 merged (`4d8a1b6b`), the cell on `main` reads a recorded root through `ABACUS_6B_ROOT` and also
+   requires `ABACUS_6B_ATTRIBUTION_OUT`, a new JSON file outside the input roots. A rerun on that code with
+   `ABACUS_6B_ROOT` set to `root/` here reproduces `attribution/attribution.json` byte for byte.
 
 ## Rewiring
 
