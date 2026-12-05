@@ -1770,6 +1770,50 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
 
+class InferenceCellTest(unittest.TestCase):
+    def test_persisted_bridge_and_sarima_forecasts_keep_their_identity(self):
+        from unittest import mock
+
+        origin = pd.Timestamp("2009-01-01")
+        required = pd.DataFrame({"fold_id": [0], "h": [6], "origin": [origin]})
+        row = required.assign(case="cpi_only", arm="arm1", target_value=10.0)
+        model = row.assign(model_id="stgnn", forecast=10.0)
+        benchmarks = pd.concat([
+            row.assign(model_id=model_id, forecast=forecast)
+            for model_id, forecast in {
+                "matched_rw": 10.0,
+                "atkeson_ohanian": 10.0,
+                "seasonal_naive": 10.0,
+                "bridge_regression": 12.0,
+                "sarima_univariate": 17.0,
+                "xgboost_full_pool": 10.0,
+            }.items()
+        ], ignore_index=True)
+        reference = required[["fold_id", "h"]].assign(scale=1.0)
+        manifest = {"period": "validation", "freeze_digest": None}
+        panels = [SimpleNamespace(panel=panel, mase_reference=reference, manifest=manifest)
+                  for panel in (model, benchmarks)]
+        namespace = {
+            "HORIZONS": (6,),
+            "T5_BENCH_ROOT": None,
+            "t312_folds": {6: [SimpleNamespace(fold_id=0, test_positions=(0,))]},
+            "t312_trim": {6: SimpleNamespace(positions=(0,), origins=(origin,))},
+        }
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "abacus_core.model.artefacts.read_panel", side_effect=panels,
+        ):
+            for panel_name in ("stgnn", "benchmarks-validation"):
+                (Path(directory) / "panels" / panel_name).mkdir(parents=True)
+            run_cell("t6b21-run", {
+                "ABACUS_6B_INFERENCE": "1", "ABACUS_6B_ROOT": directory,
+                "ABACUS_6B_PERIOD": "validation", "ABACUS_6B_CASE": "cpi_only", "ABACUS_6B_ARM": "arm1",
+            }, namespace)
+
+        medians = {pair.benchmark_id: pair.benchmark_mase_median
+                   for pair in namespace["t6b21_reports"][6].pairs}
+        self.assertEqual((medians["bridge"], medians["sarima"]), (2.0, 7.0))
+
+
 PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID = "t6a-preflight-run", "t6b-attribution-run"
 
 
@@ -1811,6 +1855,118 @@ class ArmControlCellsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ABACUS_6A_ARM1_DIGEST_OUT"):
             run_standalone_cell(PREFLIGHT_CELL_ID, {"ABACUS_6A_PREFLIGHT": "1"})
 
+    def test_attribution_refuses_output_inside_a_recorded_root(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "abacus_core.tuning.oos.load_authority", side_effect=AssertionError("read the freeze"),
+        ):
+            root = Path(directory)
+            control, first_shard, second_shard = (root / name for name in ("control", "arm1-first", "arm1-second"))
+            for recorded in (control, first_shard, second_shard):
+                (recorded / "nested").mkdir(parents=True)
+            control_alias, shard_alias = root / "control-alias", root / "shard-alias"
+            control_alias.symlink_to(control, target_is_directory=True)
+            shard_alias.symlink_to(second_shard, target_is_directory=True)
+            case_alias = root / "ARM1-SECOND"
+
+            for control_root, output_parent in (
+                (control, control_alias / "nested"),
+                (control_alias, control / "nested"),
+                (control, first_shard),
+                (control, second_shard / "nested"),
+                (control, shard_alias / "nested"),
+                (control, case_alias / "nested"),
+            ):
+                with self.subTest(control_root=control_root.name, output_parent=output_parent.relative_to(root)):
+                    if output_parent.parent == case_alias and not case_alias.exists():
+                        continue
+                    with self.assertRaisesRegex(RuntimeError, "ABACUS_6B_ATTRIBUTION_OUT must be outside"):
+                        run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                            "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6B_ROOT": str(control_root),
+                            "ABACUS_6A_ARM1_ROOTS": os.pathsep.join(map(str, (first_shard, second_shard))),
+                            "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                            "ABACUS_6B_ATTRIBUTION_OUT": str(output_parent / "attribution.json"),
+                        })
+
+    def test_attribution_writes_only_to_a_new_sibling_output(self):
+        import dataclasses
+        from unittest import mock
+
+        from abacus_core import attribution
+        from abacus_core.tuning.controls import REWIRE_REPORT_SCHEMA
+
+        freeze_digest = "f" * 64
+        report = attribution.AttributionReport(
+            period="test", freeze_digest=freeze_digest, cases=(), horizons=(6,),
+            headline=attribution.AttributionVariant("headline", (), ()),
+            excluding_degenerate=attribution.AttributionVariant("excluding_degenerate", (), ()),
+            excluding_low_change=attribution.AttributionVariant("excluding_low_change", (), ()),
+            degenerate_keys=(), low_change_keys=(), changed_fractions=((6, 0, 1, 0.5),),
+            low_change_threshold=attribution.LOW_CHANGE_THRESHOLD, provenance=(),
+        )
+        namespace = {
+            "t312_nodes": ("cpi",), "SEEDS": (0,), "HORIZONS": (6,), "t6a_test_ids": {6: (0,)},
+            "t312_folds": {6: [SimpleNamespace(fold_id=0, test_origins=(pd.Timestamp("2009-01-01"),))]},
+        }
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "abacus_core.tuning.oos.load_authority",
+            return_value=(SimpleNamespace(freeze_digest=freeze_digest, cells=()), None),
+        ), mock.patch(
+            "abacus_core.model.artefacts.read_panel",
+            return_value=SimpleNamespace(panel=pd.DataFrame(), manifest={}, mase_reference=pd.DataFrame()),
+        ), mock.patch("abacus_core.attribution.evaluate_attribution", return_value=report) as evaluate:
+            root = Path(directory)
+            control, arm1, output_dir = (root / name for name in ("control", "arm1", "reports"))
+            control.mkdir()
+            output_dir.mkdir()
+            arm1_panel = arm1 / "panels" / attribution.ARM_MODEL_IDS["arm1"]
+            arm1_panel.mkdir(parents=True)
+            (arm1_panel / "stored-panel").write_bytes(b"recorded panel")
+            rewire_report = {
+                "schema": REWIRE_REPORT_SCHEMA, "freeze_digest": freeze_digest,
+                "period": "test", "arms": ["arm4", "arm5"], "node_ids": ["cpi"],
+                "keys": [{"arm": "arm4", "horizon": 6, "fold_id": 0, "floor": 1,
+                          "degenerate": False, "changed_fraction": 0.5}],
+            }
+            (control / "rewire_report.json").write_text(json.dumps(rewire_report), encoding="utf-8")
+            input_paths = (control, arm1)
+            before = {path: path.read_bytes() if path.is_file() else None
+                      for recorded in input_paths for path in recorded.rglob("*")}
+
+            output = output_dir / "attribution.json"
+            environment = {
+                "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6B_ROOT": str(control),
+                "ABACUS_6A_ARM1_ROOTS": str(arm1), "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                "ABACUS_6B_ATTRIBUTION_OUT": str(output),
+            }
+            run_cell(ATTRIBUTION_CELL_ID, environment, dict(namespace))
+            expected = json.loads(json.dumps(dataclasses.asdict(report)))
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), expected)
+            output.write_bytes(b"existing report")
+            with self.assertRaises(FileExistsError):
+                run_cell(ATTRIBUTION_CELL_ID, environment, dict(namespace))
+            self.assertEqual(output.read_bytes(), b"existing report")
+
+            # Replace the destination pathname while the cell is evaluating attribution.
+            moved = root / "moved-reports"
+            replacement_output = "after-swap.json"
+
+            def replace_destination(**kwargs):
+                output_dir.rename(moved)
+                output_dir.symlink_to(control, target_is_directory=True)
+                return report
+
+            evaluate.side_effect = replace_destination
+            environment["ABACUS_6B_ATTRIBUTION_OUT"] = str(output_dir / replacement_output)
+            with self.assertRaisesRegex(RuntimeError, "output directory changed"):
+                run_cell(ATTRIBUTION_CELL_ID, environment, dict(namespace))
+            self.assertFalse((moved / replacement_output).exists())
+            after = {path: path.read_bytes() if path.is_file() else None
+                     for recorded in input_paths for path in recorded.rglob("*")}
+            self.assertEqual(after, before)
+
     def test_the_attribution_cell_needs_the_rewire_report(self):
         from types import SimpleNamespace
         from unittest import mock
@@ -1827,7 +1983,27 @@ class ArmControlCellsTest(unittest.TestCase):
                     "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
                     "ABACUS_6A_ARM1_ROOTS": "arm1-root",
                     "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                    "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
                 })
+
+    def test_the_attribution_cell_reads_a_recorded_control_root(self):
+        # A recorded control run's root cannot be ABACUS_6A_ROOT: the 6a-root cell refuses one that exists.
+        from types import SimpleNamespace
+        from unittest import mock
+
+        with mock.patch(
+            "abacus_core.tuning.handoff.resolve_arm1_handoff",
+            return_value=SimpleNamespace(roots=(Path("arm1-root"),)),
+        ), mock.patch(
+            "abacus_core.tuning.oos.load_authority",
+            return_value=(SimpleNamespace(freeze_digest="f" * 64), None),
+        ), self.assertRaisesRegex(RuntimeError, "no rewire report at recorded-root"):
+            run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6B_ROOT": "recorded-root", "ABACUS_6A_ROOT": "control-root",
+                "ABACUS_6A_ARM1_ROOTS": "arm1-root",
+                "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
+            })
 
 
 if __name__ == "__main__":
