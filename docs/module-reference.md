@@ -5911,7 +5911,7 @@ on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
 - `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
   The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
-  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
+  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Each Pass 1 horizon and Pass 2 cell then prints when its fits start, the first finished fit, every 500 fits, and the last, so a search of about 20 hours shows which cell is in progress. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
   the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256.
   Selection, receipt and freeze paths must be fresh; existing evidence is not overwritten
@@ -6016,7 +6016,11 @@ below. This does not admit other `tuning` modules. Synthetic import cases in
   dropout 0), which reuse a Pass 1 checkpoint. Hours stay the serial total.
 - `run_v11_validation(..., workers=4, device="cuda")` and
   `run_v21_validation(..., device="cuda")`: print the fit budget before
-  fitting, write the power bundle when `bundle_out` is set, run the search,
+  fitting. v1.1 then prints each cell's neural stage and floor-cross as they
+  start, the first finished fit, every 500 fits, and the last. v2.1 does the
+  same for the floor-30 search and for each floor-cross cell. A search can run
+  for about 20 hours, and these lines are what `docker logs` shows while it
+  runs. The launchers write the power bundle when `bundle_out` is set, run the search,
   then write the sealed selection, `write_selection_receipt`, `build_freeze`
   with the power variant, and `write_freeze`. v1.1 spawns when `workers` is
   above 1. v2.1 is the floor-30 v2 search plus two new floor-cross rows.

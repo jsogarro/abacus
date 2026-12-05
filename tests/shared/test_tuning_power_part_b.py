@@ -1097,8 +1097,10 @@ class V21FreezeRoundTripTests(unittest.TestCase):
             pass2=pass2, pass2_evaluations={}, winners=winners, development_run=True,
         )
 
-        def fake_dispatch(jobs: list[tuple[object, ...]], *, workers: int) -> list[ResultRecord]:
-            del workers
+        def fake_dispatch(
+            jobs: list[tuple[object, ...]], *, workers: int, progress: str | None = None,
+        ) -> list[ResultRecord]:
+            del workers, progress
             out: list[ResultRecord] = []
             for job in jobs:
                 config_id = str(job[4])

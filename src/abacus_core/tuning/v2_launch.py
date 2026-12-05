@@ -12,7 +12,7 @@ Arm 4 and Arm 5 graphs are built in that cell. Importing this module fits nothin
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -380,15 +380,56 @@ def _pilot_seconds(
     return sum(samples) / len(samples)
 
 
-def _dispatch(jobs: Sequence[tuple[object, ...]], *, workers: int) -> list[object]:
+_PROGRESS_STRIDE: Final = 500
+
+
+def _report_fit_progress(label: str, done: int, total: int) -> None:
+    """Print the first finished fit, every 500th, and the last.
+
+    A validation search can run for about 20 hours and otherwise prints only
+    its budget. These lines name the cell and how far through its fits the run
+    is. ``flush`` so ``docker logs`` shows them as they happen.
+    """
+    if done < 1 or total < 1:
+        return
+    if done == 1 or done == total or done % _PROGRESS_STRIDE == 0:
+        print(f"{label}: {done}/{total} fits", flush=True)
+
+
+def _collect_with_progress(
+    results: Iterable[object],
+    *,
+    label: str | None,
+    total: int,
+) -> list[object]:
+    collected: list[object] = []
+    for result in results:
+        collected.append(result)
+        if label is not None:
+            _report_fit_progress(label, len(collected), total)
+    return collected
+
+
+def _dispatch(
+    jobs: Sequence[tuple[object, ...]],
+    *,
+    workers: int,
+    progress: str | None = None,
+) -> list[object]:
     from ..model.device import cuda_determinism
     from ..model.walkforward import _map_spawned
 
+    if progress is not None:
+        print(f"{progress}: starting {len(jobs)} fits", flush=True)
     if workers == 1 and all(job[2] == "cpu" for job in jobs):
-        return [_run_v2_job(job) for job in jobs]
+        return _collect_with_progress(
+            (_run_v2_job(job) for job in jobs), label=progress, total=len(jobs),
+        )
     device = "cuda" if any(job[2] == "cuda" for job in jobs) else "cpu"
     with cuda_determinism(device):
-        return list(_map_spawned(_run_v2_job, list(jobs), workers))
+        return _collect_with_progress(
+            _map_spawned(_run_v2_job, list(jobs), workers), label=progress, total=len(jobs),
+        )
 
 
 def _run_v2_search(
@@ -404,7 +445,12 @@ def _run_v2_search(
     seconds_per_fit: float | None = None,
     allow_unregistered_device: bool = False,
 ) -> V2Selection:
-    """Fit Pass 1 and Pass 2 and return the selection. Writes nothing."""
+    """Fit Pass 1 and Pass 2 and return the selection. Writes nothing.
+
+    Prints each horizon and Pass 2 cell as its fits start, then the first fit,
+    every 500 fits, and the last. A search can run for about 20 hours, and the
+    budget line alone does not say which cell is in progress.
+    """
     _workers(workers)
     supplied = _seconds(seconds_per_fit)
     runner = ProviderStagedRunner(provider=provider, device=device)
@@ -456,7 +502,7 @@ def _run_v2_search(
                         head, neural, 0.0, floor, checkpoints,
                     ))
         collected: list[ResultRecord] = []
-        for result in _dispatch(jobs, workers=workers):
+        for result in _dispatch(jobs, workers=workers, progress=f"Pass 1 h={horizon}"):
             collected.extend(result)  # type: ignore[arg-type]
         collected_sorted = list(_sorted_records(collected))
         pass1_records[horizon] = collected_sorted
@@ -520,7 +566,7 @@ def _run_v2_search(
                         head, neural, pass2_row.lam, floor,
                     ))
         collected = list(held)
-        for result in _dispatch(jobs, workers=workers):
+        for result in _dispatch(jobs, workers=workers, progress=f"Pass 2 h={horizon} {case}"):
             collected.append(result)  # type: ignore[arg-type]
         collected_sorted = list(_sorted_records(collected))
         pass2_records[(horizon, case)] = collected_sorted

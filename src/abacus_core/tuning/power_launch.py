@@ -309,15 +309,28 @@ def _dispatch_v11(
     jobs: Sequence[tuple[object, ...]],
     *,
     workers: int,
+    progress: str | None = None,
 ) -> list[ResultRecord]:
-    """One worker runs in process. More than one uses the spawned CUDA path."""
+    """One worker runs in process. More than one uses the spawned CUDA path.
+
+    ``progress`` names the cell in the log. The first fit, every 500 fits, and
+    the last are printed, because a v1.1 search can run for about 20 hours.
+    """
     if type(workers) is not int or workers < 1:
         raise ContractViolation(f"workers must be a positive integer, not {workers!r}")
+    from .v2_launch import _collect_with_progress
+
+    if progress is not None:
+        print(f"{progress}: starting {len(jobs)} fits", flush=True)
     if workers == 1:
-        return [_run_v11_job(job) for job in jobs]
+        return cast(list[ResultRecord], _collect_with_progress(
+            (_run_v11_job(job) for job in jobs), label=progress, total=len(jobs),
+        ))
     from ..model.walkforward import _map_spawned
 
-    return list(_map_spawned(_run_v11_job, list(jobs), workers))
+    return cast(list[ResultRecord], _collect_with_progress(
+        _map_spawned(_run_v11_job, list(jobs), workers), label=progress, total=len(jobs),
+    ))
 
 
 def _v11_document(
@@ -394,8 +407,10 @@ def run_v11_validation(
 
     Writes the power bundle when ``bundle_out`` is set, prints the fit count and
     hours before fitting, then writes the sealed selection, its receipt, and the
-    freeze. ``workers`` above 1 spawns processes, the same path v2 uses. The
-    registered device is CUDA.
+    freeze. Each cell prints when its neural stage and its floor-cross start,
+    then the first fit, every 500 fits, and the last. A search can run for
+    about 20 hours. ``workers`` above 1 spawns processes, the same path v2
+    uses. The registered device is CUDA.
     """
     loaded = _prepare_power_bundle(
         bundle, bundle_out=bundle_out, bundle_inputs=bundle_inputs, bundle_records=bundle_records,
@@ -430,7 +445,10 @@ def run_v11_validation(
             for seed in VALIDATION_SEEDS
             for fold_id in fold_ids
         ]
-        stage_records = tuple(_sorted_records(_dispatch_v11(jobs, workers=workers)))
+        stage_records = tuple(_sorted_records(_dispatch_v11(
+            jobs, workers=workers,
+            progress=f"v1.1 h={item.horizon} {item.supervision} neural-stage",
+        )))
         neural_stage[key] = stage_records
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(item.horizon)}
         stage_eval = evaluations_from_records(stage_records, fold_windows, cell)
@@ -446,7 +464,10 @@ def run_v11_validation(
             for seed in VALIDATION_SEEDS
             for fold_id in fold_ids
         ]
-        new_records = tuple(_sorted_records(_dispatch_v11(new_jobs, workers=workers)))
+        new_records = tuple(_sorted_records(_dispatch_v11(
+            new_jobs, workers=workers,
+            progress=f"v1.1 h={item.horizon} {item.supervision} floor-cross",
+        )))
         cross_new[key] = new_records
         new_eval = evaluations_from_records(new_records, fold_windows, cell)
         by_id = {row.candidate_id: row for row in stage_eval}
@@ -748,8 +769,10 @@ def run_v21_validation(
     """Pass 1 + Pass 2 at floor 30, then two new floor rows at the Pass 2 winner.
 
     Prints the fit budget before fitting. Pass 1 is never in the final argmin.
-    Floor-30 scores are reused, not refit. Writes the sealed selection, its
-    receipt, and the freeze.
+    Floor-30 scores are reused, not refit. The floor-30 search and each
+    floor-cross cell print when they start and how many fits have finished,
+    because a search can run for about 20 hours. Writes the sealed selection,
+    its receipt, and the freeze.
     """
     loaded = _prepare_power_bundle(
         bundle, bundle_out=bundle_out, bundle_inputs=bundle_inputs, bundle_records=bundle_records,
@@ -837,7 +860,9 @@ def run_v21_validation(
                         "fit", provider, device, cell, config_id, seed, fold_id,
                         head, neural, lam, floor,
                     ))
-        collected = [result for result in _dispatch(jobs, workers=workers)]
+        collected = [result for result in _dispatch(
+            jobs, workers=workers, progress=f"v2.1 floor-cross h={horizon} {case}",
+        )]
         records = tuple(_sorted_records(collected))  # type: ignore[arg-type]
         floor_cross[(horizon, case)] = records
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
