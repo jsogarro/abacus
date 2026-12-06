@@ -335,6 +335,11 @@ data/derived-v5/*
 !/verification/6a-arm45-oos/**
 /verification/6a-arm45-oos/**/*.ipynb
 
+# v2 Arms 4 and 5 out-of-sample run and attribution against v2 Arm 1. No executed notebook.
+!/verification/v2-arm45-oos/
+!/verification/v2-arm45-oos/**
+/verification/v2-arm45-oos/**/*.ipynb
+
 # The 6b.2.1 battery (GATE-A) scored on the recorded Arm 1 run: reports, cell output and the script.
 !/verification/6b-gate-a/
 !/verification/6b-gate-a/**
