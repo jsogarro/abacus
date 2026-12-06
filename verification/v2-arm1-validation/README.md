@@ -1,12 +1,20 @@
 # v2 Arm 1 validation and freeze
 
-The registered Arm 1 v2 search, run once on CUDA on 2026-12-05. One command,
-`run-v2-validation`, wrote the selection and the freeze. There was no second
-notebook run to build a benchmark freeze. The twelve benchmark rows are the v1
-harness winners carried forward (`detail` is `harness freeze.json winner`).
+The registered Arm 1 v2 search (DU-014, DU-020 in `docs/DECISIONS.md`), run once
+on CUDA on 2026-12-05. It is not exploratory. A pre-registration amendment was
+not filed, for lack of time. One command, `run-v2-validation`, wrote the
+selection and the freeze. There was no second notebook run to build a benchmark
+freeze. The twelve benchmark rows are the v1 harness winners carried forward
+(`detail` is `harness freeze.json winner`).
 
 Nothing here is a test-period result. The bundle and the executed notebook are
 not in this record.
+
+`python -m abacus_core.tuning check-freeze freeze.json --expect expect.json`
+builds only the v1 context, so it fails on this freeze (`the freeze carries a
+variant the expected context does not`). The v2 check is the one
+`run-v2-validation` used when it wrote these files. That check passed. Do not
+treat the v1 CLI failure as a failed freeze.
 
 | Field | Value |
 |---|---|
