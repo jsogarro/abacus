@@ -1465,7 +1465,7 @@ class JointExecutionCellsTest(unittest.TestCase):
 
     BUNDLE_KEY = (33, 4)                                   # a fixed-b (n, L) key only discovery can supply
 
-    def run_bundle_cell(self, final_edges):
+    def run_bundle_cell(self, final_edges, *, screen=None, graph_workers=1, parallel=None, extra_patches=None):
         """Run 6a.PREGATE2-run on two planted folds; returns the keys the reference cache was built for."""
         import collections
         from unittest import mock
@@ -1490,7 +1490,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                                          final_edges=[("a", "b"), ("b", "c")]) for f in (15, 20, DF_FLOOR))
 
         namespace = {
-            "time": __import__("time"), "pd": pd, "HORIZONS": horizons, "GRAPH_WORKERS": 1, "fixedb_reference": "fixed-b",
+            "time": __import__("time"), "pd": pd, "HORIZONS": horizons, "GRAPH_WORKERS": graph_workers, "fixedb_reference": "fixed-b",
             "FIXEDB_REF": {}, "CPI_NODE": "a", "t312_nodes": ["a", "b", "c"], "t312_overlap": (), "t312_folds": folds,
             "t312_d_by_fold": collections.defaultdict(str), "t312_z_by_fold": collections.defaultdict(str),
             "FINAL_EDGES": final_edges, "month_ends": [0, 1], "t423_frame": lambda _m: (None,),
@@ -1505,7 +1505,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             "abacus_core.tuning.graph.fixedb_keys_for": lambda _pair, _definitions: frozenset({key}),
             "abacus_core.tuning.graph.build_graphs_for_floors": graphs,
             "abacus_core.tuning.protocol.FIRST_TEST_FOLD_ID": 2,
-            "abacus_core.model.graph_parallel.parallel_map": lambda fn, items, _workers: [fn(i) for i in items],
+            "abacus_core.model.graph_parallel.parallel_map": parallel or (lambda fn, items, _workers: [fn(i) for i in items]),
             "abacus_core.model.graph_parallel.build_fixedb_refs": refs,
             "abacus_core.model.graph_parallel.environment_record": lambda: {},
             "abacus_core.model.walkforward.map_forked": lambda fn, items, _workers: [None for _ in items],
@@ -1516,9 +1516,12 @@ class JointExecutionCellsTest(unittest.TestCase):
             "abacus_core.tuning.providers.CanonicalInputs": SimpleNamespace,
         }
         with contextlib.ExitStack() as stack:
-            for target, value in patches.items():
+            for target, value in {**patches, **(extra_patches or {})}.items():
                 stack.enter_context(mock.patch(target, value))
-            run_cell("pregate2-run", {"ABACUS_6A_BUNDLE": "/out", "ABACUS_6A_COMMIT": "c" * 40}, namespace)
+            environment = {"ABACUS_6A_BUNDLE": "/out", "ABACUS_6A_COMMIT": "c" * 40}
+            if screen is not None:
+                environment["ABACUS_6A_SCREEN"] = screen
+            run_cell("pregate2-run", environment, namespace)
         return ref_keys, built_for
 
     def test_the_bundle_cell_discovers_fixedb_keys_before_the_read_only_build(self):
@@ -1532,6 +1535,43 @@ class JointExecutionCellsTest(unittest.TestCase):
         disagree = {(0, 1): (SimpleNamespace(edges=[("a", "b")]),)}
         with self.assertRaises(AssertionError):
             self.run_bundle_cell(disagree)
+
+    def test_the_power_bundle_cell_builds_every_graph_on_the_graph_workers(self):
+        calls, built, inside = [], [], [False]
+
+        def recorder(fn, items, workers):
+            calls.append((workers, list(items)))
+            inside[0] = True
+            try:
+                return [fn(i) for i in items]
+            finally:
+                inside[0] = False
+
+        def fake_build(pair, _definitions, *, floor):
+            self.assertTrue(inside[0], "build_power_graph must be called from inside parallel_map")
+            built.append((pair.horizon, pair.fold.fold_id, floor))
+            return SimpleNamespace(floor=floor, horizon=pair.horizon, fold_id=pair.fold.fold_id,
+                                   final_edges=[("a", "b")])
+
+        self.run_bundle_cell(
+            {}, screen="power", graph_workers=7, parallel=recorder,
+            extra_patches={"abacus_core.tuning.power_screen.build_power_graph": fake_build},
+        )
+
+        self.assertEqual(len(calls), 1)
+        workers, items = calls[0]
+        self.assertEqual(workers, 7)
+        self.assertEqual(items, [((h, i), f) for h in (1, 3) for i in range(2) for f in (15, 20, 30)])
+        self.assertEqual(len(built), 12)
+        self.assertEqual(built, [(h, i, f) for h in (1, 3) for i in range(2) for f in (15, 20, 30)])
+
+    def test_the_power_test_branch_prebuilds_its_graphs_on_the_graph_workers(self):
+        source = cell_source("t6a-exe-run")
+        branch = source.index('if T6A_SCREEN == "power" and T6A_PERIOD == "test":')
+        launch = source.index("t6a_full = t6a_launch(", branch)
+        body = source[branch:launch]
+        self.assertIn("t6a_power_jobs, GRAPH_WORKERS", body)
+        self.assertIn("parallel_map(", body)
 
 
 class ComparisonRunCellTest(unittest.TestCase):

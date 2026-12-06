@@ -5112,10 +5112,11 @@ if t6p_out:
     t6p_clock = time.perf_counter()
     if t6p_screen == "power":
         from abacus_core.tuning.power_screen import build_power_graph
-        t6p_records = tuple(
-            build_power_graph(t6p_pairs[key], t6p_definitions, floor=floor)
-            for key in t6p_keys for floor in DF_FLOORS
-        )
+        t6p_jobs = [(key, floor) for key in t6p_keys for floor in DF_FLOORS]
+        t6p_records = tuple(parallel_map(
+            lambda job: build_power_graph(t6p_pairs[job[0]], t6p_definitions, floor=job[1]),
+            t6p_jobs, GRAPH_WORKERS,
+        ))
     else:
         # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
         # samples, so those keys are discovered and added before the read-only cache is used.
@@ -5490,10 +5491,31 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                         overlap_pairs=tuple(t312_overlap), cpi_id=CPI_NODE,
                     )
 
+                t6a_power_floors = {
+                    horizon: sorted({
+                        item.selected.df_floor for item in t6a_freeze.cells
+                        if item.cell.horizon == horizon and item.cell.supervision in T6A_CASES
+                    })
+                    for horizon in t6a_test_ids
+                }
+                t6a_power_jobs = [
+                    (horizon, fold_id, floor)
+                    for horizon in sorted(t6a_test_ids) for fold_id in t6a_test_ids[horizon]
+                    for floor in t6a_power_floors[horizon]
+                ]
+                t6a_power_built = dict(zip(t6a_power_jobs, parallel_map(
+                    lambda job: build_power_graph(
+                        t6a_screen_inputs(job[0], job[1]), t6a_power_definitions, floor=job[2],
+                    ),
+                    t6a_power_jobs, GRAPH_WORKERS,
+                ), strict=True))
+
                 def t6a_build_power_graph(horizon, fold_id, floor):
-                    graph = build_power_graph(
-                        t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=floor,
-                    )
+                    graph = t6a_power_built.get((horizon, fold_id, floor))
+                    if graph is None:
+                        graph = build_power_graph(
+                            t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=floor,
+                        )
                     t6a_power_graphs[(horizon, fold_id, floor)] = graph
                     return graph
 
