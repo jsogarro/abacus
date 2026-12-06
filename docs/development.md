@@ -699,9 +699,12 @@ When `ABACUS_BENCH_ROOT` is set:
   `sarima`/`sarima_univariate`, `xgboost`/`xgboost_full_pool`) has
   `status == "selected"` in the verified freeze (unscored test rows and
   validation panels are allowed).
-- When `6b.2.1` inference runs (`ABACUS_6B_INFERENCE=1`, reading
-  `panels/benchmarks-<period>/` from `ABACUS_BENCH_ROOT` when set or
-  `ABACUS_6A_ROOT` otherwise), test-period runs perform the same
+- When `6b.2.1` inference runs (`ABACUS_6B_INFERENCE=1`), the model root is
+  `ABACUS_6B_ROOT` when set and `ABACUS_6A_ROOT` otherwise. Use
+  `ABACUS_6B_ROOT` for a recorded run: the 6a-root cell refuses an
+  `ABACUS_6A_ROOT` that already exists. The cell reads
+  `panels/benchmarks-<period>/` from `ABACUS_BENCH_ROOT` when set or the model
+  root otherwise. Test-period runs perform the same
   `check_benchmark_freeze_matches_tuning` check before reading panels and again
   with `panel=t6b21_benchmark.panel` after `read_panel`. Before calling
   `inference.compare_panels` (for both validation and test periods), `6b.2.1`
@@ -712,6 +715,11 @@ When `ABACUS_BENCH_ROOT` is set:
   verified `StoredPanel` unmutated and raising `ValueError` (`STOP-6B21-INPUT`)
   if the panel carries unexpected `model_id` values or mixes a persisted alias
   with its canonical catalogue ID.
+- The `6b.ATTRIBUTION` cell (`ABACUS_6B_ATTRIBUTION=1`) reads the control root
+  from `ABACUS_6B_ROOT` when set and `ABACUS_6A_ROOT` otherwise, and requires
+  `ABACUS_6B_ATTRIBUTION_OUT`: a new JSON file in an existing directory outside
+  the control root and every Arm 1 root. It raises `STOP-6B-ATTRIBUTION` for a
+  path inside an input root and `FileExistsError` for an existing file.
 - Each panel is verified once through `abacus_core.model.artefacts.read_panel`
   (checking `panel.csv`, `mase_reference.csv`, and manifest digests against its
   period and freeze digest) and retains its verified `mase_reference` table on

@@ -1,0 +1,24 @@
+# case=cpi_only arm=arm1 period=test
+6b.2.1 test: h=1 6 pairs, 1134 paired observations
+6b.2.1 test: h=3 6 pairs, 1128 paired observations
+6b.2.1 test: h=6 6 pairs, 1110 paired observations
+6b.2.1 test: h=12 6 pairs, 1074 paired observations
+6b.2.1 test: h=6 gate = fail
+6b.2.1 test: h=6 matched_random_walk: 185/192 paired, MASE improvement True, GW inconclusive, reasons ['gw_inconclusive']
+6b.2.1 test: h=6 atkeson_ohanian: 185/192 paired, MASE improvement True, GW inconclusive, reasons ['gw_inconclusive']
+6b.2.1 test: h=6 seasonal_naive: 185/192 paired, MASE improvement False, GW inconclusive, reasons ['no_mase_improvement', 'gw_inconclusive']
+6b.2.1 test: h=6 bridge: 185/192 paired, MASE improvement False, GW inconclusive, reasons ['no_mase_improvement', 'gw_inconclusive']
+6b.2.1 test: h=6 sarima: 185/192 paired, MASE improvement False, GW inconclusive, reasons ['no_mase_improvement', 'gw_inconclusive']
+6b.2.1 test: h=6 xgboost: 185/192 paired, MASE improvement True, GW inconclusive, reasons ['gw_inconclusive']
+# case=forecast_all arm=arm1 period=test
+6b.2.1 test: h=1 6 pairs, 1134 paired observations
+6b.2.1 test: h=3 6 pairs, 1128 paired observations
+6b.2.1 test: h=6 6 pairs, 1110 paired observations
+6b.2.1 test: h=12 6 pairs, 1074 paired observations
+6b.2.1 test: h=6 gate = fail
+6b.2.1 test: h=6 matched_random_walk: 185/192 paired, MASE improvement True, GW inconclusive, reasons ['gw_inconclusive']
+6b.2.1 test: h=6 atkeson_ohanian: 185/192 paired, MASE improvement True, GW inconclusive, reasons ['gw_inconclusive']
+6b.2.1 test: h=6 seasonal_naive: 185/192 paired, MASE improvement False, GW inconclusive, reasons ['no_mase_improvement', 'gw_inconclusive']
+6b.2.1 test: h=6 bridge: 185/192 paired, MASE improvement False, GW inconclusive, reasons ['no_mase_improvement', 'gw_inconclusive']
+6b.2.1 test: h=6 sarima: 185/192 paired, MASE improvement False, GW inconclusive, reasons ['no_mase_improvement', 'gw_inconclusive']
+6b.2.1 test: h=6 xgboost: 185/192 paired, MASE improvement True, GW inconclusive, reasons ['gw_inconclusive']
