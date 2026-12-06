@@ -1572,6 +1572,8 @@ class JointExecutionCellsTest(unittest.TestCase):
         body = source[branch:launch]
         self.assertIn("t6a_power_jobs, GRAPH_WORKERS", body)
         self.assertIn("parallel_map(", body)
+        # DU-015: no test p-value before the launcher's feasibility gate, which runs before its first callback.
+        self.assertGreater(body.index("parallel_map("), body.index("def t6a_build_power_graph("))
 
 
 class ComparisonRunCellTest(unittest.TestCase):

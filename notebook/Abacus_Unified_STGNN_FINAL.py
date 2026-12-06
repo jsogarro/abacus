@@ -5503,14 +5503,16 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                     for horizon in sorted(t6a_test_ids) for fold_id in t6a_test_ids[horizon]
                     for floor in t6a_power_floors[horizon]
                 ]
-                t6a_power_built = dict(zip(t6a_power_jobs, parallel_map(
-                    lambda job: build_power_graph(
-                        t6a_screen_inputs(job[0], job[1]), t6a_power_definitions, floor=job[2],
-                    ),
-                    t6a_power_jobs, GRAPH_WORKERS,
-                ), strict=True))
+                t6a_power_built = {}
 
                 def t6a_build_power_graph(horizon, fold_id, floor):
+                    if not t6a_power_built:                        # DU-015: the launcher calls back only after every horizon passes the feasibility gate
+                        t6a_power_built.update(zip(t6a_power_jobs, parallel_map(
+                            lambda job: build_power_graph(
+                                t6a_screen_inputs(job[0], job[1]), t6a_power_definitions, floor=job[2],
+                            ),
+                            t6a_power_jobs, GRAPH_WORKERS,
+                        ), strict=True))
                     graph = t6a_power_built.get((horizon, fold_id, floor))
                     if graph is None:
                         graph = build_power_graph(
