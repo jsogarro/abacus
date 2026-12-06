@@ -6777,3 +6777,33 @@ any test and is not covered by the CI notebook/export parity gate
 (`.github/workflows/csv-quality.yml` checks only
 `Abacus_Unified_STGNN_FINAL`), so drift between
 `load_published_data.ipynb` and this export would go undetected.
+
+# Report scripts
+
+## scripts/report_figures.py
+
+Draws Figures 4.1, 4.2 and 4.3 of the final report as 300 dpi PNGs in an
+untracked `report_figures/` folder (`--out` changes it). It reads every input
+with `git show <ref>:<path>` (`--ref`, default `origin/main`), never from the
+working tree, so the figures are tied to a commit. It imports nothing from
+`abacus_core` and touches no model or evaluation code.
+
+| Figure | Input | Drawn |
+|---|---|---|
+| 4.1 | `data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.csv` | Share of the 33 `__value` columns populated at each of the 432 monthly origins |
+| 4.2 | `data/derived-v5/master_events.csv` | CPIAUCNS level and `100 * (ln P_t - ln P_{t-12})`, two panels; missing months stay gaps |
+| 4.3 | `verification/6a-arm45-oos/attribution/attribution.json` | `adjusted_mase_delta_median` at h = 6 for arm4 ("Rewired graph") and arm5 ("No graph") in both cases |
+
+### Invariants
+
+- Each figure is saved only after its checks pass: the report's quoted
+  aggregates (overall and yearly availability for 4.1; the minimum, maximum,
+  their months, and October 2025 as the only missing month for 4.2; the four medians for
+  4.3), compared at the precision the report quotes them. A failed check skips
+  that figure, and the script exits 1.
+- Figure 4.2 keeps the later `known_at` where a month has two vintages, and
+  never interpolates a missing month.
+
+### Tests
+
+None. The checks inside the script are its only verification.

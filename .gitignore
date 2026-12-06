@@ -325,6 +325,7 @@ data/derived-v5/*
 !/verification/6a-freeze/**
 /verification/6a-freeze/**/*.ipynb
 !/scripts/write_6a_freeze_expect.py
+!/scripts/report_figures.py
 
 # 6a Arm 1 out-of-sample run under the registered freeze (#237): the fits, panels, benchmark
 # test tables and run logs. No executed notebook.
