@@ -1742,6 +1742,70 @@ print("fixedb_keys", sorted((int(n), int(L)) for n, L in FIXEDB_REF))
 print("t312_real_ok")
 
 
+# ### Step 1 · DU-015 — the power screen, off unless requested
+# 
+# The original Granger screen above stays the default (`p = 6`, fixed-b at `h > 1`,
+# one BH threshold). This cell imports the DU-015 power screen (`p = 3`, two BH
+# thresholds, the 240-month test fold, the dependent wild bootstrap at `h > 1`,
+# the feasibility gate) and does not run it. Set `ABACUS_SCREEN=power` only when
+# a later run launches v1.1 or v2.1; this PR wires the path and launches neither.
+# 
+
+# In[ ]:
+
+
+# Step 1 power screen (DU-015). Off unless ABACUS_SCREEN=power; this PR does not launch it.
+import os
+from abacus_core.model.wild_bootstrap import (
+    bartlett_hac_wald,
+    dependent_wild_hac_pvalue,
+    dependent_wild_seed,
+    hac_bandwidth,
+    wild_hc3_pvalue,
+)
+from abacus_core.tuning.controls import (
+    POWER_REWIRE_NAMESPACE_RELATION_1,
+    combine_typed_edge_index,
+)
+from abacus_core.tuning.power_screen import (
+    FeasibilityReport,
+    PowerGraphRecord,
+    TypedEdge,
+    build_power_graph,
+    build_power_raw_pairs,
+    feasibility_gate,
+    feasibility_mde,
+    power_namespace,
+    power_reference,
+    power_screen_fold,
+    run_power_family,
+    select_power_family,
+)
+from abacus_core.tuning.power_registry import (
+    SCREEN_POLICY,
+    build_v11_registry,
+    build_v21_registry,
+    floor_cross_ids,
+    v11_registry_digest,
+    v21_registry_digest,
+)
+from abacus_core.tuning.power_launch import (
+    power_test_graph_manifest_row,
+    report_v11_budget,
+    report_v21_budget,
+    run_v11_test,
+    run_v11_validation,
+    run_v21_test,
+    run_v21_validation,
+)
+
+t_power_requested = os.environ.get("ABACUS_SCREEN") == "power"
+if t_power_requested:
+    raise RuntimeError(
+        "the power screen is wired and not launched in this PR; unset ABACUS_SCREEN"
+    )
+
+
 # ## Phase 3 · Step 3.1 · Task 3.1.3 — Benjamini–Hochberg FDR control and Arm 1 EdgeSets
 # 
 # BH at q = 0.05 on the primary p-value. BY is a diagnostic count. Empty survivor sets stay empty.
@@ -4331,8 +4395,42 @@ T6A_FREEZE_RECORD = None
 if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD", "test") == "test":
     if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
         raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
-    t6a_authority = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
-    T6A_FREEZE_RECORD = t6a_authority[0] if isinstance(t6a_authority, tuple) else None
+    t6a_root_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    t6a_root_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if t6a_root_screen not in ("original", "power"):
+        raise ValueError(
+            f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6a_root_screen!r}"
+        )
+    if t6a_root_network not in ("v1", "v2"):
+        raise ValueError(
+            f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6a_root_network!r}"
+        )
+    if t6a_root_screen == "power" or t6a_root_network == "v2":
+        if "ABACUS_6A_V1_FREEZE" not in os.environ:
+            raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        from abacus_core.tuning.cli import expected_context
+        from abacus_core.tuning.freeze import load_frozen, require_frozen
+        if t6a_root_screen == "power":
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6a_root_variant = {
+                "network": t6a_root_network, "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            }
+            if t6a_root_network == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6a_root_variant["network_policy"] = dict(NETWORK_POLICY)
+        else:
+            from abacus_core.tuning.v2_registry import NETWORK_POLICY
+            t6a_root_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+        t6a_root_expected = expected_context(
+            os.environ["ABACUS_6A_EXPECT"], variant=t6a_root_variant,
+            v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+        )
+        T6A_FREEZE_RECORD = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+        require_frozen(T6A_FREEZE_RECORD, t6a_root_expected)
+    else:
+        t6a_authority = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
+        T6A_FREEZE_RECORD = t6a_authority[0] if isinstance(t6a_authority, tuple) else None
     T6A_TEST_PERIOD = True
 
 
@@ -5008,34 +5106,46 @@ if t6p_out:
         )
         for h, fold_id in t6p_keys
     }
+    t6p_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    if t6p_screen not in ("original", "power"):
+        raise ValueError(f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6p_screen!r}")
     t6p_clock = time.perf_counter()
-    # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
-    # samples, so those keys are discovered and added before the read-only cache is used.
-    t6p_found = parallel_map(
-        lambda key: fixedb_keys_for(t6p_pairs[key], t6p_definitions),
-        t6p_keys, GRAPH_WORKERS,
-    )
-    t6p_refs = build_fixedb_refs(set().union(*t6p_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
-    t6p_built = parallel_map(                                  # one worker per (horizon, fold): three floors share one raw-pair cache
-        lambda key: build_graphs_for_floors(t6p_pairs[key], t6p_definitions, ref_cache=t6p_refs),
-        t6p_keys, GRAPH_WORKERS,
-    )
-    t6p_records = tuple(record for group in t6p_built for record in group)
+    if t6p_screen == "power":
+        from abacus_core.tuning.power_screen import build_power_graph
+        t6p_records = tuple(
+            build_power_graph(t6p_pairs[key], t6p_definitions, floor=floor)
+            for key in t6p_keys for floor in DF_FLOORS
+        )
+    else:
+        # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
+        # samples, so those keys are discovered and added before the read-only cache is used.
+        t6p_found = parallel_map(
+            lambda key: fixedb_keys_for(t6p_pairs[key], t6p_definitions),
+            t6p_keys, GRAPH_WORKERS,
+        )
+        t6p_refs = build_fixedb_refs(set().union(*t6p_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
+        t6p_built = parallel_map(                              # one worker per (horizon, fold): three floors share one raw-pair cache
+            lambda key: build_graphs_for_floors(t6p_pairs[key], t6p_definitions, ref_cache=t6p_refs),
+            t6p_keys, GRAPH_WORKERS,
+        )
+        t6p_records = tuple(record for group in t6p_built for record in group)
     assert len(t6p_records) == len(DF_FLOORS) * len(t6p_keys)
     t6p_graphs = {(r.horizon, r.fold_id, r.floor): fold_graph_from_record(r, t312_nodes) for r in t6p_records}
     assert len(t6p_graphs) == len(t6p_records)
     print("6a.PREGATE2 graphs:", len(t6p_graphs), "in", round(time.perf_counter() - t6p_clock), "s", flush=True)
 
-    # Floor 30 is the graph the notebook already built, so it has to agree edge for edge (D-087).
-    t6p_by_key = {(r.horizon, r.fold_id, r.floor): r for r in t6p_records}
-    for t6p_fold_id, t6p_h in sorted(FINAL_EDGES):
-        if (t6p_h, t6p_fold_id) not in t6p_pairs:
-            continue
-        assert same_edges(
-            FINAL_EDGES[(t6p_fold_id, t6p_h)][0].edges,
-            t6p_by_key[(t6p_h, t6p_fold_id, DF_FLOOR)].final_edges,
-        ), (t6p_h, t6p_fold_id)
-    print("6a.PREGATE2 floor", DF_FLOOR, "parity against FINAL_EDGES holds on", len(t6p_pairs), "folds")
+    # Floor 30 is the graph the notebook already built, so the original screen has to agree
+    # edge for edge (D-087). The power screen is a different graph and is not that check.
+    if t6p_screen == "original":
+        t6p_by_key = {(r.horizon, r.fold_id, r.floor): r for r in t6p_records}
+        for t6p_fold_id, t6p_h in sorted(FINAL_EDGES):
+            if (t6p_h, t6p_fold_id) not in t6p_pairs:
+                continue
+            assert same_edges(
+                FINAL_EDGES[(t6p_fold_id, t6p_h)][0].edges,
+                t6p_by_key[(t6p_h, t6p_fold_id, DF_FLOOR)].final_edges,
+            ), (t6p_h, t6p_fold_id)
+        print("6a.PREGATE2 floor", DF_FLOOR, "parity against FINAL_EDGES holds on", len(t6p_pairs), "folds")
 
     t6p_needed = sorted({
         p for h, fold_id in t6p_keys
@@ -5064,7 +5174,7 @@ if t6p_out:
     )
     t6p_digest = write_bundle(
         t6p_inputs, t6p_records, t6p_out, code_commit=t6p_commit, project_root=PROJECT_ROOT,
-        environment=environment_record(),
+        environment=environment_record(), screen=t6p_screen,
     )
     t6p_loaded = load_bundle(t6p_out)                           # read it back now, not after the run
     assert t6p_loaded.manifest.content_digest == t6p_digest
@@ -5115,14 +5225,37 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     # DU-008 and Amendment 4 make the registered run CUDA-only, so the default is the
     # registered path: a development run on CPU has to ask for it by name.
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cuda")
+    T6A_SCREEN = os.environ.get("ABACUS_6A_SCREEN", "original")
+    T6A_NETWORK = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if T6A_SCREEN not in ("original", "power"):
+        raise ValueError(f"ABACUS_6A_SCREEN must be 'original' or 'power', not {T6A_SCREEN!r}")
+    if T6A_NETWORK not in ("v1", "v2"):
+        raise ValueError(f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {T6A_NETWORK!r}")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
         cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a spawned worker
     if T6A_PERIOD == "test":                                          # PR-3.12: no test fit without a verified freeze
         if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
             raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
-        if os.environ.get("ABACUS_6A_NETWORK") == "v2":
+        if T6A_SCREEN == "power" or T6A_NETWORK == "v2":
             if "ABACUS_6A_V1_FREEZE" not in os.environ:
-                raise RuntimeError("a v2 test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+                raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        if T6A_SCREEN == "power":
+            from abacus_core.tuning.cli import expected_context
+            from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6a_variant = {"network": T6A_NETWORK, "screen": "power", "screen_policy": dict(SCREEN_POLICY)}
+            if T6A_NETWORK == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6a_variant["network_policy"] = dict(NETWORK_POLICY)
+            t6a_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+            t6a_expected = expected_context(
+                os.environ["ABACUS_6A_EXPECT"], variant=t6a_variant,
+                v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+            )
+            require_frozen(t6a_freeze, t6a_expected)
+            require_test_graph_access(t6a_freeze, t6a_expected)
+            t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES, arms=T6A_ARMS)
+        elif T6A_NETWORK == "v2":
             from abacus_core.tuning.v2_launch import authorize_v2_test
             t6a_freeze, t6a_expected, t6a_full_specs = authorize_v2_test(
                 os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
@@ -5215,7 +5348,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                     )
     t6a_admissible = candidate_pairs(t312_nodes, t312_overlap)[0]     # the one D-033 family; the rewire never enumerates another
     t6a_controls = tuple(arm for arm in T6A_ARMS if arm != "arm1")
-    if t6a_controls:                                                  # the pre-fit hard stop: no control fit before this passes
+    if t6a_controls and T6A_SCREEN != "power":                       # the pre-fit hard stop: no control fit before this passes
         t6a_handoff = resolve_arm1_handoff(require_digest=True)        # ABACUS_6A_ARM1_DIGEST, or the argument; no default
         if t6a_handoff.digest is None:                                # require_digest=True already refuses this
             raise RuntimeError("STOP-6A-EXE: resolve_arm1_handoff returned no digest path")
@@ -5232,7 +5365,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                                  control_device_class=controls.worker_device_class(T6A_DEVICE))
     t6a_control_graphs = {}
     t6a_rewire_report = []
-    if t6a_controls:
+    if t6a_controls and T6A_SCREEN != "power":
         def t6a_arm1_source(h, fold_id, floor):
             if floor == DF_FLOOR:
                 entry = EDGE_CACHE[(fold_id, h)]
@@ -5298,19 +5431,20 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     t6a_clock["frames"] = time.perf_counter()
     print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_clock["frames"] - t6a_clock["start"]), "s", flush=True)
 
-    def t6a_inputs_for(key, floor, head):
+    def t6a_inputs_for(key, floor, head, edge_index=None, edge_type=None):
         h, fold_id, arm = key
         fold = t312_folds[h][fold_id]
         scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
         panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
                   for p in (*fold.train_positions, *fold.test_positions)}
-        if arm in ("arm4", "arm5"):
-            graph = t6a_control_graphs[(h, fold_id, floor, arm)]
-        elif floor == DF_FLOOR:
-            graph = EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))]
-        else:
-            graph = t6a_graph_at[(h, fold_id, floor)]
-        edge_index, edge_type = graph.edge_index, graph.edge_type
+        if edge_index is None:
+            if arm in ("arm4", "arm5"):
+                graph = t6a_control_graphs[(h, fold_id, floor, arm)]
+            elif floor == DF_FLOOR:
+                graph = EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))]
+            else:
+                graph = t6a_graph_at[(h, fold_id, floor)]
+            edge_index, edge_type = graph.edge_index, graph.edge_type
         return build_joint_fold_inputs_from_histories(
             fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, edge_index, edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
@@ -5341,7 +5475,90 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
 
     try:
         with cuda_determinism(T6A_DEVICE):                            # cuBLAS, TF32 and cuDNN settings, set before the workers start
-            if os.environ.get("ABACUS_6A_NETWORK") == "v2" and T6A_PERIOD == "test":
+            if T6A_SCREEN == "power" and T6A_PERIOD == "test":
+                from abacus_core.tuning.power_launch import run_v11_test, run_v21_test
+                from abacus_core.tuning.power_screen import build_power_graph, power_screen_fold, power_screen_n_obs
+                t6a_power_definitions = load_graph_definitions()
+                t6a_power_graphs = {}
+                t6a_power_reports = []
+
+                def t6a_screen_inputs(horizon, fold_id):
+                    screen_fold = power_screen_fold(t312_folds[horizon][fold_id])
+                    return PairFamilyInputs(
+                        changes=t312_d_by_fold[fold_id], standardized=t312_z_by_fold[fold_id],
+                        fold=screen_fold, horizon=horizon, nodes=tuple(t312_nodes),
+                        overlap_pairs=tuple(t312_overlap), cpi_id=CPI_NODE,
+                    )
+
+                def t6a_build_power_graph(horizon, fold_id, floor):
+                    graph = build_power_graph(
+                        t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=floor,
+                    )
+                    t6a_power_graphs[(horizon, fold_id, floor)] = graph
+                    return graph
+
+                t6a_n_obs = {
+                    (horizon, fold_id): power_screen_n_obs(
+                        t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=DF_FLOOR,
+                    )
+                    for horizon, fold_id in t6a_folds
+                }
+
+                def t6a_relation_set(record, pairs, horizon):
+                    screen_fold = power_screen_fold(t312_folds[horizon][record.fold_id])
+                    return EdgeSet(
+                        fold=screen_fold, edges=tuple(pairs), estimator=record.estimator, arm="arm1",
+                        lag_order=record.lag_order, estimation_start=screen_fold.train_start,
+                        estimation_end=last_label_eligible_origin(screen_fold, horizon), horizon=horizon,
+                        excluded_pairs=frozenset(tuple(pair) for pair in t312_overlap),
+                    )
+
+                def t6a_power_inputs(spec):
+                    record = t6a_power_graphs[(spec.horizon, spec.fold_id, spec.df_floor)]
+                    arm1_index = fold_graph_from_record(record, t312_nodes)
+                    if spec.arm == "arm1":
+                        edge_index, edge_type = arm1_index.edge_index, arm1_index.edge_type
+                    elif spec.arm == "arm5":
+                        built = controls.control_graph(
+                            "arm5", node_ids=t312_nodes, horizon=spec.horizon,
+                            fold_id=spec.fold_id, floor=spec.df_floor,
+                        )
+                        edge_index, edge_type = built.edge_index.edge_index, built.edge_index.edge_type
+                        t6a_power_reports.append(built.report)
+                    else:
+                        built = controls.control_graph(
+                            "arm4", node_ids=t312_nodes, horizon=spec.horizon, fold_id=spec.fold_id,
+                            floor=spec.df_floor, source=t6a_relation_set(record, record.relation_0, spec.horizon),
+                            source_edge_index=arm1_index, source_fallback=bool(record.fallback),
+                            admissible=t6a_admissible,
+                            relation_sources={
+                                0: t6a_relation_set(record, record.relation_0, spec.horizon),
+                                1: t6a_relation_set(record, record.relation_1, spec.horizon),
+                            },
+                        )
+                        edge_index, edge_type = built.edge_index.edge_index, built.edge_index.edge_type
+                        t6a_power_reports.append(built.report)
+                    return t6a_inputs_for(
+                        (spec.horizon, spec.fold_id, spec.arm), spec.df_floor,
+                        (spec.short_lag_count, spec.volatility_window),
+                        edge_index=edge_index, edge_type=edge_type,
+                    )
+
+                t6a_launch = run_v21_test if T6A_NETWORK == "v2" else run_v11_test
+                t6a_full = t6a_launch(
+                    os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
+                    lambda key: None, cases=T6A_CASES, arms=T6A_ARMS, workers=T6A_WORKERS,
+                    device=T6A_DEVICE, v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+                    output_root=t6a_out, screen_n_obs=t6a_n_obs, build_test_graph=t6a_build_power_graph,
+                    inputs_for_spec=t6a_power_inputs, on_result=t6a_progress,
+                )
+                if t6a_power_reports:
+                    controls.write_rewire_report(
+                        t6a_out / "rewire_report.json", t6a_power_reports,
+                        freeze_digest=t6a_freeze_digest, period=T6A_PERIOD,
+                        arms=t6a_controls, node_ids=t312_nodes,
+                    )
+            elif T6A_NETWORK == "v2" and T6A_PERIOD == "test":
                 from abacus_core.tuning.v2_launch import run_v2_test
                 t6a_full = run_v2_test(
                     os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
@@ -5408,7 +5625,10 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
         t6a_panel_dirs = {}
         for t6a_arm in T6A_ARMS:                                      # one panel per arm
-            if os.environ.get("ABACUS_6A_NETWORK") == "v2" and T6A_PERIOD == "test":
+            if T6A_SCREEN == "power" and T6A_PERIOD == "test":
+                from abacus_core.model.artefacts import panel_model_id
+                t6a_panel_name = panel_model_id(T6A_NETWORK, t6a_arm, "power")
+            elif T6A_NETWORK == "v2" and T6A_PERIOD == "test":
                 from abacus_core.model.artefacts import panel_model_id
                 t6a_panel_name = panel_model_id("v2", t6a_arm)
             else:
@@ -5482,7 +5702,41 @@ else:
         raise RuntimeError(f"STOP-6A-PREFLIGHT: set {t6a_preflight_missing}")
     t6a_preflight_handoff = resolve_arm1_handoff(require_roots=True)   # ABACUS_6A_ARM1_ROOTS has no default
     t6a_preflight_out = Path(os.environ["ABACUS_6A_ARM1_DIGEST_OUT"])
-    t6a_preflight_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6a_preflight_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    t6a_preflight_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if t6a_preflight_screen not in ("original", "power"):
+        raise ValueError(
+            f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6a_preflight_screen!r}"
+        )
+    if t6a_preflight_network not in ("v1", "v2"):
+        raise ValueError(
+            f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6a_preflight_network!r}"
+        )
+    if t6a_preflight_screen == "power" or t6a_preflight_network == "v2":
+        if "ABACUS_6A_V1_FREEZE" not in os.environ:
+            raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        from abacus_core.tuning.cli import expected_context
+        from abacus_core.tuning.freeze import load_frozen, require_frozen
+        if t6a_preflight_screen == "power":
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6a_preflight_variant = {
+                "network": t6a_preflight_network, "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            }
+            if t6a_preflight_network == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6a_preflight_variant["network_policy"] = dict(NETWORK_POLICY)
+        else:
+            from abacus_core.tuning.v2_registry import NETWORK_POLICY
+            t6a_preflight_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+        t6a_preflight_expected = expected_context(
+            os.environ["ABACUS_6A_EXPECT"], variant=t6a_preflight_variant,
+            v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+        )
+        t6a_preflight_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+        require_frozen(t6a_preflight_freeze, t6a_preflight_expected)
+    else:
+        t6a_preflight_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
     t6a_preflight_specs = frozen_specs(t6a_preflight_freeze, t6a_test_ids, cases=T6A_CASES, arms=("arm1",))
     t6a_preflight_folds = {(h, fold.fold_id): fold for h in HORIZONS for fold in t312_folds[h]}
     t6a_preflight_family = candidate_pairs(t312_nodes, t312_overlap)[0]   # the one D-033 family, never a second one
@@ -6499,7 +6753,42 @@ else:
                 "STOP-6B21-INPUT: a test-period panel needs the tuning freeze it ran under: "
                 "set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT"
             )
-        t6b21_freeze, t6b21_freeze_expect = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+        t6b21_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+        t6b21_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+        if t6b21_screen not in ("original", "power"):
+            raise ValueError(
+                f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6b21_screen!r}"
+            )
+        if t6b21_network not in ("v1", "v2"):
+            raise ValueError(
+                f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6b21_network!r}"
+            )
+        if t6b21_screen == "power" or t6b21_network == "v2":
+            if "ABACUS_6A_V1_FREEZE" not in os.environ:
+                raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+            from abacus_core.tuning.cli import expected_context
+            from abacus_core.tuning.freeze import load_frozen, require_frozen
+            if t6b21_screen == "power":
+                from abacus_core.tuning.power_registry import SCREEN_POLICY
+                t6b21_variant = {
+                    "network": t6b21_network, "screen": "power",
+                    "screen_policy": dict(SCREEN_POLICY),
+                }
+                if t6b21_network == "v2":
+                    from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                    t6b21_variant["network_policy"] = dict(NETWORK_POLICY)
+            else:
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6b21_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+            t6b21_expected = expected_context(
+                os.environ["ABACUS_6A_EXPECT"], variant=t6b21_variant,
+                v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+            )
+            t6b21_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+            require_frozen(t6b21_freeze, t6b21_expected)
+            t6b21_freeze_expect = t6b21_expected
+        else:
+            t6b21_freeze, t6b21_freeze_expect = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
         t6b21_model_freeze = t6b21_freeze.freeze_digest
         t6b21_benchmark_freeze_path = t6b21_benchmark_root / "benchmarks" / "freeze.json"
         if not t6b21_benchmark_freeze_path.is_file():
@@ -6804,7 +7093,41 @@ else:
             continue
         if any(os.path.samestat(t6b_input_stat, ancestor) for ancestor in t6b_attribution_ancestors):
             raise RuntimeError("STOP-6B-ATTRIBUTION: ABACUS_6B_ATTRIBUTION_OUT must be outside the input roots")
-    t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6b_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    t6b_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if t6b_screen not in ("original", "power"):
+        raise ValueError(
+            f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6b_screen!r}"
+        )
+    if t6b_network not in ("v1", "v2"):
+        raise ValueError(
+            f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6b_network!r}"
+        )
+    if t6b_screen == "power" or t6b_network == "v2":
+        if "ABACUS_6A_V1_FREEZE" not in os.environ:
+            raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        from abacus_core.tuning.cli import expected_context
+        from abacus_core.tuning.freeze import load_frozen, require_frozen
+        if t6b_screen == "power":
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6b_variant = {
+                "network": t6b_network, "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            }
+            if t6b_network == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6b_variant["network_policy"] = dict(NETWORK_POLICY)
+        else:
+            from abacus_core.tuning.v2_registry import NETWORK_POLICY
+            t6b_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+        t6b_expected = expected_context(
+            os.environ["ABACUS_6A_EXPECT"], variant=t6b_variant,
+            v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+        )
+        t6b_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+        require_frozen(t6b_freeze, t6b_expected)
+    else:
+        t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
     t6b_rewire_path = t6b_control_root / "rewire_report.json"
     if not t6b_rewire_path.is_file():
         raise RuntimeError(f"STOP-6B-ATTRIBUTION: no rewire report at {t6b_rewire_path}")

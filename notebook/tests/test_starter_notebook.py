@@ -26,7 +26,7 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # modules may not. The Phase 4 model subpackage and the Phase 5 benchmarks
 # subpackage are each listed module by module: both fit on tensors or frames
 # the notebook already holds and read no file, so neither can acquire, cache,
-# derive or materialize anything. `tuning.oos` is listed alone: it reads only
+# derive or materialize anything. `tuning.oos` reads only
 # the freeze and expectation files the caller names and writes nothing (D-087).
 # A new module is added here by name, never by prefix.
 READ_ONLY_CORE = (
@@ -53,6 +53,10 @@ READ_ONLY_CORE = (
     # filters frames it is handed and labels the result. Reads no file.
     "abacus_core.reporting.stratified",
     "abacus_core.tuning.oos",
+    # The full power-screen test path reads explicitly named authority files
+    # through expected_context/load_frozen, then requires a verified freeze and
+    # test-graph access. These modules do no I/O on import; no CLI is invoked.
+    "abacus_core.tuning.cli", "abacus_core.tuning.freeze",
     "abacus_core.tuning.v2_registry",
     "abacus_core.tuning.v2_launch",
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
@@ -70,6 +74,12 @@ READ_ONLY_CORE = (
     # attribution over panels the caller has already read. `tuning` itself is
     # listed because the notebook imports the `controls` submodule from it.
     "abacus_core.tuning", "abacus_core.tuning.controls", "abacus_core.tuning.handoff",
+    # Step 1 / DU-015 power screen: the screen, the gate and the bootstrap. Off
+    # unless ABACUS_SCREEN=power; importing the module does no I/O.
+    "abacus_core.tuning.power_screen",
+    # DU-021's registries and launchers do no I/O on import. Launchers write
+    # artifacts only when explicitly called, like tuning.v2_launch above.
+    "abacus_core.tuning.power_registry", "abacus_core.tuning.power_launch",
     "abacus_core.attribution",
     # Phase 3 as a one-time build (D-120): the as-of histories and Arm 1 graph the notebook used to
     # define inline, and the reader of their stored build. The reader opens only the store and the
@@ -260,6 +270,13 @@ class StarterNotebookTest(unittest.TestCase):
         cases = {
             "import abacus_core.materialize": ["abacus_core.materialize"],
             "import abacus_core.model.future_module": ["abacus_core.model.future_module"],
+            "import abacus_core.tuning.future_module": ["abacus_core.tuning.future_module"],
+            "import abacus_core.tuning.power_launch": [],
+            "from abacus_core.tuning.power_registry import build_v11_registry": [],
+            "from abacus_core.tuning import power_launch, power_registry": [],
+            "from abacus_core.tuning.cli import expected_context": [],
+            "from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access": [],
+            "from abacus_core.tuning import cli, freeze": [],
             "from abacus_core import derived": ["abacus_core.derived"],
             "from abacus_core import timing, materialize": ["abacus_core.materialize"],
             "from abacus_core.model import edges, tensors": [],
@@ -282,12 +299,19 @@ class StarterNotebookTest(unittest.TestCase):
             )
         for statement in ("from abacus_core import derived",
                           "import abacus_core.materialize",
+                          "import abacus_core.tuning.future_module",
                           "from abacus_core import timing, materialize"):
             with self.subTest(statement=statement):
                 result = run(statement)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("must only read its materialized CSV", result.stderr)
         for statement in ("from abacus_core import timing",
+                          "import abacus_core.tuning.power_launch",
+                          "from abacus_core.tuning.power_registry import build_v11_registry",
+                          "from abacus_core.tuning import power_launch, power_registry",
+                          "from abacus_core.tuning.cli import expected_context",
+                          "from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access",
+                          "from abacus_core.tuning import cli, freeze",
                           "from abacus_core.timing import TimingPolicy",
                           "from abacus_core.model.edges import build_edge_index"):
             with self.subTest(statement=statement):

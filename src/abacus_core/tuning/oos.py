@@ -64,9 +64,16 @@ class _Settings(TypedDict, total=False):
     lags: int
     weight_decay: float
     rgat_layers: int
+    screen: str
 
 
-def _frozen_settings(config: SelectedConfig) -> _Settings:
+def _record_screen(record: FreezeRecord) -> str:
+    if record.variant is None:
+        return "original"
+    return record.variant.screen
+
+
+def _frozen_settings(config: SelectedConfig, *, screen: str = "original") -> _Settings:
     payload: _Settings = {
         "lr": config.neural.learning_rate, "hidden": config.neural.width,
         "dropout": config.neural.shared_dropout, "epochs": config.neural.epochs,
@@ -81,6 +88,8 @@ def _frozen_settings(config: SelectedConfig) -> _Settings:
         payload["lags"] = neural.lags
         payload["weight_decay"] = neural.weight_decay
         payload["rgat_layers"] = neural.rgat_layers
+    if screen != "original":
+        payload["screen"] = screen
     return payload
 
 
@@ -102,10 +111,11 @@ def frozen_specs(
     if unknown:
         raise FreezeViolation(f"unknown OOS arm(s) {unknown}; the allowed arms are {list(_ALLOWED_ARMS)}")
     cells = _cells(record)
+    screen = _record_screen(record)
     return tuple(sorted(
         spec for horizon, folds in fold_ids.items() for case in cases
         for spec in enumerate_runs(horizons=(horizon,), fold_ids=folds, seeds=record.policy.oos_seeds, cases=(case,),
-                                   arms=arms, **_frozen_settings(_cell(cells, horizon, case)))
+                                   arms=arms, **_frozen_settings(_cell(cells, horizon, case), screen=screen))
     ))
 
 
@@ -136,7 +146,7 @@ def run_frozen_matrix(
         config = _cell(cells, spec.horizon, spec.case)
         if spec.seed not in record.policy.oos_seeds:
             raise FreezeViolation(f"seed {spec.seed} is not one of the frozen OOS seeds {list(record.policy.oos_seeds)}")
-        frozen: Mapping[str, object] = _frozen_settings(config)
+        frozen: Mapping[str, object] = _frozen_settings(config, screen=_record_screen(record))
         hyper = spec.hyperparameters
         differs = {
             key: (hyper.get(key), frozen.get(key))

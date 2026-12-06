@@ -305,6 +305,29 @@ The v1 test is the same notebook execute as step 5, without
 is Arm 1. `ABACUS_6A_ARMS=arm4,arm5` reads that v1 freeze. The 2026-11-23 v1
 search took about 3 hours on one RTX 5090.
 
+### v1.1 or v2.1, after the decision
+
+The decision picks one network. These commands are that network with
+`screen=power`. v1.1 is the v1 search. v2.1 is the v2 validation and test.
+Run one of them, in this order: validation Arm 1, then test Arm 1, then test
+Arms 4 and 5. Do not run both.
+
+Build the bundle with `ABACUS_6A_SCREEN=power` so it is a power-screen bundle.
+Validation still uses the fold's own rows. The test screen is 240 months.
+
+v1.1 validation, Arm 1:
+
+`python -m abacus_core.tuning run-validation --screen power --inputs <bundle> --device cuda --output <selection.json> --v1-freeze <v1-freeze.json> --expect <expect.json> --mase-reference <mase.json> --freeze-out <freeze.json> --freeze-id <id> --seconds-per-fit <seconds> --workers 4`
+
+v2.1 validation, Arm 1. Same files as the v2 command, plus the screen and the fit time:
+
+`python -m abacus_core.tuning run-v2-validation --screen power --inputs <bundle> --v1-freeze <v1-freeze.json> --expect <expect.json> --mase-reference <mase.json> --selection <selection.json> --freeze-out <freeze.json> --freeze-id <id> --device cuda --workers 4 --seconds-per-fit <seconds>`
+
+The test is the notebook execute from step 5, with `ABACUS_6A_SCREEN=power`.
+v1.1 does not set `ABACUS_6A_NETWORK`. v2.1 sets `ABACUS_6A_NETWORK=v2`.
+Both set `ABACUS_6A_V1_FREEZE`. `ABACUS_6A_ARMS=arm1` is test Arm 1.
+`ABACUS_6A_ARMS=arm4,arm5` is test Arms 4 and 5 from the same freeze.
+
 ### Known gaps
 
 - **No script runs the validation command on the box.** `serve_notebook.py

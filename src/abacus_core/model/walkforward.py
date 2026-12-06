@@ -859,6 +859,8 @@ def run_matrix(
     check_device(device)
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    if len({spec.screen for spec in specs}) > 1:
+        raise ValueError("run_matrix refuses a mix of screens")
     if len({spec.network for spec in specs}) > 1:
         raise ValueError("run_matrix refuses a mix of networks")
     groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]

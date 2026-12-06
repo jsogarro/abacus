@@ -12,7 +12,7 @@ Arm 4 and Arm 5 graphs are built in that cell. Importing this module fits nothin
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -380,15 +380,213 @@ def _pilot_seconds(
     return sum(samples) / len(samples)
 
 
-def _dispatch(jobs: Sequence[tuple[object, ...]], *, workers: int) -> list[object]:
+_PROGRESS_STRIDE: Final = 500
+
+
+def _report_fit_progress(label: str, done: int, total: int) -> None:
+    """Print the first finished fit, every 500th, and the last.
+
+    A validation search can run for about 20 hours and otherwise prints only
+    its budget. These lines name the cell and how far through its fits the run
+    is. ``flush`` so ``docker logs`` shows them as they happen.
+    """
+    if done < 1 or total < 1:
+        return
+    if done == 1 or done == total or done % _PROGRESS_STRIDE == 0:
+        print(f"{label}: {done}/{total} fits", flush=True)
+
+
+def _collect_with_progress(
+    results: Iterable[object],
+    *,
+    label: str | None,
+    total: int,
+) -> list[object]:
+    collected: list[object] = []
+    for result in results:
+        collected.append(result)
+        if label is not None:
+            _report_fit_progress(label, len(collected), total)
+    return collected
+
+
+def _dispatch(
+    jobs: Sequence[tuple[object, ...]],
+    *,
+    workers: int,
+    progress: str | None = None,
+) -> list[object]:
     from ..model.device import cuda_determinism
     from ..model.walkforward import _map_spawned
 
+    if progress is not None:
+        print(f"{progress}: starting {len(jobs)} fits", flush=True)
     if workers == 1 and all(job[2] == "cpu" for job in jobs):
-        return [_run_v2_job(job) for job in jobs]
+        return _collect_with_progress(
+            (_run_v2_job(job) for job in jobs), label=progress, total=len(jobs),
+        )
     device = "cuda" if any(job[2] == "cuda" for job in jobs) else "cpu"
     with cuda_determinism(device):
-        return list(_map_spawned(_run_v2_job, list(jobs), workers))
+        return _collect_with_progress(
+            _map_spawned(_run_v2_job, list(jobs), workers), label=progress, total=len(jobs),
+        )
+
+
+def _run_v2_search(
+    provider: DataProvider,
+    registry: V2Registry,
+    *,
+    plan_digest: str,
+    registry_digest: str,
+    workers: int = V2_DEFAULT_WORKERS,
+    device: str = "cuda",
+    pass1_epochs: int = V2_MAX_EPOCHS,
+    checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
+    seconds_per_fit: float | None = None,
+    allow_unregistered_device: bool = False,
+) -> V2Selection:
+    """Fit Pass 1 and Pass 2 and return the selection. Writes nothing.
+
+    Prints each horizon and Pass 2 cell as its fits start, then the first fit,
+    every 500 fits, and the last. A search can run for about 20 hours, and the
+    budget line alone does not say which cell is in progress.
+    """
+    _workers(workers)
+    supplied = _seconds(seconds_per_fit)
+    runner = ProviderStagedRunner(provider=provider, device=device)
+    measured = supplied if supplied is not None else float(_dispatch(
+        [("pilot", provider, device, registry, pass1_epochs)], workers=1,
+    )[0])  # type: ignore[arg-type]
+    pass1_fits = 0
+    for horizon, rows in registry.pass1_by_horizon.items():
+        pass1_fits += len({row.base_id for row in rows}) * len(VALIDATION_SEEDS) * len(
+            tuple(provider.fold_ids(horizon))
+        )
+    pass1_report = report_pass1_budget(
+        seconds_per_fit=measured, workers=workers, n_fits=pass1_fits, epochs=pass1_epochs,
+    )
+    pass1_fits_reported = pass1_report["fits"]
+    pass1_epochs_reported = pass1_report["epochs"]
+    pass1_hours = pass1_report["hours"]
+    assert pass1_fits_reported is not None and pass1_epochs_reported is not None
+    print(
+        f"Pass 1: {int(pass1_fits_reported)} fits at {int(pass1_epochs_reported)} epochs, "
+        f"workers={workers}"
+        + ("" if pass1_hours is None else f", budget_hours={pass1_hours:.4f}")
+    )
+    pass1_records: dict[int, list[ResultRecord]] = {}
+    pass1_evaluations: dict[int, tuple[Evaluation, ...]] = {}
+    label_reference: LabelReference = {}
+    locks: dict[int, V2HorizonLock] = {}
+
+    for horizon, rows in sorted(registry.pass1_by_horizon.items()):
+        cell = _cpi_cell(horizon)
+        head, floor = _head_spec(registry, horizon, "cpi_only")
+        fold_ids = provider.fold_ids(horizon)
+        jobs: list[tuple[object, ...]] = []
+        seen_bases: set[str] = set()
+        for pass1_row in rows:
+            if pass1_row.base_id in seen_bases:
+                continue
+            seen_bases.add(pass1_row.base_id)
+            neural = _pass1_neural(
+                layers=pass1_row.rgat_layers,
+                learning_rate=pass1_row.learning_rate,
+                weight_decay=pass1_row.weight_decay,
+                epochs=pass1_epochs,
+            )
+            for seed in VALIDATION_SEEDS:
+                for fold_id in fold_ids:
+                    jobs.append((
+                        "checkpoints", provider, device, cell, pass1_row.base_id, seed, fold_id,
+                        head, neural, 0.0, floor, checkpoints,
+                    ))
+        collected: list[ResultRecord] = []
+        for result in _dispatch(jobs, workers=workers, progress=f"Pass 1 h={horizon}"):
+            collected.extend(result)  # type: ignore[arg-type]
+        collected_sorted = list(_sorted_records(collected))
+        pass1_records[horizon] = collected_sorted
+        fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
+        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell, label_reference)
+        pass1_evaluations[horizon] = evaluations
+        by_depth = pass1_lock(evaluations)
+        if not by_depth:
+            raise ContractViolation(f"horizon {horizon} has no complete Pass 1 depth")
+        if not allow_unregistered_device:
+            registered_depths = {row.rgat_layers for row in registry.pass1_by_horizon[horizon]}
+            if set(by_depth) != registered_depths:
+                raise ContractViolation(f"horizon {horizon} has no complete Pass 1 candidate at every depth")
+        locks[horizon] = V2HorizonLock(horizon=horizon, by_depth=by_depth)
+
+    locked_fold_ids = {horizon: tuple(provider.fold_ids(horizon)) for horizon in locks}
+    pass2_report = report_pass2_budget(
+        registry, locks, locked_fold_ids,
+        seconds_per_fit=measured, workers=workers, epoch_basis=pass1_epochs,
+    )
+    pass2_settings = pass2_report["settings"]
+    pass2_fits_reported = pass2_report["fits"]
+    pass2_hours = pass2_report["hours"]
+    assert pass2_settings is not None and pass2_fits_reported is not None
+    print(
+        f"Pass 2: {int(pass2_settings)} new settings, {int(pass2_fits_reported)} fits "
+        f"after the Pass 1 lock, workers={workers}"
+        + ("" if pass2_hours is None else f", budget_hours={pass2_hours:.4f}")
+    )
+
+    pass2_records: dict[tuple[int, str], list[ResultRecord]] = {}
+    pass2_evaluations: dict[tuple[int, str], tuple[Evaluation, ...]] = {}
+    winners: dict[tuple[int, str], str] = {}
+    for (horizon, case), settings in sorted(registry.pass2_by_cell.items()):
+        if horizon not in locks:
+            raise ContractViolation(f"Pass 2 for horizon {horizon} queued before its Pass 1 lock")
+        cell = Cell(horizon=horizon, supervision=case)  # type: ignore[arg-type]
+        head, floor = _head_spec(registry, horizon, case)
+        fold_ids = provider.fold_ids(horizon)
+        horizon_lock = locks[horizon]
+        jobs = []
+        held: list[ResultRecord] = []
+        for pass2_row in settings:
+            if pass2_row.rgat_layers not in horizon_lock.by_depth:
+                continue
+            _lr, _wd, _epochs, winner_id = horizon_lock.by_depth[pass2_row.rgat_layers]
+            if case == "cpi_only" and _is_held_pass2(pass2_row):
+                held.extend(_reuse_pass1(
+                    pass1=pass1_records[horizon],
+                    winner_id=winner_id,
+                    cell=cell,
+                    config_id=pass2_row.candidate_id,
+                ))
+                continue
+            profile = profile_from_pass2(pass2_row.candidate_id, horizon_lock.by_depth)
+            neural = profile.neural_spec()
+            for seed in VALIDATION_SEEDS:
+                for fold_id in fold_ids:
+                    jobs.append((
+                        "fit", provider, device, cell, pass2_row.candidate_id, seed, fold_id,
+                        head, neural, pass2_row.lam, floor,
+                    ))
+        collected = list(held)
+        for result in _dispatch(jobs, workers=workers, progress=f"Pass 2 h={horizon} {case}"):
+            collected.append(result)  # type: ignore[arg-type]
+        collected_sorted = list(_sorted_records(collected))
+        pass2_records[(horizon, case)] = collected_sorted
+        fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
+        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell, label_reference)
+        pass2_evaluations[(horizon, case)] = evaluations
+        winners[(horizon, case)] = select_min_mse(evaluations)
+
+    return V2Selection(
+        plan_digest=plan_digest,
+        registry_digest=registry_digest,
+        device=device,
+        pass1={horizon: tuple(rows) for horizon, rows in pass1_records.items()},
+        pass1_evaluations=pass1_evaluations,
+        locks=locks,
+        pass2={key: tuple(rows) for key, rows in pass2_records.items()},
+        pass2_evaluations=pass2_evaluations,
+        winners=winners,
+        development_run=allow_unregistered_device,
+    )
 
 
 def run_v2_validation(
@@ -481,142 +679,17 @@ def run_v2_validation(
     for destination in (Path(selection_path), selection_receipt_path(selection_path), Path(freeze_path)):
         if destination.exists() or destination.is_symlink():
             raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
-    _workers(workers)
-    supplied = _seconds(seconds_per_fit)
     started = started_at_utc if started_at_utc is not None else _utc_now()
-    runner = ProviderStagedRunner(provider=provider, device=device)
-    measured = supplied if supplied is not None else float(_dispatch(
-        [("pilot", provider, device, registry, pass1_epochs)], workers=1,
-    )[0])  # type: ignore[arg-type]
-    pass1_fits = 0
-    for horizon, rows in registry.pass1_by_horizon.items():
-        pass1_fits += len({row.base_id for row in rows}) * len(VALIDATION_SEEDS) * len(
-            tuple(provider.fold_ids(horizon))
-        )
-    pass1_report = report_pass1_budget(
-        seconds_per_fit=measured, workers=workers, n_fits=pass1_fits, epochs=pass1_epochs,
-    )
-    pass1_fits_reported = pass1_report["fits"]
-    pass1_epochs_reported = pass1_report["epochs"]
-    pass1_hours = pass1_report["hours"]
-    assert pass1_fits_reported is not None and pass1_epochs_reported is not None
-    print(
-        f"Pass 1: {int(pass1_fits_reported)} fits at {int(pass1_epochs_reported)} epochs, "
-        f"workers={workers}"
-        + ("" if pass1_hours is None else f", budget_hours={pass1_hours:.4f}")
-    )
-    pass1_records: dict[int, list[ResultRecord]] = {}
-    pass1_evaluations: dict[int, tuple[Evaluation, ...]] = {}
-    label_reference: LabelReference = {}
-    locks: dict[int, V2HorizonLock] = {}
-
-    for horizon, rows in sorted(registry.pass1_by_horizon.items()):
-        cell = _cpi_cell(horizon)
-        head, floor = _head_spec(registry, horizon, "cpi_only")
-        fold_ids = provider.fold_ids(horizon)
-        jobs: list[tuple[object, ...]] = []
-        seen_bases: set[str] = set()
-        for pass1_row in rows:
-            if pass1_row.base_id in seen_bases:
-                continue
-            seen_bases.add(pass1_row.base_id)
-            neural = _pass1_neural(
-                layers=pass1_row.rgat_layers,
-                learning_rate=pass1_row.learning_rate,
-                weight_decay=pass1_row.weight_decay,
-                epochs=pass1_epochs,
-            )
-            for seed in VALIDATION_SEEDS:
-                for fold_id in fold_ids:
-                    jobs.append((
-                        "checkpoints", provider, device, cell, pass1_row.base_id, seed, fold_id,
-                        head, neural, 0.0, floor, checkpoints,
-                    ))
-        collected: list[ResultRecord] = []
-        for result in _dispatch(jobs, workers=workers):
-            collected.extend(result)  # type: ignore[arg-type]
-        collected_sorted = list(_sorted_records(collected))
-        pass1_records[horizon] = collected_sorted
-        fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
-        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell, label_reference)
-        pass1_evaluations[horizon] = evaluations
-        by_depth = pass1_lock(evaluations)
-        if not by_depth:
-            raise ContractViolation(f"horizon {horizon} has no complete Pass 1 depth")
-        if not allow_unregistered_device:
-            registered_depths = {row.rgat_layers for row in registry.pass1_by_horizon[horizon]}
-            if set(by_depth) != registered_depths:
-                raise ContractViolation(f"horizon {horizon} has no complete Pass 1 candidate at every depth")
-        locks[horizon] = V2HorizonLock(horizon=horizon, by_depth=by_depth)
-
-    locked_fold_ids = {horizon: tuple(provider.fold_ids(horizon)) for horizon in locks}
-    pass2_report = report_pass2_budget(
-        registry, locks, locked_fold_ids,
-        seconds_per_fit=measured, workers=workers, epoch_basis=pass1_epochs,
-    )
-    pass2_settings = pass2_report["settings"]
-    pass2_fits_reported = pass2_report["fits"]
-    pass2_hours = pass2_report["hours"]
-    assert pass2_settings is not None and pass2_fits_reported is not None
-    print(
-        f"Pass 2: {int(pass2_settings)} new settings, {int(pass2_fits_reported)} fits "
-        f"after the Pass 1 lock, workers={workers}"
-        + ("" if pass2_hours is None else f", budget_hours={pass2_hours:.4f}")
-    )
-
-    pass2_records: dict[tuple[int, str], list[ResultRecord]] = {}
-    pass2_evaluations: dict[tuple[int, str], tuple[Evaluation, ...]] = {}
-    winners: dict[tuple[int, str], str] = {}
-    for (horizon, case), settings in sorted(registry.pass2_by_cell.items()):
-        if horizon not in locks:
-            raise ContractViolation(f"Pass 2 for horizon {horizon} queued before its Pass 1 lock")
-        cell = Cell(horizon=horizon, supervision=case)  # type: ignore[arg-type]
-        head, floor = _head_spec(registry, horizon, case)
-        fold_ids = provider.fold_ids(horizon)
-        horizon_lock = locks[horizon]
-        jobs = []
-        held: list[ResultRecord] = []
-        for pass2_row in settings:
-            if pass2_row.rgat_layers not in horizon_lock.by_depth:
-                continue
-            _lr, _wd, _epochs, winner_id = horizon_lock.by_depth[pass2_row.rgat_layers]
-            if case == "cpi_only" and _is_held_pass2(pass2_row):
-                held.extend(_reuse_pass1(
-                    pass1=pass1_records[horizon],
-                    winner_id=winner_id,
-                    cell=cell,
-                    config_id=pass2_row.candidate_id,
-                ))
-                continue
-            profile = profile_from_pass2(pass2_row.candidate_id, horizon_lock.by_depth)
-            neural = profile.neural_spec()
-            for seed in VALIDATION_SEEDS:
-                for fold_id in fold_ids:
-                    jobs.append((
-                        "fit", provider, device, cell, pass2_row.candidate_id, seed, fold_id,
-                        head, neural, pass2_row.lam, floor,
-                    ))
-        collected = list(held)
-        for result in _dispatch(jobs, workers=workers):
-            collected.append(result)  # type: ignore[arg-type]
-        collected_sorted = list(_sorted_records(collected))
-        pass2_records[(horizon, case)] = collected_sorted
-        fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
-        evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell, label_reference)
-        pass2_evaluations[(horizon, case)] = evaluations
-        winners[(horizon, case)] = select_min_mse(evaluations)
-
-    selection = V2Selection(
+    selection = _run_v2_search(
+        provider, registry,
         plan_digest=expected.plan_digest,
         registry_digest=expected.registry_digest,
+        workers=workers,
         device=device,
-        pass1={horizon: tuple(rows) for horizon, rows in pass1_records.items()},
-        pass1_evaluations=pass1_evaluations,
-        locks=locks,
-        pass2={key: tuple(rows) for key, rows in pass2_records.items()},
-        pass2_evaluations=pass2_evaluations,
-        winners=winners,
-        development_run=allow_unregistered_device,
+        pass1_epochs=pass1_epochs,
+        checkpoints=checkpoints,
+        seconds_per_fit=seconds_per_fit,
+        allow_unregistered_device=allow_unregistered_device,
     )
     selection_file = Path(selection_path)
     selection_file.parent.mkdir(parents=True, exist_ok=True)

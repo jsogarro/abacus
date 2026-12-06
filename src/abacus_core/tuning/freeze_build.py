@@ -492,13 +492,17 @@ def build_freeze(
             "selected on, so pass --expect with its manifests block"
         )
 
-    if expected.variant is not None and selection.get("pass1") is None:
+    if (
+        expected.variant is not None
+        and expected.variant.network == "v2"
+        and selection.get("pass1") is None
+    ):
         raise FreezeBuildError("a v2 selection with no Pass 1 block is refused")
     development_run = selection.get("development_run", False)
     if type(development_run) is not bool:
         raise FreezeBuildError("development_run must be a boolean")
     if expected.variant is not None and "development_run" not in selection:
-        raise FreezeBuildError("a v2 selection must record development_run")
+        raise FreezeBuildError("a variant selection must record development_run")
 
     cells: list[CellFreeze] = []
     for entry in _selection_cells(selection):
@@ -517,7 +521,7 @@ def build_freeze(
         if type(floor) is not int:
             raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda or df floor")
         lock_map = None
-        if expected.variant is not None:
+        if expected.variant is not None and expected.variant.network == "v2":
             selected, lock_map = _v2_selected(entry, cell, head_id, winner, float(lambda_weight), floor)
             pass1 = selection["pass1"]
             block = pass1.get(str(cell.horizon)) if isinstance(pass1, dict) else None
@@ -604,7 +608,7 @@ def build_freeze(
             )
         )
 
-    if expected.variant is not None:
+    if expected.variant is not None and expected.variant.network == "v2":
         from .v2_registry import v2_search_plan
 
         plan = v2_search_plan()

@@ -50,7 +50,7 @@ import re
 from typing import Final, Literal, cast
 
 from ..experiment_contracts import ContractViolation
-from ..types import JSONValue, decode_json
+from ..types import JSONValue, as_json_value, decode_json
 from .candidate_ids import INITIAL_PROFILE_ID, base_neural_id, profile_lambda
 from .protocol import (
     FIRST_TEST_FOLD_ID,
@@ -1460,28 +1460,67 @@ class PlanIdentity:
 
 @dataclass(frozen=True, slots=True)
 class FreezeVariant:
-    """Optional top-level freeze key. Absent means v1; present is parsed exactly."""
+    """Optional top-level freeze key. Absent means v1 original; present is parsed exactly.
+
+    A missing ``screen`` means ``"original"``. v2 original keeps keys
+    ``(network, network_policy)``. v1.1 is ``(network, screen, screen_policy)``.
+    v2.1 is the v2 block plus ``screen`` and ``screen_policy``.
+    """
 
     network: str
-    network_policy: Mapping[str, object]
+    network_policy: Mapping[str, object] | None = None
+    screen: str = "original"
+    screen_policy: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
-        if self.network != "v2":
-            raise FreezeViolation(f"freeze variant network must be 'v2'; got {self.network!r}")
-        if not isinstance(self.network_policy, Mapping) or not self.network_policy:
-            raise FreezeViolation("freeze variant needs a network_policy object")
+        if self.network not in ("v1", "v2"):
+            raise FreezeViolation(f"freeze variant network must be 'v1' or 'v2'; got {self.network!r}")
+        if self.screen not in ("original", "power"):
+            raise FreezeViolation(f"freeze variant screen must be 'original' or 'power'; got {self.screen!r}")
+        if self.network == "v1" and self.screen != "power":
+            raise FreezeViolation("a v1 variant is only valid for screen='power'")
+        if self.network == "v2":
+            if not isinstance(self.network_policy, Mapping) or not self.network_policy:
+                raise FreezeViolation("freeze variant needs a network_policy object")
+        elif self.network_policy is not None:
+            raise FreezeViolation("a v1.1 variant has no network_policy")
+        if self.screen == "power":
+            if not isinstance(self.screen_policy, Mapping) or not self.screen_policy:
+                raise FreezeViolation("a power variant needs a screen_policy object")
+        elif self.screen_policy is not None:
+            raise FreezeViolation("an original-screen variant has no screen_policy")
 
     def to_dict(self) -> dict[str, object]:
-        return {"network": self.network, "network_policy": dict(self.network_policy)}
+        payload: dict[str, object] = {"network": self.network}
+        if self.network_policy is not None:
+            payload["network_policy"] = dict(self.network_policy)
+        if self.screen != "original":
+            payload["screen"] = self.screen
+            payload["screen_policy"] = dict(self.screen_policy or {})
+        return payload
 
     @classmethod
     def from_dict(cls, document: JSONValue, where: str = "variant") -> FreezeVariant:
         table = _object(document, where)
-        _keys(table, ("network", "network_policy"), where)
-        policy = _object(table["network_policy"], f"{where}.network_policy")
+        network = _string(table["network"], f"{where}.network")
+        screen_raw = table.get("screen")
+        if screen_raw is None:
+            _keys(table, ("network", "network_policy"), where)
+            policy = _object(table["network_policy"], f"{where}.network_policy")
+            return cls(network=network, network_policy=dict(policy), screen="original")
+        screen = _string(screen_raw, f"{where}.screen")
+        if network == "v1":
+            _keys(table, ("network", "screen", "screen_policy"), where)
+            policy = _object(table["screen_policy"], f"{where}.screen_policy")
+            return cls(network="v1", screen=screen, screen_policy=dict(policy))
+        _keys(table, ("network", "network_policy", "screen", "screen_policy"), where)
+        network_policy = _object(table["network_policy"], f"{where}.network_policy")
+        screen_policy = _object(table["screen_policy"], f"{where}.screen_policy")
         return cls(
-            network=_string(table["network"], f"{where}.network"),
-            network_policy=dict(policy),
+            network=network,
+            network_policy=dict(network_policy),
+            screen=screen,
+            screen_policy=dict(screen_policy),
         )
 
 
@@ -1547,7 +1586,7 @@ class FreezeRecord:
         _require_text("selection_started_at_utc", self.selection_started_at_utc)
         if self.variant is not None and not isinstance(self.variant, FreezeVariant):
             raise FreezeViolation("freeze variant must be a FreezeVariant")
-        if self.variant is not None:
+        if self.variant is not None and self.variant.network == "v2":
             for item in self.cells:
                 if item.lock is None:
                     raise FreezeViolation(
@@ -1818,8 +1857,9 @@ class ExpectedContext:
         """The approved registry, policy and plan, plus whatever the caller has.
 
         With no ``variant`` this is today's v1 context. ``variant`` builds the
-        v2 context from the v2 registry (heads and floors from the v1 freeze,
-        never from the record under check).
+        v2, v1.1 or v2.1 context from code plus the v1 freeze (heads and floors
+        from that freeze, never from the record under check). A missing
+        ``screen`` means ``"original"``.
         """
         if variant is None:
             active = SearchPlan.baseline() if plan is None else plan
@@ -1836,6 +1876,13 @@ class ExpectedContext:
                 geometry=geometry,
                 masks=masks,
             )
+        from .power_registry import (
+            SCREEN_POLICY,
+            build_v11_registry,
+            build_v21_registry,
+            v11_registry_digest,
+            v21_registry_digest,
+        )
         from .v2_registry import (
             NETWORK_POLICY,
             build_v2_registry,
@@ -1847,13 +1894,27 @@ class ExpectedContext:
         if isinstance(variant, FreezeVariant):
             parsed = variant
         else:
-            policy_raw = variant.get("network_policy", NETWORK_POLICY)
-            if not isinstance(policy_raw, Mapping):
-                raise FreezeViolation("network_policy must be a mapping")
-            parsed = FreezeVariant(
-                network=str(variant["network"]),
-                network_policy=dict(policy_raw),
-            )
+            screen_raw = variant.get("screen", "original")
+            if screen_raw == "power":
+                payload: dict[str, object] = {
+                    "network": str(variant["network"]),
+                    "screen": "power",
+                    "screen_policy": dict(SCREEN_POLICY),
+                }
+                if str(variant["network"]) == "v2":
+                    policy_raw = variant.get("network_policy", NETWORK_POLICY)
+                    if not isinstance(policy_raw, Mapping):
+                        raise FreezeViolation("network_policy must be a mapping")
+                    payload["network_policy"] = dict(policy_raw)
+                parsed = FreezeVariant.from_dict(as_json_value(payload), "variant")
+            else:
+                policy_raw = variant.get("network_policy", NETWORK_POLICY)
+                if not isinstance(policy_raw, Mapping):
+                    raise FreezeViolation("network_policy must be a mapping")
+                parsed = FreezeVariant(
+                    network=str(variant["network"]),
+                    network_policy=dict(policy_raw),
+                )
         v1_graphs: dict[tuple[int, str], GraphProvenance] | None = None
         v1_benchmarks = None
         if cell_settings is None:
@@ -1870,16 +1931,42 @@ class ExpectedContext:
                     + "; ".join(v1_check.reasons)
                 )
             cell_settings = cell_settings_from_v1_cells(record.cells)
-            v1_graphs = {}
-            for item in record.cells:
-                v1_graphs[(item.cell.horizon, item.cell.supervision)] = item.graph
+            if parsed.screen == "original":
+                v1_graphs = {
+                    (item.cell.horizon, item.cell.supervision): item.graph
+                    for item in record.cells
+                }
             v1_benchmarks = tuple(record.benchmarks)
-        registry = build_v2_registry(cell_settings)
+        if parsed.screen == "power" and parsed.network == "v1":
+            heads = {key: head for key, (head, _floor) in cell_settings.items()}
+            v11 = build_v11_registry(heads)
+            active = SearchPlan.baseline() if plan is None else plan
+            return cls(
+                policy=FixedPolicy.approved(),
+                registry_digest=v11_registry_digest(v11),
+                plan_digest=active.digest,
+                cells=all_cells(),
+                heads={row.candidate_id: row for row in HEAD_PROFILES},
+                neural={row.candidate_id: row for row in NEURAL_PROFILES},
+                df_floors=DF_FLOORS,
+                folds=VALIDATION_FOLD_IDS,
+                manifests=manifests,
+                geometry=geometry,
+                masks=masks,
+                variant=parsed,
+                cell_heads={key: head for key, (head, _floor) in cell_settings.items()},
+            )
+        if parsed.screen == "power":
+            registry = build_v21_registry(cell_settings)
+            digest = v21_registry_digest(registry)
+        else:
+            registry = build_v2_registry(cell_settings)
+            digest = v2_registry_digest(registry)
         v2_plan = v2_search_plan()
         v2_plan.validate(extra_digests=(v2_plan.digest,))
         return cls(
             policy=FixedPolicy.approved(),
-            registry_digest=v2_registry_digest(registry),
+            registry_digest=digest,
             plan_digest=v2_plan.digest,
             cells=all_cells(),
             heads={row.candidate_id: row for row in HEAD_PROFILES},
@@ -2020,11 +2107,24 @@ def _check_v2_cell(
             )
     if expected.v2_pass2_ids is not None:
         allowed = expected.v2_pass2_ids.get((item.cell.horizon, item.cell.supervision))
-        if allowed is None or {row.candidate_id for row in item.selection.evaluations} != set(allowed):
+        cid = item.selected_candidate_id
+        power = expected.variant is not None and expected.variant.screen == "power"
+        required = set(allowed or ())
+        if power and allowed is not None:
+            from .power_registry import floor_cross_ids
+
+            pass2_rows = tuple(
+                row for row in item.selection.evaluations if row.candidate_id in required
+            )
+            try:
+                required.update(floor_cross_ids(select_min_mse(pass2_rows)))
+            except ContractViolation as error:
+                reasons.append(f"{cell_id}: cannot reconstruct the Pass 2 floor cross: {error}")
+        if allowed is None or {row.candidate_id for row in item.selection.evaluations} != required:
             reasons.append(f"{cell_id}: Pass 2 rows differ from the approved table")
-        if allowed is None or item.selected_candidate_id not in allowed:
+        if cid not in required:
             reasons.append(
-                f"{cell_id}: {item.selected_candidate_id!r} is not in the v2 Pass 2 table"
+                f"{cell_id}: {cid!r} is not in the v2 Pass 2 table"
             )
 
 
@@ -2035,7 +2135,7 @@ def _check_cell(
 ) -> None:
     """Verify one cell's selected configuration, seeds, origins and evidence."""
     cell_id = item.cell.cell_id
-    if expected.variant is not None:
+    if expected.variant is not None and expected.variant.network == "v2":
         _check_v2_cell(item, expected, reasons)
 
     head = expected.heads.get(item.selected.head.candidate_id)
@@ -2051,7 +2151,7 @@ def _check_cell(
         if item.selected.head != cell_head:
             reasons.append(f"{cell_id}: head differs from the frozen v1 cell head")
 
-    if expected.variant is None:
+    if expected.variant is None or expected.variant.network == "v1":
         neural = expected.neural.get(item.selected.neural.candidate_id)
         if neural is None:
             reasons.append(
@@ -2200,8 +2300,15 @@ def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck
                     f"variant network {record.variant.network!r} is not "
                     f"{expected.variant.network!r}"
                 )
-            if dict(record.variant.network_policy) != dict(expected.variant.network_policy):
+            if dict(record.variant.network_policy or {}) != dict(expected.variant.network_policy or {}):
                 reasons.append("network_policy does not match the expected context")
+            if record.variant.screen != expected.variant.screen:
+                reasons.append(
+                    f"variant screen {record.variant.screen!r} is not "
+                    f"{expected.variant.screen!r}"
+                )
+            if dict(record.variant.screen_policy or {}) != dict(expected.variant.screen_policy or {}):
+                reasons.append("screen_policy does not match the expected context")
     elif record.variant is not None:
         reasons.append("the freeze carries a variant the expected context does not")
 

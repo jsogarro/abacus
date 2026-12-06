@@ -290,6 +290,11 @@ data/derived-v5/*
 # src/abacus_core/**/*.py rule above; only the directory needs re-admitting.
 !/src/abacus_core/model/
 !/src/abacus_core/tuning/
+!/src/abacus_core/tuning/power_screen.py
+!/src/abacus_core/tuning/power_registry.py
+!/src/abacus_core/tuning/power_launch.py
+!/tests/shared/test_tuning_power_screen.py
+!/tests/shared/test_tuning_power_part_b.py
 
 # Task 6b.2.5 reporting subpackage. Same reason as the block above: only the
 # directory needs re-admitting. The second line is the test of its notebook cell.

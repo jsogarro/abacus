@@ -2548,7 +2548,9 @@ The Phase 4 model subpackage. It is a subpackage on purpose (D-036):
 `materialize._source_digest` hashes the top-level `abacus_core/*.py` files
 only, so nothing here can stale the `data/derived-v5` manifests. Every module
 imports `torch` and none imports `torch_geometric`, which ships no type
-information and would fail the package's strict mypy gate.
+information and would fail the package's strict mypy gate. `wild_bootstrap.py`
+also exposes `dependent_wild_hac_pvalue`, `bartlett_hac_wald`, `hac_bandwidth`,
+`dependent_multipliers` and `dependent_wild_seed` for the DU-015 h > 1 screen.
 
 ### model/tensors.py — Task 4.1.2
 
@@ -2855,8 +2857,9 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   `dropout`, `epochs` (from `training` and `tcn`), then the AR head
   `short_lag_count`, `volatility_window` (from `ar_skip`, DU-005) and
   `df_floor` (`DF_FLOOR`), then `network="v1"`, `lags=None`,
-  `weight_decay=WEIGHT_DECAY`, `rgat_layers=RGAT_LAYERS` at the end so a v1
-  spec's field order and defaults match today's. Instances order by horizon,
+  `weight_decay=WEIGHT_DECAY`, `rgat_layers=RGAT_LAYERS`, `screen="original"`
+  at the end so a v1 spec's field order and defaults match today's. `"power"`
+  is the only other screen. Instances order by horizon,
   fold, then arm, so each (horizon, fold, arm) input is built once per pass.
   Construction raises `ValueError` for an unknown case or arm, a horizon off
   the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
@@ -2868,8 +2871,10 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   a short-lag count or volatility window outside `ar_skip`'s DU-005 bounds, or
   a `df_floor` not in `DF_FLOORS`. `hyperparameters` returns `{"lr", "hidden",
   "dropout", "lam", "epochs", "short_lag_count", "volatility_window", "df_floor"}`
-  for v1; v2 adds `network`, `lags`, `weight_decay` and `rgat_layers`. `run_matrix`
-  refuses a mix of networks.
+  for v1; v2 adds `network`, `lags`, `weight_decay` and `rgat_layers`;
+  `screen="power"` adds `"screen": "power"` and `"original"` stays out of the
+  dict so v1/v2 `config_id`s are unchanged. `run_matrix` refuses a mix of
+  screens and a mix of networks.
 - `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
   cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...,
   short_lag_count=..., volatility_window=..., df_floor=DF_FLOOR) ->
@@ -3423,6 +3428,25 @@ It reads no file and holds no state.
   `alpha / (m * H_m)`, is below the 1/20,000 p-value floor; false for `m` < 1.
   The notebook prints how many h = 1 families it holds for (`t313_by_floor_limited`),
   since their BY count reflects the draw count (DU-003).
+- `DEPENDENT_WILD_SEED_BASE = 20261203`: the seed namespace for the h > 1
+  dependent wild bootstrap (DU-015). Distinct from `WILD_SEED_BASE`.
+- `dependent_wild_seed(key) -> int`: SHA-256 of `f"{DEPENDENT_WILD_SEED_BASE}|{key}"`,
+  first 8 bytes little-endian.
+- `hac_bandwidth(horizon) -> int`: `max(h − 1, 4)`, the pinned `nw_bandwidth` rule.
+- `bartlett_hac_wald(y, design, cause_cols, bandwidth) -> tuple[float, float]`:
+  the Bartlett HAC Wald of the cause block matching the pinned `hac_wald_numpy`
+  (`n / (n − k)` meat correction). Returns `(stat, wald)` with `stat` the Wald
+  divided by the restriction count. Written here because `wild_bootstrap.py`
+  cannot import the notebook helper.
+- `dependent_multipliers(n, horizon, rng) -> ndarray`: Shao (2010) Gaussian
+  multipliers `W_t = h^{-1/2} · Σ_{j=0}^{h-1} ε_{t+j}`, so
+  `Cov(W_t, W_s) = max(0, 1 − |t − s| / h)`.
+- `dependent_wild_hac_pvalue(y, design, cause_cols, key, *, horizon, draws=None,
+  extend=True) -> tuple[float, float]`: the h > 1 power-screen primary p-value.
+  Restricted residuals, dependent multipliers of bandwidth `h`, B = 1,999
+  extended on the same stream to 19,999 when p < 0.05. `draws` and `extend` are
+  test-only. The function is written from the DU-015 specification; it is not
+  #224's uncommitted script. `wild_hc3_pvalue` is unchanged.
 
 ### model/artefacts.py — Task 6a.2.5
 
@@ -3433,10 +3457,13 @@ manifest, and the manifest goes last: a directory without one is an
 unfinished fit and is rewritten, a directory with one is never overwritten. Nothing is written
 outside the caller's root.
 
-- `panel_model_id(network, arm) -> str`: the panel `model_id` for the
-  `(network, arm)` pair (DU-020). v1 returns `ARM_MODEL_IDS[arm]` (`stgnn`,
-  `stgnn-arm4`, `stgnn-arm5`). v2 returns `stgnn-v2`, `stgnn-v2-arm4`,
-  `stgnn-v2-arm5`. Anything else raises. `ARM_MODEL_IDS` is not edited.
+- `panel_model_id(network, arm, screen="original") -> str`: the panel
+  `model_id` for the `(network, arm, screen)` triple (DU-020, DU-021). v1
+  original returns `ARM_MODEL_IDS[arm]` (`stgnn`, `stgnn-arm4`, `stgnn-arm5`).
+  v2 original returns `stgnn-v2`, `stgnn-v2-arm4`, `stgnn-v2-arm5`. Power
+  returns `stgnn-v1_1` / `stgnn-v1_1-arm4` / `stgnn-v1_1-arm5` and
+  `stgnn-v2_1` / `stgnn-v2_1-arm4` / `stgnn-v2_1-arm5`. Anything else raises.
+  `ARM_MODEL_IDS` is not edited.
 
 - `MANIFEST = "manifest.json"`, `FORECASTS = "forecasts.json"`,
   `OUTPUTS = "outputs.npz"`: the three files in a fit's directory.
@@ -5064,7 +5091,21 @@ quarterly fold path, as-of histories, and Arm-1 representation live in
 functions refuse by name when no `CanonicalInputs` (or `PairFamilyInputs`) is
 supplied rather than returning a stand-in (real validation runs pass a verified
 bundle written by `6a.PREGATE2` via `tuning/bundle.py` and `run-validation
---inputs`).
+--inputs`). The DU-015
+power screen is `power_screen.py` (`TypedEdge`, `PowerGraphRecord`,
+`FeasibilityReport`, `power_reference`, `power_namespace`, `power_screen_fold`,
+`run_power_family`, `build_power_raw_pairs`, `select_power_family`,
+`build_power_graph`, `feasibility_mde`, `feasibility_gate`). Arm 4's
+per-relation merge is `combine_typed_edge_index`. The v1.1 / v2.1 lists are
+`power_registry.py` (`SCREEN_POLICY`, `V11Cell`, `V11Registry`,
+`neural_stage_profile_ids`, `neural_stage_ids`, `v11_baseline_id`,
+`cross_new_ids`, `build_v11_registry`, `v11_registry_digest`,
+`v21_cell_settings`, `build_v21_registry`, `v21_registry_digest`,
+`pass2_id_at_floor`, `floor_cross_ids`). The unlaunched launchers are
+`power_launch.py` (`V11Selection`, `V21Selection`, `report_v11_budget`,
+`report_v21_budget`, `run_v11_validation`, `run_v11_test`,
+`run_v21_validation`, `run_v21_test`, `v21_union_winner`,
+`power_test_graph_manifest_row`).
 
 ### tuning/\_\_init\_\_.py and tuning/\_\_main\_\_.py
 
@@ -5491,6 +5532,57 @@ here tries to make that monotonic.
   `require_canonical_inputs(inputs)`: refuse with `GraphReadinessError` until
   the canonical inputs exist, rather than returning a stand-in graph.
 
+### tuning/power\_screen.py — DU-015 Step 1
+
+The power screen beside the original Arm 1 graph. The original screen stays
+the default (`p = 6`, fixed-b at `h > 1`, one BH threshold, relation 0 only).
+This module reuses `tuning.graph`'s definition loader with `GRANGER_P = 3`
+overridden in a private namespace, builds the width-11 design itself (it does
+not call `pair_design`, `primary_reference` or the fixed-b functions), types
+surviving edges as relation 0 (`q = 0.05`) or relation 1 (`q = 0.10` only),
+and falls back to the pinned Spearman `fallback_edgeset` only when both sets
+are empty. It does not rename `RELATION_MACRO_TO_CORPORATE`, does not emit
+slot 2, and does not grow `NUM_RELATIONS`. A spec that does not ask for this
+screen still builds today's graph.
+
+- `POWER_LAG_COUNT = 3`, `POWER_CAUSE_COLS = (4, 5, 6)`, `POWER_DESIGN_WIDTH
+  = 11`, `POWER_SCREEN_MONTHS = 240`, `POWER_BH_Q = 0.05`, `POWER_BH_Q_RELAXED
+  = 0.10`, `POWER_REFERENCE_H1 = "wild_bootstrap_hc3"`, `POWER_REFERENCE_LONG
+  = "dependent_wild_bootstrap_hac"`, `POWER_MDE_ALPHA = 0.05`, `POWER_MDE_POWER
+  = 0.80`, `POWER_MDE_CEILING = 0.10`, `POWER_FAMILY_SIZE = 860`,
+  `POWER_SCREEN_POLICY`, `HAC_NUMPY_BLOCK`.
+- `power_reference(horizon) -> str` and `power_namespace(definitions, floor)`:
+  the private namespace with `GRANGER_P = 3` so `hac_wald_statsmodels`,
+  `hac_wald_numpy` and `ols_f_test` accept cause columns 4–6 and report the
+  Wald as `3 · stat`.
+- `power_screen_fold(model_fold) -> FoldWindow`: the test-screen fold. Training
+  positions run from 240 months before `test_start` through the model
+  `train_end`. Purge and embargo sit in the gap and are not training rows, so
+  the block is shorter than 240 by that gap. Test positions, the month grid
+  and `fold_id` are the model's. `policy_identity` is a new SHA-256.
+  `rolling_window_years` stays 10.
+- `run_power_family(inputs, definitions, *, floor) -> DataFrame`: the same
+  columns as `run_granger_family`. `h = 1` calls `wild_hc3_pvalue`; `h > 1`
+  calls `dependent_wild_hac_pvalue`.
+- `build_power_raw_pairs`, `select_power_family`, `build_power_graph`: cache at
+  the permissive floor, BH at 0.05 and 0.10 on the same family, type edges,
+  fall back only when both sets are empty. Relation-1 edges alone do not fall
+  back. `class TypedEdge(source, target, relation)` and `class
+  PowerGraphRecord`: candidate, raw and final digests are `digest_of_graph`
+  over the typed edge index.
+- `power_screen_n_obs(inputs, definitions, *, floor) -> int`: the design-row
+  count shared by every admissible pair that clears the floor, before any
+  p-value. The test launcher's gate reads this number.
+- `feasibility_mde(n_obs, *, alpha=0.05, power=0.80, restrictions=3,
+  design_width=11) -> float` and `feasibility_gate(n_obs_by_fold, *,
+  mde_ceiling=0.10, family_size=860, relaxed_q=0.10) -> FeasibilityReport`:
+  the DU-015 pre-pvalue gate. Noncentrality is `f² · n_obs` with `f² = R² /
+  (1 − R²)`. A horizon runs only when its median-fold MDE is below 0.10; the
+  MDE at `q/m` is reported and does not gate. `class FeasibilityReport`.
+
+Tests: `tests/shared/test_tuning_power_screen.py` and the `DependentWildHacTests`
+class in `tests/shared/test_model_wild_bootstrap.py`.
+
 ### tuning/benchmarks.py — Task 6a.1.2
 
 The six benchmark identities and their adapters. Three are fixed rules with
@@ -5619,14 +5711,18 @@ is claimed. That is why verification takes an external context.
   `record_from_document(document)`: round-trip and re-verification of the
   stored digest.
 - `class OriginGeometry(folds, origins_per_fold)` and
-  `class FreezeVariant(network, network_policy)`: optional top-level freeze key;
-  absent means v1 and is omitted from the digest. `class ExpectedContext(...,
+`class FreezeVariant(network, network_policy=None, screen="original",
+  screen_policy=None)`: optional top-level freeze key; absent means v1
+  original and is omitted from the digest. A missing `screen` means
+  `"original"`. v1.1 is `{network: v1, screen: power, screen_policy}`; v2.1
+  is the light-network block plus those two keys. `class ExpectedContext(...,
   variant=None, v1_graphs=None, v1_benchmarks=None, cell_heads=None)` with `approved()` and
-  `approved(variant=...)` for the v2 context: the approved sources the caller
-  supplies. A v2 context built from the verified v1 freeze keeps that freeze's
-  graph block per cell and its benchmark rows. Each v2 context keeps the
-  approved head for every cell. A caller that passes `cell_settings` supplies
-  neither v1 graph blocks nor benchmark rows.
+  `approved(variant=...)` for the v2, v1.1 or v2.1 context: the approved sources
+  the caller supplies. A v2 context built from the verified v1 freeze keeps that
+  freeze's graph block per cell and its benchmark rows. Variant contexts keep
+  the approved head for every cell. Power-screen contexts use their own graph
+  block. A caller that passes `cell_settings` supplies neither v1 graph blocks
+  nor benchmark rows.
   Verification never trusts a copy of the approved policy, registry or
   manifest digests stored inside the document being checked.
 - `class FreezeCheck(ok, reasons, unverified, test_only, complete,
@@ -5687,12 +5783,13 @@ freeze checks.
   what identifies a bundle. `load_bundle` rebuilds it only after every payload file's
   SHA-256 matches `files` and those pairs match `content_digest`.
 - `fold_graph_from_record(record, nodes) -> FoldGraph`: the only bridge from a
-  `GraphRecord` to the engine's graph. It fills `record_digest`, so the graph names
+  `GraphRecord` or `PowerGraphRecord` to the engine's graph. It fills `record_digest`, so the graph names
   the record it came from and `write_bundle` can refuse a graph that names another.
-  `FoldGraph` carries no weights, so it
-  reproduces `model.edges.build_edge_index` for a macro-to-macro `EdgeSet` —
-  edges sorted by source then target position, one relation per edge, positions
-  from the bundle's frozen node order.
+  `FoldGraph` carries no weights. An original-screen record stamps relation 0;
+  a power-screen record carries relation 0 and relation 1 from the two BH
+  thresholds. Columns stay sorted by source then target position. `write_bundle`
+  takes an optional `screen` (`"original"` default; `"power"` is written into
+  `index.json` so the bundle is keyed by screen).
 - `scored_origins(bundle, horizon) -> ScoredOrigins(folds, evaluated, scored)`: the
   folds and origins the cell is *scored* over after PR-3.14's trim. The engine fits every
   validation fold but scores only the trimmed ones, and the 6a.EXE validation matrix
@@ -5800,8 +5897,9 @@ takes, for each `(horizon, case)`, the AR head and df floor as arguments.
 
 Validation and test launchers. `run-v2-validation` calls the validation
 launcher. The notebook's 6a.EXE cell calls the test launcher when
-`ABACUS_6A_NETWORK=v2`. Default `workers=4` spawned CUDA (D-083). `workers=1`
-is in-process serial.
+`ABACUS_6A_NETWORK=v2`. `--screen power` on that command, and the same screen
+on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
+`workers=4` spawned CUDA (D-083). `workers=1` is in-process serial.
 
 - `V2_DEFAULT_WORKERS = 4`, `V2_PASS1_FITS = 11520`, `V2_PASS2_NEW_SETTINGS = 568`
 - `class V2HorizonLock(horizon, by_depth)`, `class V2Selection(plan_digest,
@@ -5813,7 +5911,7 @@ is in-process serial.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
 - `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
   The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
-  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
+  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Each Pass 1 horizon and Pass 2 cell then prints when its fits start, the first finished fit, every 500 fits, and the last, so a search of about 20 hours shows which cell is in progress. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
   the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256.
   Selection, receipt and freeze paths must be fresh; existing evidence is not overwritten
@@ -5864,6 +5962,87 @@ freeze. Panel names are `panel_model_id("v2", arm)`: `stgnn-v2`,
 case. `write_v2_panels` stamps one config id on every row, so the cell does not
 call it. The validation bundle cannot serve this run: it holds validation folds
 only, and it has no Arm 4 or Arm 5 graphs.
+
+The test launcher likewise requires an explicit `v1_freeze_path` and remains
+a separate call after freeze verification.
+
+### tuning/power_registry.py — DU-021
+
+The v1.1 and v2.1 candidate lists for the DU-015 power screen. DU-007's
+`registry_digest()` is unchanged. This module does not fit and does not write
+a freeze.
+
+- `POWER_SCREEN = "power"`, `ORIGINAL_SCREEN = "original"`,
+  `V11_REGISTRY_SCHEMA = "abacus-tuning-registry-v1.1"`
+- `SCREEN_POLICY`: JSON-stable dict (`granger_lag_count=3`, `bh_q=[0.05, 0.10]`,
+  `storage=strictest_threshold_once`, wild HC3 at `h=1`, dependent wild HAC
+  at `h>1`, 240-month test window, fold-row validation window, and the
+  `FixedPolicy` fields the power screen supersedes).
+- `class V11Cell(cell, head, neural_stage_ids)`, `class V11Registry(cells)`
+- `neural_stage_profile_ids(supervision)`, `neural_stage_ids(head, supervision)`,
+  `v11_baseline_id(head)`, `cross_new_ids(head, retained_ids)`: composite
+  `C-<head>-<profile>-Gdd` ids. No `I-` ids. Floor 30 is the neural stage;
+  floors {15, 20} are the four new cross rows (two retained × two floors).
+- `build_v11_registry(heads) -> V11Registry`, `v11_registry_digest(registry)`
+- `v21_cell_settings(heads_and_floors)`: force floor 30, keep v1 heads.
+- `build_v21_registry(heads_and_floors)`: calls `build_v2_registry` at floor 30.
+- `v21_registry_digest(registry)`: v2 digest plus the floor-cross rule, so it
+  cannot collide with v2.
+- `pass2_id_at_floor(candidate_id, df_floor)`, `floor_cross_ids(winner_id)`:
+  two new Pass 2 ids at floors {15, 20}.
+
+**Tests:** `tests/shared/test_tuning_power_part_b.py`.
+
+### tuning/power_launch.py — DU-021
+
+Validation and test launchers for v1.1 and v2.1.
+`run-validation --screen power` calls `run_v11_validation`.
+`run-v2-validation --screen power` calls `run_v21_validation`.
+The notebook `t6a-exe-run` cell calls `run_v11_test` or `run_v21_test` when
+`ABACUS_6A_SCREEN=power`. This PR does not run them on real folds.
+
+The notebook import guard lists `power_registry` and `power_launch` by exact
+module name, as it does `v2_registry` and `v2_launch`. Importing them does no
+I/O or fitting; explicit launcher calls can write the artifacts described
+below. This does not admit other `tuning` modules. Synthetic import cases in
+`notebook/tests/test_starter_notebook.py` check both static and runtime guards.
+
+- `class V11Selection(plan_digest, registry_digest, device, neural_stage,
+  cross_new, winners)`, `class V21Selection(v2, floor_cross, winners)`
+- `report_v11_budget(*, seconds_per_fit, n_fits, workers=4)`,
+  `report_v21_budget(*, seconds_per_fit, n_pass2, n_floor_cross, workers=4)`:
+  v2.1 hours are Pass 1 plus Pass 2 plus the floor-cross fits at
+  `seconds_per_fit`. Pass 2 omits the held CPI settings (lags 3, hidden 8,
+  dropout 0), which reuse a Pass 1 checkpoint. Hours stay the serial total.
+- `run_v11_validation(..., workers=4, device="cuda")` and
+  `run_v21_validation(..., device="cuda")`: print the fit budget before
+  fitting. v1.1 then prints each cell's neural stage and floor-cross as they
+  start, the first finished fit, every 500 fits, and the last. v2.1 does the
+  same for the floor-30 search and for each floor-cross cell. A search can run
+  for about 20 hours, and these lines are what `docker logs` shows while it
+  runs. The launchers write the power bundle when `bundle_out` is set, run the search,
+  then write the sealed selection, `write_selection_receipt`, `build_freeze`
+  with the power variant, and `write_freeze`. v1.1 spawns when `workers` is
+  above 1. v2.1 is the floor-30 v2 search plus two new floor-cross rows.
+  Pass 1 cannot win that union. Both validation defaults are CUDA. A CPU
+  development selection records `development_run` and remains test-only when
+  rebuilt. Registered fits use the power bundle's canonical inputs and graphs.
+- `run_v11_test` / `run_v21_test`: `load_frozen`, `require_frozen`,
+  `require_test_graph_access`, then `feasibility_gate` on each horizon's
+  `screen_n_obs`. A horizon above the ceiling is refused before any test graph
+  is built. Otherwise `build_test_graph` builds the graph at the frozen floor.
+  Every tested pair's `n_obs` must equal the gated value for that fold, so a
+  family of several pairs at that count is accepted. The manifest is written
+  under `output_root`; fitted inputs must carry that graph's edges and identity.
+  Frozen specs with different floors or AR heads run in separate batches.
+  Supply `inputs_for_spec` for those mixed-case runs so each batch receives
+  inputs built for its frozen settings. CUDA-only for a registered run (DU-008).
+- `v21_union_winner(pass2, floor_cross)`: `select_min_mse` over Pass 2 union
+  the two floor rows. Pass 1 is not in that list.
+- `power_test_graph_manifest_row(record, *, n_obs, mde)`: one `(h, fold, floor)`
+  row of that manifest.
+
+**Tests:** `tests/shared/test_tuning_power_part_b.py`.
 
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
@@ -5994,6 +6173,11 @@ data.
 - `REWIRE_NAMESPACE = "abacus-arm4-rewire-v1"`: the versioned seed namespace;
   changing the algorithm must bump it, so a re-run never silently reproduces
   a different draw under the same name.
+- `POWER_REWIRE_NAMESPACE_RELATION_1 = "abacus-arm4-rewire-v1-relation1"`: Arm 4
+  rewire of DU-015 relation-1 edges. Relation 0 keeps `REWIRE_NAMESPACE`.
+- `combine_typed_edge_index(edges_by_relation, template, node_ids) -> EdgeIndex`:
+  builds each relation with `build_edge_index`, concatenates, and re-sorts by
+  `(source position, target position)`. A repeated `(source, target)` raises.
 - `ATTEMPTS_PER_EDGE = 100`, `MIN_ATTEMPTS = 1_000` and
   `CHOSEN_ATTEMPT_BUDGET = (100, 1_000)`: the hard-coded mixing budget — this
   many attempts per source edge, with this floor — chosen by STOP-2b's
@@ -6078,13 +6262,17 @@ data.
   per-key provenance report.
 - `control_graph(arm, *, node_ids, horizon, fold_id, floor, source=None,
   source_edge_index=None, source_fallback=False, admissible=(),
-  attempt_budget=None) -> ControlGraph`: Arm 4 rewires the supplied Arm 1
-  source; Arm 5 returns the canonical empty graph. The report records
-  `source_estimator`, `source_fallback`, `source_lag_order`,
+  attempt_budget=None, relation_sources=None) -> ControlGraph`: Arm 4 rewires
+  the supplied Arm 1 source; Arm 5 returns the canonical empty graph. The
+  report records `source_estimator`, `source_fallback`, `source_lag_order`,
   `source_excluded_pairs`, `source_graph_digest`, `rewired_graph_digest`,
   `seed`, `attempt_budget`, `attempts`, `accepted`, `changed_edges`,
   `changed_fraction`, `degenerate`, `low_change` and `empty_graph`. Arm 1 is
-  refused because it is not a control.
+  refused because it is not a control. `relation_sources` is the power-screen
+  path: one `EdgeSet` per relation. When it is omitted or relation 1 is empty
+  the original-screen path and report keys are unchanged. A power entry adds a
+  per-relation `relations` block and reports `changed_fraction` and
+  `low_change` over all edges.
 - `write_rewire_report(path, entries, *, freeze_digest, period, arms,
   node_ids) -> Path`: writes `REWIRE_REPORT_SCHEMA`, the freeze digest, the
   period, the control arms, the node order and the sorted per-key reports
