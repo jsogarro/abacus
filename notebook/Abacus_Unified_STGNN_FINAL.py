@@ -4395,8 +4395,42 @@ T6A_FREEZE_RECORD = None
 if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD", "test") == "test":
     if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
         raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
-    t6a_authority = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
-    T6A_FREEZE_RECORD = t6a_authority[0] if isinstance(t6a_authority, tuple) else None
+    t6a_root_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    t6a_root_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if t6a_root_screen not in ("original", "power"):
+        raise ValueError(
+            f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6a_root_screen!r}"
+        )
+    if t6a_root_network not in ("v1", "v2"):
+        raise ValueError(
+            f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6a_root_network!r}"
+        )
+    if t6a_root_screen == "power" or t6a_root_network == "v2":
+        if "ABACUS_6A_V1_FREEZE" not in os.environ:
+            raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        from abacus_core.tuning.cli import expected_context
+        from abacus_core.tuning.freeze import load_frozen, require_frozen
+        if t6a_root_screen == "power":
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6a_root_variant = {
+                "network": t6a_root_network, "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            }
+            if t6a_root_network == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6a_root_variant["network_policy"] = dict(NETWORK_POLICY)
+        else:
+            from abacus_core.tuning.v2_registry import NETWORK_POLICY
+            t6a_root_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+        t6a_root_expected = expected_context(
+            os.environ["ABACUS_6A_EXPECT"], variant=t6a_root_variant,
+            v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+        )
+        T6A_FREEZE_RECORD = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+        require_frozen(T6A_FREEZE_RECORD, t6a_root_expected)
+    else:
+        t6a_authority = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
+        T6A_FREEZE_RECORD = t6a_authority[0] if isinstance(t6a_authority, tuple) else None
     T6A_TEST_PERIOD = True
 
 
@@ -5668,7 +5702,41 @@ else:
         raise RuntimeError(f"STOP-6A-PREFLIGHT: set {t6a_preflight_missing}")
     t6a_preflight_handoff = resolve_arm1_handoff(require_roots=True)   # ABACUS_6A_ARM1_ROOTS has no default
     t6a_preflight_out = Path(os.environ["ABACUS_6A_ARM1_DIGEST_OUT"])
-    t6a_preflight_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6a_preflight_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    t6a_preflight_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if t6a_preflight_screen not in ("original", "power"):
+        raise ValueError(
+            f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6a_preflight_screen!r}"
+        )
+    if t6a_preflight_network not in ("v1", "v2"):
+        raise ValueError(
+            f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6a_preflight_network!r}"
+        )
+    if t6a_preflight_screen == "power" or t6a_preflight_network == "v2":
+        if "ABACUS_6A_V1_FREEZE" not in os.environ:
+            raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        from abacus_core.tuning.cli import expected_context
+        from abacus_core.tuning.freeze import load_frozen, require_frozen
+        if t6a_preflight_screen == "power":
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6a_preflight_variant = {
+                "network": t6a_preflight_network, "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            }
+            if t6a_preflight_network == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6a_preflight_variant["network_policy"] = dict(NETWORK_POLICY)
+        else:
+            from abacus_core.tuning.v2_registry import NETWORK_POLICY
+            t6a_preflight_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+        t6a_preflight_expected = expected_context(
+            os.environ["ABACUS_6A_EXPECT"], variant=t6a_preflight_variant,
+            v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+        )
+        t6a_preflight_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+        require_frozen(t6a_preflight_freeze, t6a_preflight_expected)
+    else:
+        t6a_preflight_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
     t6a_preflight_specs = frozen_specs(t6a_preflight_freeze, t6a_test_ids, cases=T6A_CASES, arms=("arm1",))
     t6a_preflight_folds = {(h, fold.fold_id): fold for h in HORIZONS for fold in t312_folds[h]}
     t6a_preflight_family = candidate_pairs(t312_nodes, t312_overlap)[0]   # the one D-033 family, never a second one
@@ -6680,7 +6748,42 @@ else:
                 "STOP-6B21-INPUT: a test-period panel needs the tuning freeze it ran under: "
                 "set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT"
             )
-        t6b21_freeze, t6b21_freeze_expect = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+        t6b21_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+        t6b21_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+        if t6b21_screen not in ("original", "power"):
+            raise ValueError(
+                f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6b21_screen!r}"
+            )
+        if t6b21_network not in ("v1", "v2"):
+            raise ValueError(
+                f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6b21_network!r}"
+            )
+        if t6b21_screen == "power" or t6b21_network == "v2":
+            if "ABACUS_6A_V1_FREEZE" not in os.environ:
+                raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+            from abacus_core.tuning.cli import expected_context
+            from abacus_core.tuning.freeze import load_frozen, require_frozen
+            if t6b21_screen == "power":
+                from abacus_core.tuning.power_registry import SCREEN_POLICY
+                t6b21_variant = {
+                    "network": t6b21_network, "screen": "power",
+                    "screen_policy": dict(SCREEN_POLICY),
+                }
+                if t6b21_network == "v2":
+                    from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                    t6b21_variant["network_policy"] = dict(NETWORK_POLICY)
+            else:
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6b21_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+            t6b21_expected = expected_context(
+                os.environ["ABACUS_6A_EXPECT"], variant=t6b21_variant,
+                v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+            )
+            t6b21_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+            require_frozen(t6b21_freeze, t6b21_expected)
+            t6b21_freeze_expect = t6b21_expected
+        else:
+            t6b21_freeze, t6b21_freeze_expect = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
         t6b21_model_freeze = t6b21_freeze.freeze_digest
         t6b21_benchmark_freeze_path = t6b21_benchmark_root / "benchmarks" / "freeze.json"
         if not t6b21_benchmark_freeze_path.is_file():
@@ -6970,7 +7073,41 @@ else:
         raise RuntimeError(f"STOP-6B-ATTRIBUTION: set {t6b_attribution_missing}")
     t6b_handoff = resolve_arm1_handoff(require_roots=True)             # ABACUS_6A_ARM1_ROOTS has no default
     t6b_control_root = Path(os.environ["ABACUS_6A_ROOT"])
-    t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6b_screen = os.environ.get("ABACUS_6A_SCREEN", "original")
+    t6b_network = os.environ.get("ABACUS_6A_NETWORK", "v1")
+    if t6b_screen not in ("original", "power"):
+        raise ValueError(
+            f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6b_screen!r}"
+        )
+    if t6b_network not in ("v1", "v2"):
+        raise ValueError(
+            f"ABACUS_6A_NETWORK must be 'v1' or 'v2', not {t6b_network!r}"
+        )
+    if t6b_screen == "power" or t6b_network == "v2":
+        if "ABACUS_6A_V1_FREEZE" not in os.environ:
+            raise RuntimeError("this test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+        from abacus_core.tuning.cli import expected_context
+        from abacus_core.tuning.freeze import load_frozen, require_frozen
+        if t6b_screen == "power":
+            from abacus_core.tuning.power_registry import SCREEN_POLICY
+            t6b_variant = {
+                "network": t6b_network, "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            }
+            if t6b_network == "v2":
+                from abacus_core.tuning.v2_registry import NETWORK_POLICY
+                t6b_variant["network_policy"] = dict(NETWORK_POLICY)
+        else:
+            from abacus_core.tuning.v2_registry import NETWORK_POLICY
+            t6b_variant = {"network": "v2", "network_policy": dict(NETWORK_POLICY)}
+        t6b_expected = expected_context(
+            os.environ["ABACUS_6A_EXPECT"], variant=t6b_variant,
+            v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+        )
+        t6b_freeze = load_frozen(os.environ["ABACUS_6A_FREEZE"])
+        require_frozen(t6b_freeze, t6b_expected)
+    else:
+        t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
     t6b_rewire_path = t6b_control_root / "rewire_report.json"
     if not t6b_rewire_path.is_file():
         raise RuntimeError(f"STOP-6B-ATTRIBUTION: no rewire report at {t6b_rewire_path}")
