@@ -6100,10 +6100,12 @@ the freeze.
   `code_digest`, and device class) and its SHA-256 hex key.
 - `write_job_record(record_dir, key, identity, result, train_loss)` and
   `read_job_record(path, *, expected_key=None, expected_identity=None)`:
-  atomic durable writer (refuses a second write to an existing key with
-  `ContractViolation`) and verifying reader (raises `CorruptJobRecordError` on
-  torn/hash-mismatched files, `ContractViolation` when a hash-verified file's
-  embedded identity disagrees with its filename or expected key).
+  atomic durable writer (a second write to an existing key is a no-op when the
+  existing file verifies with the same identity, and raises on a different
+  identity or a corrupt file) and verifying reader (raises
+  `CorruptJobRecordError` on torn/hash-mismatched files, `ContractViolation`
+  when a hash-verified file's embedded identity disagrees with its filename or
+  expected key).
 - `class HeartbeatWriter(record_dir, *, interval_seconds=30.0, ...)`: atomically
   rewrites `<record_dir>/heartbeat.json` (`utc_time`, `pid`, `cell`, `done`,
   `total`, `cumulative_done`) at each cell start/end and at most every 30 s.
