@@ -92,3 +92,53 @@ def read_shared(item: int) -> tuple[object, int]:
     return walkforward._spawned_shared(), item
 
 
+def _record_call(state_dir: Path, item: int) -> int:
+    """Create one unique marker file per call to ``item`` and return the 1-based attempt number."""
+    attempt = 1
+    while True:
+        marker = state_dir / f"call_{item}_{attempt}.mark"
+        try:
+            fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return attempt
+        except FileExistsError:
+            attempt += 1
+
+
+def _wait_marker(path: Path, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+def rebuild_worker(
+    item: tuple[str, int, str, int, int | None],
+) -> tuple[int, int, object, str | None, str | None]:
+    """Worker for T9 rebuild tests: count attempts, inject failure for ``fail_times``, then return result + env."""
+    from abacus_core.model import walkforward
+
+    state_dir_str, index, mode, fail_times, wait_for_yielded = item
+    state_dir = Path(state_dir_str)
+    attempt = _record_call(state_dir, index)
+    if wait_for_yielded is not None and attempt <= fail_times:
+        _wait_marker(state_dir / f"yielded_{wait_for_yielded}.mark")
+    if attempt <= fail_times:
+        if mode == "nvml":
+            raise RuntimeError("Can't initialize NVML")
+        if mode == "cuda_unavail":
+            raise RuntimeError("Found no CUDA-capable device")
+        if mode == "non_infra":
+            raise ValueError("bad fold input")
+        if mode == "exit":
+            os._exit(1)
+    shared = walkforward._spawned_shared() if walkforward._worker_shared is not walkforward._NO_SHARED else None
+    return (
+        index * 10,
+        os.getpid(),
+        shared,
+        os.environ.get("CUDA_VISIBLE_DEVICES"),
+        os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+    )
+
+
+

@@ -3314,7 +3314,12 @@ either is missing or when determinism is set to `warn_only`.
   CUDA call, refusing a mismatched pipe directory as `WorkerSetupError` and logging
   `worker <pid> gpu <id> uuid <uuid>` once to stderr when CUDA is available; leaving the env unset
   preserves single-visibility behaviour. `_map_spawned` also accepts an optional `shared` object
-  pickled once into the initializer and read by workers through `_spawned_shared()`. A spawned group that runs over `group_timeout` seconds
+  pickled once into the initializer and read by workers through `_spawned_shared()`. On
+  `BrokenProcessPool` or a worker error matching the CUDA/NVML-unavailable family, `_map_spawned`
+  probes CUDA in a fresh spawned process; if the probe succeeds, it logs one line to stderr,
+  rebuilds the pool at most once with the same initializer arguments (refilled GPU queue and same
+  `shared` payload), and resubmits only unyielded items in order (a second such failure or any
+  non-infra exception re-raises immediately). A spawned group that runs over `group_timeout` seconds
   (`GROUP_TIMEOUT_SECONDS`, 3600: a group is about 10 s on a GPU and 80 s on a CPU) stops the
   run with a `RuntimeError` naming the horizon, fold and arm, as does a dead pool. An error, a
   failing `on_result` or `inputs_for`, or closing the iterator cancels the queued groups and
