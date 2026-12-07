@@ -166,7 +166,15 @@ def _container_prefix(
     return prefix, image
 
 
-def docker_command(root: Path, port: int, *, detach: bool = True, dev_dir: Path | None = None) -> list[str]:
+def _remove_stale_container(container_name: str) -> None:
+    # Non-force `docker rm` drops an exited container of the same name without touching a live one.
+    subprocess.run(
+        ["docker", "rm", container_name],
+        check=False, capture_output=True, text=True, timeout=30,
+    )
+
+
+def docker_command(root: Path, port: int, *, detach: bool = False, dev_dir: Path | None = None) -> list[str]:
     if port < 1024 or port > 65535:
         raise NotebookError("port must be between 1024 and 65535")
     prefix, image = _container_prefix(
@@ -569,6 +577,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"timing written to outputs/{args.execute}/timing.json (exit {code})", flush=True)
             return code
         command = docker_command(args.root.expanduser().resolve(), args.port)
+        _remove_stale_container(f"abacus-jupyter-{args.port}")
         print(f"JupyterLab will listen on VM localhost:{args.port}; open an SSH tunnel from your laptop.", flush=True)
         return subprocess.run(command, check=False).returncode
     except (NotebookError, OSError, subprocess.TimeoutExpired) as error:

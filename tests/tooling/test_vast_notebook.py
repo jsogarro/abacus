@@ -480,20 +480,48 @@ class VastHardeningTests(unittest.TestCase):
     def test_container_launch_has_no_rm_fixed_name_detached_and_outputs_mount(self) -> None:
         with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
                 mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
-            commands = [
-                (MODULE.docker_command(self.root, 8888), "abacus-jupyter-8888"),
+            headless = [
                 (MODULE.execute_command(self.root, "run-1"), "abacus-run-run-1"),
                 (MODULE.detached_command(self.root, "abacus-v21"), "abacus-v21"),
             ]
-        for command, expected_name in commands:
+            jupyter = MODULE.docker_command(self.root, 8888)
+        for command, expected_name in headless:
             with self.subTest(name=expected_name):
-                image_idx = command.index("abacus-gpu:test")
-                opts = command[:image_idx]
+                opts = command[:command.index("abacus-gpu:test")]
                 self.assertNotIn("--rm", opts)
                 self.assertIn("--detach", opts)
                 self.assertEqual(opts[opts.index("--name") + 1], expected_name)
                 self.assertEqual(opts[opts.index("--gpus") + 1], "all")
                 self.assertIn(f"type=bind,source={self.root / 'outputs'},target=/outputs", opts)
+        j_opts = jupyter[:jupyter.index("abacus-gpu:test")]
+        self.assertNotIn("--rm", j_opts)
+        self.assertNotIn("--detach", j_opts)
+        self.assertEqual(j_opts[j_opts.index("--name") + 1], "abacus-jupyter-8888")
+        self.assertEqual(j_opts[j_opts.index("--gpus") + 1], "all")
+        self.assertIn(f"type=bind,source={self.root / 'outputs'},target=/outputs", j_opts)
+
+    def test_jupyter_cli_runs_attached_and_removes_stale_same_name_container_first(self) -> None:
+        results = [
+            self._inspect_ok(),
+            subprocess.CompletedProcess([], 1, "", "No such container"),  # first launch: nothing stale
+            subprocess.CompletedProcess([], 0, "", ""),  # first docker run
+            self._inspect_ok(),
+            subprocess.CompletedProcess([], 0, "abacus-jupyter-8888\n", ""),  # second launch: stale removed
+            subprocess.CompletedProcess([], 0, "", ""),  # second docker run
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results) as run, \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev), \
+                contextlib.redirect_stdout(__import__("io").StringIO()):
+            self.assertEqual(MODULE.main(["--root", str(self.root), "--port", "8888"]), 0)
+            self.assertEqual(MODULE.main(["--root", str(self.root), "--port", "8888"]), 0)
+        self.assertEqual(run.call_count, 6)
+        for offset in (0, 3):
+            self.assertEqual(run.call_args_list[offset + 1].args[0], ["docker", "rm", "abacus-jupyter-8888"])
+            launch_cmd = run.call_args_list[offset + 2].args[0]
+            opts = launch_cmd[:launch_cmd.index("abacus-gpu:test")]
+            self.assertNotIn("--detach", opts)
+            self.assertNotIn("--rm", opts)
+            self.assertEqual(opts[opts.index("--name") + 1], "abacus-jupyter-8888")
 
     def test_container_launch_passes_every_existing_nvidia_device_node(self) -> None:
         expected_nodes = [
