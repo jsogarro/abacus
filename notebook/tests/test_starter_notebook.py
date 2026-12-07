@@ -1537,7 +1537,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             self.run_bundle_cell(disagree)
 
     def test_the_power_bundle_cell_builds_every_graph_on_the_graph_workers(self):
-        calls, built, inside = [], [], [False]
+        calls, built, written, inside = [], [], [], [False]
 
         def recorder(fn, items, workers):
             calls.append((workers, list(items)))
@@ -1547,23 +1547,41 @@ class JointExecutionCellsTest(unittest.TestCase):
             finally:
                 inside[0] = False
 
-        def fake_build(pair, _definitions, *, floor):
-            self.assertTrue(inside[0], "build_power_graph must be called from inside parallel_map")
-            built.append((pair.horizon, pair.fold.fold_id, floor))
-            return SimpleNamespace(floor=floor, horizon=pair.horizon, fold_id=pair.fold.fold_id,
-                                   final_edges=[("a", "b")])
+        def fake_build(pair, _definitions):
+            self.assertTrue(
+                inside[0], "build_power_graphs_for_floors must be called from inside parallel_map",
+            )
+            built.append((pair.horizon, pair.fold.fold_id))
+            return tuple(
+                SimpleNamespace(
+                    floor=floor, horizon=pair.horizon, fold_id=pair.fold.fold_id,
+                    final_edges=[("a", "b")],
+                )
+                for floor in (15, 20, 30)
+            )
+
+        def fake_write(_inputs, records, *_args, **_kwargs):
+            written.extend((r.horizon, r.fold_id, r.floor) for r in records)
+            return "digest"
+
+        def forbid_single(*_args, **_kwargs):
+            raise AssertionError("power bundle must use build_power_graphs_for_floors")
 
         self.run_bundle_cell(
             {}, screen="power", graph_workers=7, parallel=recorder,
-            extra_patches={"abacus_core.tuning.power_screen.build_power_graph": fake_build},
+            extra_patches={
+                "abacus_core.tuning.power_screen.build_power_graphs_for_floors": fake_build,
+                "abacus_core.tuning.power_screen.build_power_graph": forbid_single,
+                "abacus_core.tuning.bundle.write_bundle": fake_write,
+            },
         )
 
         self.assertEqual(len(calls), 1)
         workers, items = calls[0]
         self.assertEqual(workers, 7)
-        self.assertEqual(items, [((h, i), f) for h in (1, 3) for i in range(2) for f in (15, 20, 30)])
-        self.assertEqual(len(built), 12)
-        self.assertEqual(built, [(h, i, f) for h in (1, 3) for i in range(2) for f in (15, 20, 30)])
+        self.assertEqual(items, [(h, i) for h in (1, 3) for i in range(2)])
+        self.assertEqual(built, [(h, i) for h in (1, 3) for i in range(2)])
+        self.assertEqual(written, [(h, i, f) for h in (1, 3) for i in range(2) for f in (15, 20, 30)])
 
     def test_the_power_test_branch_prebuilds_its_graphs_on_the_graph_workers(self):
         source = cell_source("t6a-exe-run")
