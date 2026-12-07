@@ -268,6 +268,30 @@ print(json.dumps(rows))
         for _pid, gpu_id, pipe_dir in rows:
             self.assertEqual(pipe_dir, f"/tmp/nvidia-mps-{gpu_id}")
 
+    def test_worker_gpus_round_robin_and_mps_pipe_across_gpu_counts_and_non_multiples(self) -> None:
+        cases = (
+            ("1_gpu_3_workers", "0", 3, ["0", "0", "0"]),
+            ("4_gpus_6_workers", "0,1,2,3", 6, ["0", "0", "1", "1", "2", "3"]),
+            ("8_gpus_10_workers", "0,1,2,3,4,5,6,7", 10, ["0", "0", "1", "1", "2", "3", "4", "5", "6", "7"]),
+        )
+        for label, gpus, workers, expected_ids in cases:
+            with self.subTest(case=label):
+                done = _run_pool_script(
+                    f"""
+import tempfile
+with tempfile.TemporaryDirectory() as barrier:
+    rows = list(walkforward._map_spawned(probe.gpu_env_barrier, [(barrier, {workers})] * {workers}, {workers}))
+print(json.dumps(rows))
+""",
+                    env={"ABACUS_WORKER_GPUS": gpus, "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},
+                )
+                self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+                rows = json.loads(done.stdout.strip().splitlines()[-1])
+                self.assertEqual(len({row[0] for row in rows}), workers)
+                self.assertEqual(sorted(row[1] for row in rows), expected_ids)
+                for _pid, gpu_id, pipe_dir in rows:
+                    self.assertEqual(pipe_dir, f"/tmp/nvidia-mps-{gpu_id}")
+
     def test_worker_gpus_without_mps_prefix_leaves_pipe_unset(self) -> None:
         done = _run_pool_script(
             """
