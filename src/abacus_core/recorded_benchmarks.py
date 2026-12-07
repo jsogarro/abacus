@@ -5,17 +5,30 @@ against the freeze, period and target it is meant to be scored under.
 """
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import numpy as np
 import pandas as pd
 
-from .model.artefacts import StoredFreeze, StoredPanel, read_benchmark_freeze, read_panel
+from .model.ar_skip import ANNUALISATION
+from .model.artefacts import (
+    StoredFreeze,
+    StoredPanel,
+    _canonical_csv,
+    read_benchmark_freeze,
+    read_panel,
+)
+from .timing import scoreable_validation_origins
 from .tuning.freeze import BenchmarkFreeze, FreezeViolation
 from .tuning.freeze_build import FreezeBuildError, benchmark_status_from_harness
+from .types import as_json_value
+
+if TYPE_CHECKING:
+    from .tuning.bundle import LoadedBundle
 
 _FRAME_COLUMNS = ["fold_id", "h", "origin", "target_value", "forecast"]
 _DIGEST_KEYS = ("panel_digest", "mask_digest", "target_digest", "mase_reference_digest", "freeze_digest",
@@ -358,6 +371,7 @@ def load_recorded_benchmarks(
     freeze_digest: str,
     periods: tuple[str, ...] = ("validation", "test"),
     target_digest: str | None = None,
+    target_digests: Mapping[str, str] | None = None,
     tuning_freeze: _TuningFreeze | None = None,
 ) -> RecordedBenchmarks:
     """Verify and combine ``root/panels/benchmarks-<period>`` for each period.
@@ -366,10 +380,26 @@ def load_recorded_benchmarks(
     name, and every test panel's, must be ``freeze_digest``. When ``tuning_freeze`` is supplied, the root's
     ``benchmarks/freeze.json`` is verified against ``freeze_digest`` and ``tuning_freeze.benchmarks`` before
     accepting any panel. Each period has its own targets, so ``target_digest`` pins the test period's (the last
-    requested period when test is not requested).
+    requested period when test is not requested), and ``target_digests`` pins named periods directly.
     """
     if not periods:
         raise RecordedBenchmarkError("periods must name at least one period")
+    if target_digest is not None and target_digests is not None:
+        raise RecordedBenchmarkError("pass either target_digest or target_digests, not both")
+    pinned_targets: dict[str, str] = {}
+    if target_digests is not None:
+        if not isinstance(target_digests, Mapping) or not target_digests:
+            raise RecordedBenchmarkError("target_digests must be a non-empty mapping of period to digest")
+        unknown_periods = sorted(set(target_digests) - set(periods))
+        if unknown_periods:
+            raise RecordedBenchmarkError(f"target_digests names period(s) not in periods: {unknown_periods}")
+        for period_name, digest in target_digests.items():
+            if not isinstance(digest, str) or not digest.strip():
+                raise RecordedBenchmarkError(f"target_digests[{period_name!r}] must be a non-empty string")
+            pinned_targets[period_name] = digest
+    elif target_digest is not None:
+        pinned = "test" if "test" in periods else periods[-1]
+        pinned_targets[pinned] = target_digest
     stored_freeze: StoredFreeze | None = None
     if tuning_freeze is not None:
         try:
@@ -381,7 +411,6 @@ def load_recorded_benchmarks(
                 f"{root}: freeze_digest is {stored_freeze.digest}, not the {freeze_digest} this run is frozen under"
             )
         check_benchmark_freeze_matches_tuning(stored_freeze.configs, tuning_freeze)
-    pinned = "test" if "test" in periods else periods[-1]
     panels: list[pd.DataFrame] = []
     digests: dict[str, dict[str, str | None]] = {}
     mase_references: dict[str, pd.DataFrame] = {}
@@ -394,7 +423,7 @@ def load_recorded_benchmarks(
                 stored.manifest,
                 period=period,
                 freeze_digest=freeze_digest,
-                target_digest=target_digest if period == pinned else None,
+                target_digest=pinned_targets.get(period),
             )
         except (OSError, ValueError, KeyError) as error:
             if isinstance(error, RecordedBenchmarkError):
@@ -407,3 +436,86 @@ def load_recorded_benchmarks(
         mase_references[period] = stored.mase_reference
     panel = pd.concat(panels, ignore_index=True)
     return RecordedBenchmarks(panel, digests, mase_references)
+
+
+class _FrozenBenchmarks(NamedTuple):
+    benchmarks: tuple[BenchmarkFreeze, ...]
+
+
+def validation_target_digest(bundle: LoadedBundle) -> str:
+    """Canonical SHA-256 ``target_digest`` of the bundle's PR-3.14-trimmed validation CPI targets.
+
+    Computed directly from ``bundle.inputs.levels`` and ``bundle.inputs.folds`` in the same
+    canonical CSV layout ``model.artefacts._panel_digests`` hashes, never read from recorded files.
+    """
+    inputs = bundle.inputs
+    cpi_levels = inputs.levels[inputs.cpi_node]
+    grid = inputs.levels.index
+    rows: list[tuple[int, pd.Timestamp, float]] = []
+    for horizon in sorted(inputs.folds):
+        windows = tuple(sorted(inputs.folds[horizon], key=lambda window: window.fold_id))
+        trim = scoreable_validation_origins(windows, horizon, label_bound=inputs.label_bound)
+        for position, origin in zip(trim.positions, trim.origins, strict=True):
+            if position < 0 or position + horizon >= len(cpi_levels):
+                raise RecordedBenchmarkError(
+                    f"h={horizon} position {position} has no t+h endpoint on the bundle grid"
+                )
+            origin_ts = pd.Timestamp(origin).normalize()
+            if grid[position] != pd.Period(origin_ts, freq="M"):
+                raise RecordedBenchmarkError(
+                    f"h={horizon} position {position} origin {origin_ts.date()} does not match grid {grid[position]}"
+                )
+            value = (ANNUALISATION / horizon) * (
+                float(cpi_levels.iloc[position + horizon]) - float(cpi_levels.iloc[position])
+            )
+            rows.append((int(horizon), origin_ts, value))
+    if not rows:
+        raise RecordedBenchmarkError("bundle holds no scoreable validation targets")
+    targets = pd.DataFrame(rows, columns=["h", "origin", "target_value"])
+    targets["h"] = targets["h"].astype("int64")
+    targets["origin"] = pd.to_datetime(targets["origin"])
+    targets["target_value"] = targets["target_value"].astype("float64")
+    targets = targets.drop_duplicates()
+    return hashlib.sha256(_canonical_csv(targets, ("h", "origin", "target_value"), ("h", "origin"))).hexdigest()
+
+
+def load_recorded_benchmark_freeze(
+    root: Path,
+    *,
+    target_digest: str,
+    freeze_digest: str | None = None,
+    periods: tuple[str, ...] = ("validation", "test"),
+) -> tuple[BenchmarkFreeze, ...]:
+    """Load and verify recorded benchmark freeze rows for replay, never refitting.
+
+    Verifies ``root/benchmarks/freeze.json`` and the recorded panels via ``load_recorded_benchmarks``,
+    pinning ``target_digest`` (computed from current data) on the validation period and the benchmark
+    freeze digest on the test period. Any mismatch raises ``RecordedBenchmarkError`` with no fallback.
+    """
+    bench_root = Path(root)
+    if not isinstance(target_digest, str) or not target_digest.strip():
+        raise RecordedBenchmarkError("target_digest must be a non-empty digest computed from current data")
+    if "validation" not in periods:
+        raise RecordedBenchmarkError("periods must include 'validation' to pin validation target_digest")
+    try:
+        stored_freeze = read_benchmark_freeze(bench_root)
+    except (OSError, ValueError) as error:
+        raise RecordedBenchmarkError(f"benchmark freeze at {bench_root} does not verify: {error}") from error
+    expected_freeze = stored_freeze.digest if freeze_digest is None else freeze_digest
+    if stored_freeze.digest != expected_freeze:
+        raise RecordedBenchmarkError(
+            f"{bench_root}: freeze_digest is {stored_freeze.digest}, not {expected_freeze}"
+        )
+    try:
+        raw_rows = benchmark_status_from_harness(stored_freeze.configs)
+        benchmarks = tuple(BenchmarkFreeze.from_dict(as_json_value(row)) for row in raw_rows)
+    except (FreezeBuildError, FreezeViolation, ValueError, TypeError, AttributeError) as error:
+        raise RecordedBenchmarkError(f"benchmark freeze at {bench_root} does not verify: {error}") from error
+    load_recorded_benchmarks(
+        bench_root,
+        freeze_digest=expected_freeze,
+        periods=periods,
+        target_digests={"validation": target_digest},
+        tuning_freeze=_FrozenBenchmarks(benchmarks),
+    )
+    return benchmarks
