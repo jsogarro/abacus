@@ -309,10 +309,21 @@ def _reuse_pass1(
     return tuple(reused)
 
 
+class _SharedProviderPlaceholder:
+    """Slot-1 marker in a spawned v2 job: the worker reads the provider from its shared state."""
+
+
+_SHARED_PROVIDER: Final = _SharedProviderPlaceholder()
+
+
 def _run_v2_job(job: tuple[object, ...]) -> object:
     """Top-level spawn target: one Pass 1 checkpoint fit or one Pass 2 fit."""
     kind = job[0]
     provider, device = job[1], job[2]
+    if isinstance(provider, _SharedProviderPlaceholder):
+        from ..model.walkforward import _spawned_shared
+
+        provider = _spawned_shared()
     if kind == "pilot":
         return _pilot_seconds(provider, job[3], device=device, pass1_epochs=job[4])  # type: ignore[arg-type]
     runner = ProviderStagedRunner(provider=provider, device=device)  # type: ignore[arg-type]
@@ -426,10 +437,23 @@ def _dispatch(
             (_run_v2_job(job) for job in jobs), label=progress, total=len(jobs),
         )
     device = "cuda" if any(job[2] == "cuda" for job in jobs) else "cpu"
+    shared_provider = (
+        jobs[0][1]
+        if jobs
+        and jobs[0][1] is not None
+        and not isinstance(jobs[0][1], _SharedProviderPlaceholder)
+        and all(job[1] is jobs[0][1] for job in jobs)
+        else None
+    )
     with cuda_determinism(device):
-        return _collect_with_progress(
-            _map_spawned(_run_v2_job, list(jobs), workers), label=progress, total=len(jobs),
-        )
+        if shared_provider is not None:
+            payload_jobs: list[tuple[object, ...]] = [
+                (job[0], _SHARED_PROVIDER, *job[2:]) for job in jobs
+            ]
+            results = _map_spawned(_run_v2_job, payload_jobs, workers, shared=shared_provider)
+        else:
+            results = _map_spawned(_run_v2_job, list(jobs), workers)
+        return _collect_with_progress(results, label=progress, total=len(jobs))
 
 
 def _run_v2_search(

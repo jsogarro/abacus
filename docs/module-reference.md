@@ -3308,7 +3308,13 @@ either is missing or when determinism is set to `warn_only`.
   worker when `__main__` is a script spawn would re-run in every worker
   (`python file.py`, as `verify-local.sh` runs the export); a kernel,
   `python -c` and `python -m pkg` (a package's `__main__`) are accepted; `python -m some_module`
-  is refused like a script. A spawned group that runs over `group_timeout` seconds
+  is refused like a script. When `ABACUS_WORKER_GPUS` (comma-separated GPU ids) is set,
+  spawned workers receive ids round-robin in the pool initializer and set `CUDA_VISIBLE_DEVICES`
+  (and `CUDA_MPS_PIPE_DIRECTORY=<prefix><id>` when `ABACUS_MPS_PIPE_PREFIX` is set) before any
+  CUDA call, refusing a mismatched pipe directory as `WorkerSetupError` and logging
+  `worker <pid> gpu <id> uuid <uuid>` once to stderr when CUDA is available; leaving the env unset
+  preserves single-visibility behaviour. `_map_spawned` also accepts an optional `shared` object
+  pickled once into the initializer and read by workers through `_spawned_shared()`. A spawned group that runs over `group_timeout` seconds
   (`GROUP_TIMEOUT_SECONDS`, 3600: a group is about 10 s on a GPU and 80 s on a CPU) stops the
   run with a `RuntimeError` naming the horizon, fold and arm, as does a dead pool. An error, a
   failing `on_result` or `inputs_for`, or closing the iterator cancels the queued groups and
@@ -5932,7 +5938,9 @@ on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
 
 CUDA pilots and search fits run in spawned workers, even with `workers=1`.
 The parent sets `cuda_determinism` before spawning so workers inherit the
-cuBLAS environment and torch flags. CPU development runs may run serially.
+cuBLAS environment and torch flags, and `_dispatch` ships a shared `DataProvider`
+once through `_map_spawned(..., shared=provider)` while job tuples carry a
+placeholder in slot 1. CPU development runs may run serially.
 `allow_unregistered_device=True` is sealed as `development_run`; rebuilding
 that selection with default options still produces a `test_only` freeze.
 V2 freezes require all expected Pass 1 checkpoint rows and Pass 2 setting
