@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -44,7 +45,7 @@ from abacus_core.tuning.job_records import (
 from abacus_core.tuning.power_launch import run_v21_validation
 from abacus_core.tuning.power_registry import POWER_SCREEN, SCREEN_POLICY
 from abacus_core.tuning.protocol import HORIZONS, VALIDATION_FOLD_IDS, Cell
-from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.providers import SyntheticProvider, canonical_provider
 from abacus_core.tuning.registry import (
     DF_FLOORS,
     HEAD_PROFILES,
@@ -439,7 +440,9 @@ class JobRecordPersistenceTests(unittest.TestCase):
         ])
         np.testing.assert_array_equal(cp_loaded.train_loss, cp_losses)
 
-    def test_second_write_to_existing_key_raises(self) -> None:
+    def test_second_write_to_existing_key_is_noop_when_verified_and_raises_on_mismatch_or_corrupt(
+        self,
+    ) -> None:
         job = _sample_fit_job()
         identity = job_identity(
             job, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
@@ -449,11 +452,39 @@ class JobRecordPersistenceTests(unittest.TestCase):
             self.record_dir, key, identity, _sample_record(pred=1.0), np.array([0.5], dtype=np.float64),
         )
         original_bytes = path.read_bytes()
-        with self.assertRaisesRegex(ContractViolation, "already exists"):
-            write_job_record(
-                self.record_dir, key, identity, _sample_record(pred=9.0), np.array([0.5], dtype=np.float64),
-            )
+
+        # Verified existing record with the same identity -> idempotent no-op, bytes unchanged.
+        again = write_job_record(
+            self.record_dir, key, identity, _sample_record(pred=9.0), np.array([0.5], dtype=np.float64),
+        )
+        self.assertEqual(again, path)
         self.assertEqual(path.read_bytes(), original_bytes)
+
+        # Existing file carrying a different valid identity -> raises ContractViolation.
+        other_job = _sample_fit_job(seed=1)
+        other_id = job_identity(
+            other_job, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
+        )
+        other_key = job_key(other_id)
+        other_path = write_job_record(
+            self.record_dir, other_key, other_id, _sample_record(seed=1), np.array([0.5], dtype=np.float64),
+        )
+        path.write_bytes(other_path.read_bytes())
+        mismatch_bytes = path.read_bytes()
+        with self.assertRaises(ContractViolation):
+            write_job_record(
+                self.record_dir, key, identity, _sample_record(pred=1.0), np.array([0.5], dtype=np.float64),
+            )
+        self.assertEqual(path.read_bytes(), mismatch_bytes)
+
+        # Existing corrupt/torn file -> raises CorruptJobRecordError and does not overwrite.
+        corrupt_bytes = b"\x80\x05corrupt-bytes"
+        path.write_bytes(corrupt_bytes)
+        with self.assertRaises(CorruptJobRecordError):
+            write_job_record(
+                self.record_dir, key, identity, _sample_record(pred=1.0), np.array([0.5], dtype=np.float64),
+            )
+        self.assertEqual(path.read_bytes(), corrupt_bytes)
 
     def test_torn_file_is_deleted_and_refitted(self) -> None:
         store = JobRecordStore(
@@ -939,12 +970,14 @@ class EndToEndValidationResumeTests(unittest.TestCase):
 
         full_binding = _v21_tiny_binding(full_root, provider, registry)
         resume_binding = _v21_tiny_binding(resume_root, provider, registry)
+        full_provider = canonical_provider(full_binding["bundle"].inputs)  # type: ignore[attr-defined]
+        resume_provider = canonical_provider(resume_binding["bundle"].inputs)  # type: ignore[attr-defined]
 
         # Pass 1 = 6 jobs, Pass 2 = 3 jobs, floor-cross = 2 floors × 3 seeds × 1 fold = 6 jobs -> 15 total.
         with mock.patch("abacus_core.tuning.power_launch.V2_MAX_EPOCHS", 20), \
                 mock.patch("abacus_core.tuning.power_launch.V2_EPOCH_CHECKPOINTS", (20,)):
             run_v21_validation(
-                provider, registry, workers=1, device="cpu",
+                full_provider, registry, workers=1, device="cpu",
                 record_dir=root / "v21-records-full",
                 **full_binding,
             )
@@ -961,7 +994,7 @@ class EndToEndValidationResumeTests(unittest.TestCase):
             with mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=crash_in_floor_cross):
                 with self.assertRaisesRegex(RuntimeError, "simulated kill in floor-cross"):
                     run_v21_validation(
-                        provider, registry, workers=1, device="cpu",
+                        resume_provider, registry, workers=1, device="cpu",
                         record_dir=record_dir,
                         **resume_binding,
                     )
@@ -977,7 +1010,7 @@ class EndToEndValidationResumeTests(unittest.TestCase):
 
             with mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=count_resume):
                 run_v21_validation(
-                    provider, registry, workers=1, device="cpu",
+                    resume_provider, registry, workers=1, device="cpu",
                     record_dir=record_dir,
                     **resume_binding,
                 )
@@ -994,6 +1027,32 @@ class EndToEndValidationResumeTests(unittest.TestCase):
         self.assertEqual(hb["done"], 6)
         self.assertEqual(hb["total"], 6)
         self.assertEqual(hb["cumulative_done"], 15)
+
+    def test_v21_refuses_record_dir_when_provider_is_not_bundles_canonical_provider(self) -> None:
+        provider = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        other_provider = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        registry = _tiny_registry()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        binding = _v21_tiny_binding(root, provider, registry)
+
+        for label, bad_provider in (
+            ("synthetic_provider", provider),
+            ("other_canonical_provider", canonical_provider(other_provider.canonical_inputs)),
+        ):
+            with self.subTest(provider=label):
+                with mock.patch(
+                    "abacus_core.tuning.power_launch._run_v2_search",
+                    side_effect=AssertionError("must not fit with mismatched provider"),
+                ):
+                    with self.assertRaisesRegex(ContractViolation, "canonical provider"):
+                        run_v21_validation(
+                            bad_provider, registry, workers=1, device="cpu",
+                            record_dir=root / f"records-{label}",
+                            **binding,
+                        )
+                self.assertFalse((root / f"records-{label}").exists())
 
     def test_foreign_code_digest_bundle_or_device_refits_without_reuse(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -1062,7 +1121,7 @@ sys.path[:0] = json.loads(sys.argv[1])
 spec = importlib.util.spec_from_file_location("v2_launch_tests", sys.argv[2])
 harness = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(harness)
-from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.providers import SyntheticProvider, canonical_provider
 from abacus_core.tuning.v2_launch import run_v2_validation
 provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
 registry = harness._tiny_registry()
@@ -1132,7 +1191,9 @@ class CliRecordDirTests(unittest.TestCase):
             "--record-dir", "/tmp/my-records",
         ]
 
-        with mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
+        clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
                 mock.patch("abacus_core.tuning.cli._load_mase", return_value=MASE), \
                 mock.patch("abacus_core.tuning.freeze.load_frozen", return_value=fake_v1), \
                 mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
@@ -1144,7 +1205,8 @@ class CliRecordDirTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(v2_run.call_args.kwargs["record_dir"], "/tmp/my-records")
 
-        with mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
                 mock.patch("abacus_core.tuning.cli._load_mase", return_value=MASE), \
                 mock.patch("abacus_core.tuning.freeze.load_frozen", return_value=fake_v1), \
                 mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
@@ -1156,6 +1218,78 @@ class CliRecordDirTests(unittest.TestCase):
                 rc = cli.main([*common_argv, "--screen", "power", "--seconds-per-fit", "1.0"])
         self.assertEqual(rc, 0)
         self.assertEqual(v21_run.call_args.kwargs["record_dir"], "/tmp/my-records")
+
+    def test_cli_threads_benchmark_root_flag_and_env_to_plain_v2_launcher(self) -> None:
+        fake_bundle = mock.Mock()
+        fake_v1 = mock.Mock(cells=())
+        fake_selection = mock.Mock(development_run=True)
+        sentinel_benchmarks = (mock.Mock(name="bench_row"),)
+        clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+        base_argv = [
+            "run-v2-validation",
+            "--inputs", "bundle",
+            "--v1-freeze", "v1.json",
+            "--expect", "expect.json",
+            "--mase-reference", "mase.json",
+            "--selection", "selection.json",
+            "--freeze-out", "freeze.json",
+            "--freeze-id", "v2",
+            "--device", "cpu",
+        ]
+
+        # 1. Explicit --benchmark-root flag reaches run_v2_validation(benchmarks=...).
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
+                mock.patch("abacus_core.recorded_benchmarks.validation_target_digest", return_value="d" * 64), \
+                mock.patch(
+                    "abacus_core.recorded_benchmarks.load_recorded_benchmark_freeze",
+                    return_value=sentinel_benchmarks,
+                ) as load_bench, \
+                mock.patch("abacus_core.tuning.cli._load_mase", return_value=MASE), \
+                mock.patch("abacus_core.tuning.freeze.load_frozen", return_value=fake_v1), \
+                mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
+                mock.patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="reg"), \
+                mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
+                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run:
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main([*base_argv, "--benchmark-root", "/tmp/bench-flag"])
+        self.assertEqual(rc, 0)
+        load_bench.assert_called_once_with(Path("/tmp/bench-flag"), target_digest="d" * 64)
+        self.assertEqual(v2_run.call_args.kwargs["benchmarks"], sentinel_benchmarks)
+
+        # 2. ABACUS_BENCH_ROOT env var reaches run_v2_validation(benchmarks=...).
+        with mock.patch.dict(os.environ, {**clean_env, "ABACUS_BENCH_ROOT": "/tmp/bench-env"}, clear=True), \
+                mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
+                mock.patch("abacus_core.recorded_benchmarks.validation_target_digest", return_value="e" * 64), \
+                mock.patch(
+                    "abacus_core.recorded_benchmarks.load_recorded_benchmark_freeze",
+                    return_value=sentinel_benchmarks,
+                ) as load_bench, \
+                mock.patch("abacus_core.tuning.cli._load_mase", return_value=MASE), \
+                mock.patch("abacus_core.tuning.freeze.load_frozen", return_value=fake_v1), \
+                mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
+                mock.patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="reg"), \
+                mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
+                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run:
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main(base_argv)
+        self.assertEqual(rc, 0)
+        load_bench.assert_called_once_with(Path("/tmp/bench-env"), target_digest="e" * 64)
+        self.assertEqual(v2_run.call_args.kwargs["benchmarks"], sentinel_benchmarks)
+
+        # 3. Neither flag nor env -> benchmarks=().
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
+                mock.patch("abacus_core.tuning.cli._load_mase", return_value=MASE), \
+                mock.patch("abacus_core.tuning.freeze.load_frozen", return_value=fake_v1), \
+                mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
+                mock.patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="reg"), \
+                mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
+                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run:
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main(base_argv)
+        self.assertEqual(rc, 0)
+        self.assertEqual(v2_run.call_args.kwargs["benchmarks"], ())
 
 
 if __name__ == "__main__":

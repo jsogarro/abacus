@@ -66,7 +66,7 @@ from .power_screen import (
     feasibility_mde,
 )
 from .protocol import HORIZONS, VALIDATION_FOLD_IDS, VALIDATION_SEEDS, Cell, scoring_membership
-from .providers import CanonicalInputs, DataProvider, canonical_provider
+from .providers import CanonicalInputs, DataProvider, RealDataProvider, canonical_provider
 from .runner import ProviderStagedRunner
 from .search import ResultRecord, _retain_baseline_plus_best
 from .selection import Evaluation, select_min_mse
@@ -794,6 +794,12 @@ def run_v21_validation(
     provider = _provider_for_power_validation(
         provider, loaded, allow_unregistered_device=allow_unregistered_device,
     )
+    if record_dir is not None and not (
+        isinstance(provider, RealDataProvider) and provider.inputs is loaded.inputs
+    ):
+        raise ContractViolation(
+            "record_dir requires the bundle's canonical provider so stored records match the bundle digest"
+        )
     if expected.variant is None or (expected.variant.network, expected.variant.screen) != ("v2", "power"):
         raise ContractViolation("v2.1 validation requires a power-screen v2 expected context")
     if expected.manifests is None or expected.manifests.code_digest != loaded.manifest.code_digest or (

@@ -13,7 +13,8 @@ On resume:
 - A torn, unreadable, or hash-mismatched file is deleted and refitted.
 - A file whose verified payload carries an embedded identity disagreeing with
   its filename or expected key raises :class:`ContractViolation`.
-- A second write to an existing key raises :class:`ContractViolation`.
+- A second write to an existing key is a no-op when the existing file verifies
+  with the same identity, and raises on a different identity or a corrupt file.
 
 Per-epoch training losses (``train_loss``) live only in these job files and
 never enter ``ResultRecord``, ``selection_fingerprint``, the selection, its
@@ -276,7 +277,10 @@ def write_job_record(
 ) -> Path:
     """Atomically write one immutable job record with embedded payload SHA-256.
 
-    Refuses a second write to an existing key. Uses temp file + fsync +
+    If ``<key>.pkl`` already exists and verifies with the same identity, returns
+    its path as a no-op without overwriting; otherwise raises
+    :class:`ContractViolation` (identity mismatch) or
+    :class:`CorruptJobRecordError` (corrupt/torn file). Uses temp file + fsync +
     ``os.replace`` + directory fsync from :mod:`abacus_core.model.artefacts`.
     """
     actual_key = job_key(identity)
@@ -290,7 +294,8 @@ def write_job_record(
     record_dir.mkdir(parents=True, exist_ok=True)
     target = record_dir / f"{key}.pkl"
     if target.exists() or target.is_symlink():
-        raise ContractViolation(f"job record {target} already exists; records are immutable")
+        read_job_record(target, expected_key=key, expected_identity=identity)
+        return target
 
     payload_bytes = pickle.dumps(
         {
