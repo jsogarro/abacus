@@ -1122,6 +1122,10 @@ def _validate_credit_gate_args(
     return True, Decimal(str(planned_hours)), boxes, Decimal(str(pilot))
 
 
+CREDIT_GATE_USABLE_FRACTION = Decimal("0.85")
+CREDIT_GATE_RESERVE_FRACTION = Decimal("0.15")
+
+
 def _check_credit_gate(
     offer: dict[str, Any],
     *,
@@ -1134,24 +1138,26 @@ def _check_credit_gate(
     credit = _parse_user_credit(_run_cli(binary, ["show", "user", "--raw"], runner=runner))
     hourly = Decimal(str(offer["dph_total"]))
     projected_spend = hourly * planned_hours * Decimal(planned_boxes) + pilot_usd
-    required_credit = Decimal("2") * projected_spend
-    passed = credit >= required_credit
+    usable_credit = credit * CREDIT_GATE_USABLE_FRACTION
+    reserve = credit * CREDIT_GATE_RESERVE_FRACTION
+    passed = projected_spend <= usable_credit
     status = "PASS" if passed else "FAIL"
     print(
         f"Credit gate {status}: credit=${credit:.2f}, projected_spend=${projected_spend:.2f}, "
-        f"required=${required_credit:.2f}",
+        f"reserve=${reserve:.2f} (15%), usable=${usable_credit:.2f}",
         file=sys.stderr,
     )
     if not passed:
         raise PlanError(
-            f"credit gate FAIL: account credit ${credit:.2f} is below 2x projected spend "
-            f"${projected_spend:.2f} (required ${required_credit:.2f}); no rental was attempted"
+            f"credit gate FAIL: projected spend ${projected_spend:.2f} exceeds 85% of account credit "
+            f"${credit:.2f} (usable ${usable_credit:.2f}, reserve ${reserve:.2f}); no rental was attempted"
         )
     return {
         "status": "PASS",
         "credit_usd": float(round(credit, 2)),
         "projected_spend_usd": float(round(projected_spend, 2)),
-        "required_credit_usd": float(round(required_credit, 2)),
+        "reserve_usd": float(round(reserve, 2)),
+        "usable_credit_usd": float(round(usable_credit, 2)),
     }
 
 
@@ -2424,7 +2430,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         commands.add_parser(name, parents=[common], allow_abbrev=False)
     create = commands.add_parser("create", parents=[common, polling, acknowledged], allow_abbrev=False)
     create.add_argument("--offer-id", type=_positive_id_argument, required=True)
-    create.add_argument("--check-credit", action="store_true", help="require Vast account credit >= 2x projected spend")
+    create.add_argument("--check-credit", action="store_true", help="require projected spend <= 85%% of Vast account credit (15%% reserve)")
     create.add_argument("--planned-hours", type=float, default=None, help="planned hours for the pre-launch credit gate")
     create.add_argument("--planned-boxes", type=int, default=None, help="number of boxes for the credit gate (default 1)")
     create.add_argument("--pilot-usd", type=float, default=None, help="pilot spend USD for the credit gate (default 0)")

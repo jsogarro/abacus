@@ -2163,33 +2163,57 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 self.assertIn("--planned-hours", err)
         self.assertEqual(cli.calls, [])
 
-    def test_credit_gate_refuses_below_2x_projected_spend_and_prints_fail(self) -> None:
-        # Offer $10/h * 4h * 2 boxes + $20 pilot = $100 projected -> requires >= $200 credit.
+    def test_credit_gate_refuses_above_85_percent_and_prints_fail_and_reserve(self) -> None:
+        # Offer $10/h * 4h * 2 boxes + $6 pilot = $86.00 projected = 0.86 * $100 credit -> FAIL (reserve $15.00).
         offer = valid_offer(id=912345, dph_total=10.0)
-        cli = FakeVastCli(offers=[offer], credit=199.99)
+        cli = FakeVastCli(offers=[offer], credit=100.00)
         with self.patch_cli(cli):
             code, out, err = self.run_cli(
                 "create", "--config", str(self.config_path),
                 "--offer-id", "912345", "--acknowledge-manual-runtime",
                 "--max-hourly-usd", "15", "--max-total-usd", "200",
-                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "20",
+                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "6",
             )
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
-        self.assertIn("199.99", err)
         self.assertIn("100.00", err)
+        self.assertIn("86.00", err)
+        self.assertIn("15.00", err)
+        self.assertIn("reserve", err.lower())
         self.assertIn("FAIL", err)
         self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli.calls))
         self.assertFalse(self.default_state.exists())
 
-    def test_credit_gate_passes_at_exact_2x_and_above_and_prints_pass(self) -> None:
+    def test_credit_gate_passes_at_exact_85_percent_and_prints_pass_and_reserve(self) -> None:
+        # Offer $10/h * 4h * 2 boxes + $5 pilot = $85.00 projected = 0.85 * $100 credit -> PASS (reserve $15.00).
         offer = valid_offer(id=912345, dph_total=10.0)
-        # Exact 2x: 10 * 4 * 2 + 20 = 100 -> credit=200.00 PASS.
+        cli = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "box-exact-85",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "5",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("100.00", err)
+        self.assertIn("85.00", err)
+        self.assertIn("15.00", err)
+        self.assertIn("reserve", err.lower())
+        self.assertIn("PASS", err)
+        payload = json.loads(out)
+        self.assertTrue(payload["created"])
+        self.assertEqual(payload["credit_gate"]["reserve_usd"], 15.0)
+
+    def test_credit_gate_passes_for_2x_case_within_85_percent_and_defaults(self) -> None:
+        offer = valid_offer(id=912345, dph_total=10.0)
+        # Old 2x case: 10 * 4 * 2 + 20 = $100 projected <= 0.85 * $200 ($170 usable, $30 reserve) -> PASS.
         cli = FakeVastCli(offers=[offer], credit=200.00)
         with self.patch_cli(cli):
             code, out, err = self.run_cli(
                 "create", "--config", str(self.config_path),
-                "--box", "box-exact",
+                "--box", "box-2x",
                 "--offer-id", "912345", "--acknowledge-manual-runtime",
                 "--max-hourly-usd", "15", "--max-total-usd", "200",
                 "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "20",
@@ -2197,10 +2221,11 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("200.00", err)
         self.assertIn("100.00", err)
+        self.assertIn("30.00", err)
         self.assertIn("PASS", err)
         self.assertTrue(json.loads(out)["created"])
 
-        # Above 2x with defaults (--planned-boxes 1, --pilot-usd 0): 10 * 5 * 1 + 0 = 50 -> credit=120 PASS.
+        # Defaults (--planned-boxes 1, --pilot-usd 0): 10 * 5 = $50 <= 0.85 * $120 ($102 usable, $18 reserve) -> PASS.
         cli2 = FakeVastCli(offers=[offer], credit=120.00)
         with self.patch_cli(cli2):
             code2, out2, err2 = self.run_cli(
@@ -2213,6 +2238,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(code2, 0, err2)
         self.assertIn("120.00", err2)
         self.assertIn("50.00", err2)
+        self.assertIn("18.00", err2)
         self.assertIn("PASS", err2)
         self.assertTrue(json.loads(out2)["created"])
 
