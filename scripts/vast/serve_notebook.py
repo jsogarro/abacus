@@ -4,16 +4,16 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 import math
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
 
 SOURCE_SHA = re.compile(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}")
 IMAGE_NAME = re.compile(r"abacus-gpu:[A-Za-z0-9._-]{1,128}")
@@ -59,15 +59,83 @@ def runtime_for(root: Path) -> tuple[Path, str, str]:
 
 NOTEBOOK = "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 FORWARDED_PREFIX = "ABACUS_6A_"
+FORWARDED_VARS = (
+    "ABACUS_BENCH_ROOT",
+    "ABACUS_PHASE3_BUNDLE",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+)
+DEFAULT_OMP_NUM_THREADS = "1"
+DEV_DIR = Path("/dev")
+NVIDIA_DEVICE = re.compile(r"^nvidia(?:\d+|ctl|-uvm|-uvm-tools|-modeset)$")
+CANARY_INTERVAL_SECONDS = 300
+SUBCOMMANDS = ("h4-proof", "canary", "mps-start", "mps-stop", "launch")
+
+
+def _validate_container_name(container_name: str) -> str:
+    if not CONTAINER_NAME.fullmatch(container_name):
+        raise NotebookError("container name must be 1-128 letters, digits, dots, underscores, or hyphens")
+    return container_name
+
+
+def _validate_gpu_count(gpu_count: int) -> int:
+    if isinstance(gpu_count, bool) or not isinstance(gpu_count, int) or gpu_count < 1:
+        raise NotebookError(f"gpu count must be a positive integer, not {gpu_count!r}")
+    return gpu_count
+
+
+def nvidia_devices(dev_dir: Path | None = None) -> list[str]:
+    """Return every existing /dev/nvidia* node to pass via --device alongside --gpus all."""
+    directory = DEV_DIR if dev_dir is None else dev_dir
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return []
+    matched = [
+        entry.name
+        for entry in entries
+        if NVIDIA_DEVICE.fullmatch(entry.name) and not entry.is_dir()
+    ]
+    matched.sort(key=lambda name: (0, int(name[6:])) if name[6:].isdigit() else (1, name))
+    return [f"/dev/{name}" for name in matched]
 
 
 def forwarded_settings() -> dict[str, str]:
-    """The notebook's ABACUS_6A_* run switches; nothing else reaches the container."""
-    return {k: v for k, v in sorted(os.environ.items()) if k.startswith(FORWARDED_PREFIX)}
+    """The notebook's ABACUS_6A_* run switches and approved runtime env vars; nothing else reaches the container."""
+    allowed = set(FORWARDED_VARS)
+    return {
+        k: v
+        for k, v in sorted(os.environ.items())
+        if k.startswith(FORWARDED_PREFIX) or (k in allowed and v != "")
+    }
 
 
-def _container_prefix(root: Path) -> tuple[list[str], str]:
+def _runtime_env_args(*, include_6a: bool = False) -> list[str]:
+    env: dict[str, str] = {}
+    for key in FORWARDED_VARS:
+        value = os.environ.get(key, "")
+        if value:
+            env[key] = value
+    env.setdefault("OMP_NUM_THREADS", DEFAULT_OMP_NUM_THREADS)
+    if include_6a:
+        for key, value in sorted(os.environ.items()):
+            if key.startswith(FORWARDED_PREFIX):
+                env[key] = value
+    return [arg for k, v in sorted(env.items()) for arg in ("--env", f"{k}={v}")]
+
+
+def _container_prefix(
+    root: Path,
+    *,
+    container_name: str,
+    detach: bool = True,
+    include_6a: bool = False,
+    dev_dir: Path | None = None,
+) -> tuple[list[str], str]:
+    _validate_container_name(container_name)
     source, image, expected_id = runtime_for(root)
     inspected = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", image],
@@ -78,10 +146,17 @@ def _container_prefix(root: Path) -> tuple[list[str], str]:
     # /work is a release export without .git, so the notebook cannot ask git for its commit.
     # source.name is a SHA already validated by runtime_for (SOURCE_SHA).
     commit_env = ["--env", f"ABACUS_CODE_COMMIT={source.name.lower()}"] if len(source.name) == 40 else []
+    detach_args = ["--detach"] if detach else []
+    # Explicit --device nodes survive a systemd daemon-reload cgroup device reset on cgroup v2.
+    device_args = [arg for path in nvidia_devices(dev_dir) for arg in ("--device", path)]
+    runtime_env = _runtime_env_args(include_6a=include_6a)
     prefix = [
-        "docker", "run", "--rm", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
-        "--gpus", "all", "--user", f"{os.getuid()}:{os.getgid()}", "--env", "HOME=/tmp",
-        "--env", "CUBLAS_WORKSPACE_CONFIG=:4096:8", "--env", "PYTORCH_NVML_BASED_CUDA_CHECK=1", *commit_env,
+        "docker", "run", *detach_args, "--name", container_name,
+        "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+        "--gpus", "all", *device_args,
+        "--user", f"{os.getuid()}:{os.getgid()}", "--env", "HOME=/tmp",
+        "--env", "CUBLAS_WORKSPACE_CONFIG=:4096:8", "--env", "PYTORCH_NVML_BASED_CUDA_CHECK=1",
+        *commit_env, *runtime_env,
         # HOME is /tmp, so a read-only root with a tmpfs /tmp is enough for Jupyter and the kernel.
         "--read-only", "--tmpfs", "/tmp",
         "--mount", f"type=bind,source={source},target=/work,readonly",
@@ -91,28 +166,178 @@ def _container_prefix(root: Path) -> tuple[list[str], str]:
     return prefix, image
 
 
-def docker_command(root: Path, port: int) -> list[str]:
+def docker_command(root: Path, port: int, *, detach: bool = True, dev_dir: Path | None = None) -> list[str]:
     if port < 1024 or port > 65535:
         raise NotebookError("port must be between 1024 and 65535")
-    prefix, image = _container_prefix(root)
+    prefix, image = _container_prefix(
+        root, container_name=f"abacus-jupyter-{port}", detach=detach, include_6a=False, dev_dir=dev_dir,
+    )
     return [
         *prefix, "--publish", f"127.0.0.1:{port}:8888", image, "python", "-m", "jupyterlab",
         "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.root_dir=/work",
     ]
 
 
-def execute_command(root: Path, run_name: str) -> list[str]:
+def execute_command(root: Path, run_name: str, *, detach: bool = True, dev_dir: Path | None = None) -> list[str]:
     if not RUN_NAME.fullmatch(run_name):
         raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
-    prefix, image = _container_prefix(root)
-    settings = [arg for k, v in forwarded_settings().items() for arg in ("--env", f"{k}={v}")]
+    prefix, image = _container_prefix(
+        root, container_name=f"abacus-run-{run_name}", detach=detach, include_6a=True, dev_dir=dev_dir,
+    )
     # The notebook reads only the staged source, so the headless run gets no network. Jupyter keeps
     # the default bridge: its port is published through it. The name lets a deadline `docker stop` it.
     return [
-        *prefix, "--network", "none", "--name", f"abacus-run-{run_name}", *settings,
+        *prefix, "--network", "none",
         image, "python", "scripts/vast/execute_notebook.py", NOTEBOOK,
         f"/outputs/{run_name}/{Path(NOTEBOOK).name}", f"/outputs/{run_name}/notebook.log",
     ]
+
+
+def detached_command(
+    root: Path,
+    container_name: str,
+    command: list[str] | None = None,
+    *,
+    network: str = "none",
+    dev_dir: Path | None = None,
+) -> list[str]:
+    """Build a detached, named, non---rm container command with explicit /dev/nvidia* mounts."""
+    prefix, image = _container_prefix(
+        root, container_name=container_name, detach=True, include_6a=True, dev_dir=dev_dir,
+    )
+    net_args = ["--network", network] if network else []
+    body = command if command else ["sleep", "infinity"]
+    return [*prefix, *net_args, image, *body]
+
+
+def h4_proof_commands(container_name: str, gpu_count: int) -> list[list[str]]:
+    """Commands that verify GPU access survives `systemctl daemon-reload` in a new container process."""
+    _validate_container_name(container_name)
+    _validate_gpu_count(gpu_count)
+    return [
+        ["systemctl", "daemon-reload"],
+        ["docker", "exec", container_name, "nvidia-smi", "-L"],
+        [
+            "docker", "exec", container_name, "python", "-c",
+            f"import torch; assert torch.cuda.is_available() and torch.cuda.device_count()=={gpu_count}",
+        ],
+    ]
+
+
+def run_h4_proof(container_name: str, gpu_count: int) -> int:
+    for cmd in h4_proof_commands(container_name, gpu_count):
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            print(f"h4-proof failed ({' '.join(cmd)}): {detail}", file=sys.stderr)
+            return result.returncode
+    return 0
+
+
+def canary_command(container_name: str) -> list[str]:
+    _validate_container_name(container_name)
+    return ["docker", "exec", container_name, "nvidia-smi", "-L"]
+
+
+def _utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def canary_probe(container_name: str, *, now: Callable[[], str] | None = None) -> tuple[int, str]:
+    timestamp = _utc_stamp() if now is None else now()
+    result = subprocess.run(canary_command(container_name), check=False, capture_output=True, text=True, timeout=30)
+    raw = result.stdout if result.returncode == 0 else (result.stderr or result.stdout)
+    summary = "; ".join(line.strip() for line in raw.splitlines() if line.strip())
+    status = "OK" if result.returncode == 0 else "FAIL"
+    line = f"{timestamp} {status} exit={result.returncode}" + (f" {summary}" if summary else "")
+    return result.returncode, line
+
+
+def run_canary(
+    container_name: str,
+    *,
+    interval_seconds: float = CANARY_INTERVAL_SECONDS,
+    log_path: Path | None = None,
+    max_iterations: int | None = None,
+    sleep: Callable[[float], object] = time.sleep,
+    now: Callable[[], str] | None = None,
+) -> int:
+    _validate_container_name(container_name)
+    if not (math.isfinite(interval_seconds) and interval_seconds > 0):
+        raise NotebookError(f"interval must be positive, not {interval_seconds!r}")
+    if max_iterations is not None and max_iterations < 1:
+        raise NotebookError(f"iterations must be positive, not {max_iterations!r}")
+    last_failure = 0
+    iteration = 0
+    while max_iterations is None or iteration < max_iterations:
+        code, line = canary_probe(container_name, now=now)
+        if code != 0:
+            last_failure = code
+        if log_path is not None:
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+        else:
+            print(line, flush=True)
+        iteration += 1
+        if max_iterations is None or iteration < max_iterations:
+            sleep(interval_seconds)
+    return last_failure
+
+
+def mps_start_commands(container_name: str, gpu_count: int, *, mps: bool = False) -> list[list[str]]:
+    """Per-GPU MPS daemon start commands inside `container_name`; empty unless `mps` is True."""
+    _validate_container_name(container_name)
+    _validate_gpu_count(gpu_count)
+    if not mps:
+        return []
+    commands: list[list[str]] = []
+    for i in range(gpu_count):
+        pipe_dir = f"/tmp/nvidia-mps-{i}"
+        log_dir = f"/tmp/nvidia-mps-log-{i}"
+        commands.append([
+            "docker", "exec",
+            "--env", f"CUDA_VISIBLE_DEVICES={i}",
+            "--env", f"CUDA_MPS_PIPE_DIRECTORY={pipe_dir}",
+            "--env", f"CUDA_MPS_LOG_DIRECTORY={log_dir}",
+            container_name,
+            "sh", "-c", f"mkdir -p {pipe_dir} {log_dir} && exec nvidia-cuda-mps-control -d",
+        ])
+    return commands
+
+
+def mps_stop_commands(container_name: str, gpu_count: int) -> list[list[str]]:
+    """Send `quit` to each per-GPU MPS control daemon inside `container_name`."""
+    _validate_container_name(container_name)
+    _validate_gpu_count(gpu_count)
+    commands: list[list[str]] = []
+    for i in range(gpu_count):
+        commands.append([
+            "docker", "exec",
+            "--env", f"CUDA_VISIBLE_DEVICES={i}",
+            "--env", f"CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-{i}",
+            "--env", f"CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-mps-log-{i}",
+            container_name,
+            "sh", "-c", "printf 'quit\\n' | nvidia-cuda-mps-control",
+        ])
+    return commands
+
+
+def mps_start(container_name: str, gpu_count: int, *, mps: bool = False) -> int:
+    for cmd in mps_start_commands(container_name, gpu_count, mps=mps):
+        result = subprocess.run(cmd, check=False, timeout=30)
+        if result.returncode != 0:
+            return result.returncode
+    return 0
+
+
+def mps_stop(container_name: str, gpu_count: int) -> int:
+    last_failure = 0
+    for cmd in mps_stop_commands(container_name, gpu_count):
+        result = subprocess.run(cmd, check=False, timeout=30)
+        if result.returncode != 0:
+            last_failure = result.returncode
+    return last_failure
 
 
 SAMPLER_COMMAND = [
@@ -167,7 +392,7 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic, max_ho
     run_dir = root / "outputs" / run_name
     if run_dir.exists():
         raise NotebookError(f"run directory already exists: {run_dir}")
-    command = execute_command(root, run_name)
+    command = execute_command(root, run_name, detach=False)
     source = runtime_for(root)
     gpus = subprocess.run(
         ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -203,7 +428,7 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic, max_ho
                         timeout=None if max_hours is None else max_hours * 3600,
                     ).returncode
                 except subprocess.TimeoutExpired:
-                    # Killing the docker client leaves the --rm container running, so stop it by name.
+                    # Killing the docker client leaves the container running, so stop it by name.
                     timed_out, exit_code = True, TIMEOUT_EXIT_CODE
                     try:
                         stop_failed = subprocess.run(
@@ -256,7 +481,69 @@ def positive_hours(value: str) -> float:
     return hours
 
 
-def main() -> int:
+def _run_subcommand(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_h4 = sub.add_parser("h4-proof", help="run systemctl daemon-reload and verify GPU access in a new container process")
+    p_h4.add_argument("--container", required=True)
+    p_h4.add_argument("--gpus", type=int, required=True)
+
+    p_canary = sub.add_parser("canary", help="run nvidia-smi -L in the container every 5 minutes")
+    p_canary.add_argument("--container", required=True)
+    p_canary.add_argument("--interval", type=float, default=CANARY_INTERVAL_SECONDS)
+    p_canary.add_argument("--log", type=Path, default=None)
+    p_canary.add_argument("--iterations", type=int, default=None)
+
+    p_mps_start = sub.add_parser("mps-start", help="start one MPS daemon per GPU inside the container (off unless --mps)")
+    p_mps_start.add_argument("gpus", type=int)
+    p_mps_start.add_argument("--container", required=True)
+    p_mps_start.add_argument("--mps", action="store_true", default=False)
+
+    p_mps_stop = sub.add_parser("mps-stop", help="send quit to each per-GPU MPS daemon inside the container")
+    p_mps_stop.add_argument("gpus", type=int)
+    p_mps_stop.add_argument("--container", required=True)
+
+    p_launch = sub.add_parser("launch", help="start a detached, named, hardened container without --rm")
+    p_launch.add_argument("--root", type=Path, default=Path.home() / "abacus")
+    p_launch.add_argument("--name", required=True)
+    p_launch.add_argument("--mps", action="store_true", default=False)
+    p_launch.add_argument("--gpus", type=int, default=None)
+    p_launch.add_argument("command", nargs=argparse.REMAINDER)
+
+    args = parser.parse_args(argv)
+    if args.subcommand == "h4-proof":
+        return run_h4_proof(args.container, args.gpus)
+    if args.subcommand == "canary":
+        return run_canary(
+            args.container, interval_seconds=args.interval, log_path=args.log, max_iterations=args.iterations,
+        )
+    if args.subcommand == "mps-start":
+        return mps_start(args.container, args.gpus, mps=args.mps)
+    if args.subcommand == "mps-stop":
+        return mps_stop(args.container, args.gpus)
+    body = args.command[1:] if args.command and args.command[0] == "--" else args.command
+    if args.mps:
+        if args.gpus is None:
+            raise NotebookError("--mps requires --gpus N")
+        _validate_gpu_count(args.gpus)
+    cmd = detached_command(args.root.expanduser().resolve(), args.name, body or None)
+    code = subprocess.run(cmd, check=False).returncode
+    if code != 0:
+        return code
+    if args.mps:
+        return mps_start(args.name, args.gpus, mps=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if raw_argv and raw_argv[0] in SUBCOMMANDS:
+        try:
+            return _run_subcommand(raw_argv)
+        except (NotebookError, OSError, subprocess.TimeoutExpired) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.home() / "abacus")
     parser.add_argument("--port", type=int, default=8888)
@@ -271,7 +558,7 @@ def main() -> int:
              "staged config's rental.max_runtime_hours); set it to the runtime you have left, because "
              "nothing else ends a hung run. JupyterLab has no limit",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(raw_argv)
     try:
         if args.execute:
             max_hours = args.max_hours or configured_max_hours()

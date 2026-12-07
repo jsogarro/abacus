@@ -26,15 +26,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import math
+import os
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-import sys
 from typing import TYPE_CHECKING
 
 from .protocol import SearchPlan, compute_fit_count, plan_readiness
 
 if TYPE_CHECKING:
-    from .freeze import ExpectedContext, FreezeVariant, MaseReference
+    from .bundle import LoadedBundle
+    from .freeze import BenchmarkFreeze, ExpectedContext, FreezeVariant, MaseReference
 
 __all__: tuple[str, ...] = ("main", "build_parser")
 
@@ -228,6 +230,21 @@ def build_parser() -> argparse.ArgumentParser:
             "allow a development run that is not the registered CUDA search; "
             "the selection is sealed as a development run"
         ),
+    )
+    v2_validation.add_argument(
+        "--benchmark-root",
+        metavar="PATH",
+        default=None,
+        help=(
+            "recorded benchmark root whose verified freeze rows are carried into the freeze "
+            "(default: ABACUS_BENCH_ROOT if set, else none)"
+        ),
+    )
+    v2_validation.add_argument(
+        "--record-dir",
+        metavar="PATH",
+        default=None,
+        help="optional directory for durable per-job records, resume, and parent heartbeat",
     )
     freeze = commands.add_parser(
         "freeze",
@@ -866,6 +883,31 @@ def _run_v11_validation_command(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_benchmark_root(raw: str | None) -> Path | None:
+    if raw is not None:
+        if not raw.strip():
+            raise ValueError("--benchmark-root must be a non-empty path")
+        return Path(raw)
+    env = os.environ.get("ABACUS_BENCH_ROOT")
+    if env is None:
+        return None
+    if not env.strip():
+        raise ValueError("ABACUS_BENCH_ROOT is set but empty")
+    return Path(env)
+
+
+def _benchmarks_for_validation(raw_root: str | None, bundle: LoadedBundle) -> tuple[BenchmarkFreeze, ...]:
+    bench_root = _resolve_benchmark_root(raw_root)
+    if bench_root is None:
+        return ()
+    from ..recorded_benchmarks import load_recorded_benchmark_freeze, validation_target_digest
+
+    return load_recorded_benchmark_freeze(
+        bench_root,
+        target_digest=validation_target_digest(bundle),
+    )
+
+
 def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
     """v2.1: the v2 search on the power screen. Writes the selection and the freeze."""
     from ..experiment_contracts import ContractViolation
@@ -885,6 +927,7 @@ def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
         print(f"FAIL: the input bundle is unusable: {error}")
         return 1
     try:
+        benchmarks = _benchmarks_for_validation(arguments.benchmark_root, bundle)
         mase = _load_mase(arguments.mase_reference)
         v1 = load_frozen(arguments.v1_freeze)
         settings = cell_settings_from_v1_cells(v1.cells)
@@ -915,7 +958,9 @@ def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
             expected=expected,
             mase_reference=mase,
             bundle=bundle,
+            benchmarks=benchmarks,
             allow_unregistered_device=arguments.allow_unregistered_device,
+            record_dir=arguments.record_dir,
         )
     except (
         ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,
@@ -953,6 +998,7 @@ def _run_v2_validation_command(arguments: argparse.Namespace) -> int:
         print(f"FAIL: the input bundle is unusable: {error}")
         return 1
     try:
+        benchmarks = _benchmarks_for_validation(arguments.benchmark_root, bundle)
         mase = _load_mase(arguments.mase_reference)
         v1 = load_frozen(arguments.v1_freeze)
         registry = build_v2_registry(cell_settings_from_v1_cells(v1.cells))
@@ -975,7 +1021,9 @@ def _run_v2_validation_command(arguments: argparse.Namespace) -> int:
             mase_reference=mase,
             workers=arguments.workers,
             device=arguments.device,
+            benchmarks=benchmarks,
             allow_unregistered_device=arguments.allow_unregistered_device,
+            record_dir=arguments.record_dir,
         )
     except (
         ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,

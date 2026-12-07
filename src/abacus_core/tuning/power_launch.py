@@ -10,22 +10,23 @@ does not call them on real folds.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, cast
 
 import pandas as pd
 
 from ..experiment_contracts import ContractViolation, ExperimentRun
-from ..timing import FoldWindow
 from ..model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS
 from ..model.run_specs import RunSpec, budget_hours
-from ..model.walkforward import FitResult as WalkFit, FoldInputs, RunKey, batches_for_shared_inputs
+from ..model.walkforward import FitResult as WalkFit
+from ..model.walkforward import FoldInputs, RunKey, batches_for_shared_inputs
+from ..timing import FoldWindow
 from .bundle import LoadedBundle, code_digest, fold_graph_from_record, load_bundle, write_bundle
 from .candidate_ids import profile_lambda
 from .freeze import (
@@ -39,9 +40,14 @@ from .freeze import (
     write_freeze,
 )
 from .freeze_build import (
-    SELECTION_SEAL_FIELD, build_freeze, selection_receipt_path, selection_seal, write_selection_receipt,
+    SELECTION_SEAL_FIELD,
+    build_freeze,
+    selection_receipt_path,
+    selection_seal,
+    write_selection_receipt,
 )
 from .graph import GraphRecord
+from .job_records import JobRecordStore, device_class_string
 from .power_registry import (
     POWER_SCREEN,
     SCREEN_POLICY,
@@ -71,7 +77,13 @@ from .v2_launch import (
     _run_v2_search,
     evaluations_from_records,
 )
-from .v2_registry import V2Registry, decode_pass1_id, decode_pass2_id, profile_from_pass2, v2_search_plan
+from .v2_registry import (
+    V2Registry,
+    decode_pass1_id,
+    decode_pass2_id,
+    profile_from_pass2,
+    v2_search_plan,
+)
 
 __all__ = (
     "V11Selection",
@@ -765,6 +777,7 @@ def run_v21_validation(
     benchmarks: Sequence[BenchmarkFreeze] = (),
     allow_unregistered_device: bool = False,
     started_at_utc: str | None = None,
+    record_dir: str | Path | None = None,
 ) -> V21Selection:
     """Pass 1 + Pass 2 at floor 30, then two new floor rows at the Pass 2 winner.
 
@@ -830,14 +843,35 @@ def run_v21_validation(
         f"pass2_fits={int(budget['pass2_fits'])} floor_cross_fits={int(budget['floor_cross_fits'])} "
         f"hours={budget['hours']:.6g} workers={int(budget['workers'])}"
     )
-    v2 = _run_v2_search(
-        provider, registry, workers=workers, device=device,
-        plan_digest=plan_digest or expected.plan_digest,
-        registry_digest=registry_digest or expected.registry_digest,
-        pass1_epochs=V2_MAX_EPOCHS, checkpoints=V2_EPOCH_CHECKPOINTS,
-        seconds_per_fit=seconds_per_fit,
-        allow_unregistered_device=allow_unregistered_device,
+    store = (
+        None
+        if record_dir is None
+        else JobRecordStore(
+            record_dir,
+            bundle_digest=loaded.manifest.content_digest,
+            code_digest=loaded.manifest.code_digest,
+            device_class=device_class_string(device),
+        )
     )
+    if store is None:
+        v2 = _run_v2_search(
+            provider, registry, workers=workers, device=device,
+            plan_digest=plan_digest or expected.plan_digest,
+            registry_digest=registry_digest or expected.registry_digest,
+            pass1_epochs=V2_MAX_EPOCHS, checkpoints=V2_EPOCH_CHECKPOINTS,
+            seconds_per_fit=seconds_per_fit,
+            allow_unregistered_device=allow_unregistered_device,
+        )
+    else:
+        v2 = _run_v2_search(
+            provider, registry, workers=workers, device=device,
+            plan_digest=plan_digest or expected.plan_digest,
+            registry_digest=registry_digest or expected.registry_digest,
+            pass1_epochs=V2_MAX_EPOCHS, checkpoints=V2_EPOCH_CHECKPOINTS,
+            seconds_per_fit=seconds_per_fit,
+            allow_unregistered_device=allow_unregistered_device,
+            record_store=store,
+        )
     runner = ProviderStagedRunner(provider=provider, device=device)
     floor_cross: dict[tuple[int, str], tuple[ResultRecord, ...]] = {}
     winners: dict[tuple[int, str], str] = {}
@@ -860,9 +894,15 @@ def run_v21_validation(
                         "fit", provider, device, cell, config_id, seed, fold_id,
                         head, neural, lam, floor,
                     ))
-        collected = [result for result in _dispatch(
-            jobs, workers=workers, progress=f"v2.1 floor-cross h={horizon} {case}",
-        )]
+        dispatched = (
+            _dispatch(jobs, workers=workers, progress=f"v2.1 floor-cross h={horizon} {case}")
+            if store is None
+            else _dispatch(
+                jobs, workers=workers, progress=f"v2.1 floor-cross h={horizon} {case}",
+                record_store=store,
+            )
+        )
+        collected = [result for result in dispatched]
         records = tuple(_sorted_records(collected))  # type: ignore[arg-type]
         floor_cross[(horizon, case)] = records
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}

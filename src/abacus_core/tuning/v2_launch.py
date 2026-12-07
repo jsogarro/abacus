@@ -12,29 +12,42 @@ Arm 4 and Arm 5 graphs are built in that cell. Importing this module fits nothin
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
-from pathlib import Path
 import time
-from typing import TYPE_CHECKING, Final
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 import pandas as pd
 
 from ..experiment_contracts import ContractViolation, ExperimentRun
 from ..model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS, HeadSpec, NeuralSpec
 from ..model.run_specs import budget_hours
-from ..model.walkforward import EnsembleForecast, FitResult as WalkFit, FoldInputs, RunKey
+from ..model.walkforward import EnsembleForecast, FoldInputs, RunKey
+from ..model.walkforward import FitResult as WalkFit
 from ..timing import FoldWindow
-from .protocol import VALIDATION_FOLD_IDS, VALIDATION_SEEDS, Cell, all_cells, scoring_fold_masks, scoring_membership
+from .job_records import JobRecordStore, device_class_string, job_key
+from .protocol import (
+    VALIDATION_FOLD_IDS,
+    VALIDATION_SEEDS,
+    Cell,
+    all_cells,
+    scoring_fold_masks,
+    scoring_membership,
+)
 from .providers import DataProvider, canonical_provider
 from .runner import ProviderStagedRunner
 from .search import LabelReference, ResultRecord, _evaluate
 from .selection import Evaluation, select_min_mse
+
 if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+
     from ..model.run_specs import RunSpec
     from .freeze import ExpectedContext, FreezeRecord
 
@@ -325,20 +338,72 @@ def _run_v2_job(job: tuple[object, ...]) -> object:
 
         provider = _spawned_shared()
     if kind == "pilot":
-        return _pilot_seconds(provider, job[3], device=device, pass1_epochs=job[4])  # type: ignore[arg-type]
-    runner = ProviderStagedRunner(provider=provider, device=device)  # type: ignore[arg-type]
+        return _pilot_seconds(
+            cast(DataProvider, provider),
+            cast(V2Registry, job[3]),
+            device=cast(str, device),
+            pass1_epochs=cast(int, job[4]),
+        )
+    runner = ProviderStagedRunner(provider=cast(DataProvider, provider), device=cast(str, device))
     if kind == "checkpoints":
         _, _, _, cell, base_id, seed, fold_id, head, neural, lam, floor, checkpoints = job
         return runner.run_checkpoints(
-            cell, base_id, seed, (fold_id,),  # type: ignore[arg-type]
-            head=head, neural=neural, lam=lam, floor=floor,  # type: ignore[arg-type]
-            checkpoints=checkpoints,  # type: ignore[arg-type]
+            cast(Cell, cell),
+            cast(str, base_id),
+            cast(int, seed),
+            (cast(int, fold_id),),
+            head=cast(HeadSpec, head),
+            neural=cast(NeuralSpec, neural),
+            lam=cast(float, lam),
+            floor=cast(int, floor),
+            checkpoints=cast(tuple[int, ...], checkpoints),
         )
     _, _, _, cell, config_id, seed, fold_id, head, neural, lam, floor = job
     return runner.run_spec(
-        cell, config_id, seed, (fold_id,),  # type: ignore[arg-type]
-        head=head, neural=neural, lam=lam, floor=floor,  # type: ignore[arg-type]
+        cast(Cell, cell),
+        cast(str, config_id),
+        cast(int, seed),
+        (cast(int, fold_id),),
+        head=cast(HeadSpec, head),
+        neural=cast(NeuralSpec, neural),
+        lam=cast(float, lam),
+        floor=cast(int, floor),
     )
+
+
+def _run_v2_job_with_losses(job: tuple[object, ...]) -> tuple[object, NDArray[np.float64]]:
+    """Top-level spawn target returning ``(result, train_loss)`` for durable job records."""
+    kind = job[0]
+    provider, device = job[1], job[2]
+    runner = ProviderStagedRunner(provider=cast(DataProvider, provider), device=cast(str, device))
+    if kind == "checkpoints":
+        _, _, _, cell, base_id, seed, fold_id, head, neural, lam, floor, checkpoints = job
+        return runner.run_checkpoints(
+            cast(Cell, cell),
+            cast(str, base_id),
+            cast(int, seed),
+            (cast(int, fold_id),),
+            head=cast(HeadSpec, head),
+            neural=cast(NeuralSpec, neural),
+            lam=cast(float, lam),
+            floor=cast(int, floor),
+            checkpoints=cast(tuple[int, ...], checkpoints),
+            with_losses=True,
+        )
+    if kind == "fit":
+        _, _, _, cell, config_id, seed, fold_id, head, neural, lam, floor = job
+        return runner.run_spec(
+            cast(Cell, cell),
+            cast(str, config_id),
+            cast(int, seed),
+            (cast(int, fold_id),),
+            head=cast(HeadSpec, head),
+            neural=cast(NeuralSpec, neural),
+            lam=cast(float, lam),
+            floor=cast(int, floor),
+            with_losses=True,
+        )
+    raise ContractViolation(f"unsupported recorded v2 job kind {kind!r}")
 
 
 def _utc_now() -> str:
@@ -421,39 +486,128 @@ def _collect_with_progress(
     return collected
 
 
+def _collect_recorded(
+    results: list[object],
+    pending_indices: Sequence[int],
+    pending_meta: Sequence[tuple[str, dict[str, object]]],
+    outcomes: Iterable[tuple[object, NDArray[np.float64]]],
+    *,
+    record_store: JobRecordStore,
+    progress: str | None,
+    label: str,
+    done: int,
+    total: int,
+) -> int:
+    for idx, (key, identity), (job_result, train_loss) in zip(
+        pending_indices, pending_meta, outcomes, strict=True,
+    ):
+        record_store.save(key, identity, job_result, train_loss)
+        results[idx] = job_result
+        done += 1
+        if progress is not None:
+            _report_fit_progress(progress, done, total)
+        record_store.heartbeat.job_done(cell=label, done=done, total=total)
+    return done
+
+
 def _dispatch(
     jobs: Sequence[tuple[object, ...]],
     *,
     workers: int,
     progress: str | None = None,
+    record_store: JobRecordStore | None = None,
 ) -> list[object]:
     from ..model.device import cuda_determinism
     from ..model.walkforward import _map_spawned
 
-    if progress is not None:
-        print(f"{progress}: starting {len(jobs)} fits", flush=True)
-    if workers == 1 and all(job[2] == "cpu" for job in jobs):
-        return _collect_with_progress(
-            (_run_v2_job(job) for job in jobs), label=progress, total=len(jobs),
+    if record_store is None or (jobs and all(job[0] == "pilot" for job in jobs)):
+        if progress is not None:
+            print(f"{progress}: starting {len(jobs)} fits", flush=True)
+        if workers == 1 and all(job[2] == "cpu" for job in jobs):
+            return _collect_with_progress(
+                (_run_v2_job(job) for job in jobs), label=progress, total=len(jobs),
+            )
+        device = "cuda" if any(job[2] == "cuda" for job in jobs) else "cpu"
+        shared_provider = (
+            jobs[0][1]
+            if jobs
+            and jobs[0][1] is not None
+            and not isinstance(jobs[0][1], _SharedProviderPlaceholder)
+            and all(job[1] is jobs[0][1] for job in jobs)
+            else None
         )
-    device = "cuda" if any(job[2] == "cuda" for job in jobs) else "cpu"
-    shared_provider = (
-        jobs[0][1]
-        if jobs
-        and jobs[0][1] is not None
-        and not isinstance(jobs[0][1], _SharedProviderPlaceholder)
-        and all(job[1] is jobs[0][1] for job in jobs)
-        else None
-    )
-    with cuda_determinism(device):
-        if shared_provider is not None:
-            payload_jobs: list[tuple[object, ...]] = [
-                (job[0], _SHARED_PROVIDER, *job[2:]) for job in jobs
-            ]
-            results = _map_spawned(_run_v2_job, payload_jobs, workers, shared=shared_provider)
+        with cuda_determinism(device):
+            if shared_provider is not None:
+                payload_jobs: list[tuple[object, ...]] = [
+                    (job[0], _SHARED_PROVIDER, *job[2:]) for job in jobs
+                ]
+                mapped = _map_spawned(_run_v2_job, payload_jobs, workers, shared=shared_provider)
+            else:
+                mapped = _map_spawned(_run_v2_job, list(jobs), workers)
+            return _collect_with_progress(mapped, label=progress, total=len(jobs))
+
+    total = len(jobs)
+    label = progress or ""
+    results: list[object] = [None] * total
+    pending_indices: list[int] = []
+    pending_jobs: list[tuple[object, ...]] = []
+    pending_meta: list[tuple[str, dict[str, object]]] = []
+    cached_count = 0
+
+    for idx, job in enumerate(jobs):
+        identity = record_store.identity_for(job)
+        key = job_key(identity)
+        loaded = record_store.load_or_prune(key, identity)
+        if loaded is not None:
+            results[idx] = loaded.result
+            cached_count += 1
         else:
-            results = _map_spawned(_run_v2_job, list(jobs), workers)
-        return _collect_with_progress(results, label=progress, total=len(jobs))
+            pending_indices.append(idx)
+            pending_jobs.append(job)
+            pending_meta.append((key, identity))
+
+    if progress is not None:
+        if cached_count:
+            print(
+                f"{progress}: starting {len(pending_jobs)} fits ({cached_count}/{total} resumed)",
+                flush=True,
+            )
+        else:
+            print(f"{progress}: starting {total} fits", flush=True)
+
+    record_store.heartbeat.cell_start(cell=label, done=cached_count, total=total)
+    done = cached_count
+
+    if pending_jobs:
+        if workers == 1 and all(job[2] == "cpu" for job in pending_jobs):
+            done = _collect_recorded(
+                results,
+                pending_indices,
+                pending_meta,
+                (_run_v2_job_with_losses(job) for job in pending_jobs),
+                record_store=record_store,
+                progress=progress,
+                label=label,
+                done=done,
+                total=total,
+            )
+        else:
+            device = "cuda" if any(job[2] == "cuda" for job in pending_jobs) else "cpu"
+            with cuda_determinism(device):
+                done = _collect_recorded(
+                    results,
+                    pending_indices,
+                    pending_meta,
+                    _map_spawned(_run_v2_job_with_losses, pending_jobs, workers),
+                    record_store=record_store,
+                    progress=progress,
+                    label=label,
+                    done=done,
+                    total=total,
+                )
+
+    record_store.heartbeat.cell_end(cell=label, done=done, total=total)
+    return results
 
 
 def _run_v2_search(
@@ -468,6 +622,7 @@ def _run_v2_search(
     checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
     seconds_per_fit: float | None = None,
     allow_unregistered_device: bool = False,
+    record_store: JobRecordStore | None = None,
 ) -> V2Selection:
     """Fit Pass 1 and Pass 2 and return the selection. Writes nothing.
 
@@ -526,7 +681,12 @@ def _run_v2_search(
                         head, neural, 0.0, floor, checkpoints,
                     ))
         collected: list[ResultRecord] = []
-        for result in _dispatch(jobs, workers=workers, progress=f"Pass 1 h={horizon}"):
+        pass1_results = (
+            _dispatch(jobs, workers=workers, progress=f"Pass 1 h={horizon}")
+            if record_store is None
+            else _dispatch(jobs, workers=workers, progress=f"Pass 1 h={horizon}", record_store=record_store)
+        )
+        for result in pass1_results:
             collected.extend(result)  # type: ignore[arg-type]
         collected_sorted = list(_sorted_records(collected))
         pass1_records[horizon] = collected_sorted
@@ -590,7 +750,12 @@ def _run_v2_search(
                         head, neural, pass2_row.lam, floor,
                     ))
         collected = list(held)
-        for result in _dispatch(jobs, workers=workers, progress=f"Pass 2 h={horizon} {case}"):
+        pass2_results = (
+            _dispatch(jobs, workers=workers, progress=f"Pass 2 h={horizon} {case}")
+            if record_store is None
+            else _dispatch(jobs, workers=workers, progress=f"Pass 2 h={horizon} {case}", record_store=record_store)
+        )
+        for result in pass2_results:
             collected.append(result)  # type: ignore[arg-type]
         collected_sorted = list(_sorted_records(collected))
         pass2_records[(horizon, case)] = collected_sorted
@@ -630,6 +795,7 @@ def run_v2_validation(
     benchmarks: Sequence[object] = (),
     allow_unregistered_device: bool = False,
     started_at_utc: str | None = None,
+    record_dir: str | Path | None = None,
 ) -> V2Selection:
     """Run Pass 1 then Pass 2, then write the sealed selection and the freeze.
 
@@ -704,6 +870,16 @@ def run_v2_validation(
         if destination.exists() or destination.is_symlink():
             raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
     started = started_at_utc if started_at_utc is not None else _utc_now()
+    store = (
+        None
+        if record_dir is None
+        else JobRecordStore(
+            record_dir,
+            bundle_digest=bundle.manifest.content_digest,
+            code_digest=bundle.manifest.code_digest,
+            device_class=device_class_string(device),
+        )
+    )
     selection = _run_v2_search(
         provider, registry,
         plan_digest=expected.plan_digest,
@@ -714,6 +890,7 @@ def run_v2_validation(
         checkpoints=checkpoints,
         seconds_per_fit=seconds_per_fit,
         allow_unregistered_device=allow_unregistered_device,
+        record_store=store,
     )
     selection_file = Path(selection_path)
     selection_file.parent.mkdir(parents=True, exist_ok=True)

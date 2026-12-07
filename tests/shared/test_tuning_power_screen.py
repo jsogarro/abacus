@@ -37,6 +37,7 @@ from abacus_core.tuning.power_screen import (
     POWER_REFERENCE_LONG,
     POWER_SCREEN_MONTHS,
     build_power_graph,
+    build_power_graphs_for_floors,
     build_power_raw_pairs,
     feasibility_gate,
     feasibility_mde,
@@ -45,7 +46,12 @@ from abacus_core.tuning.power_screen import (
     run_power_family,
     select_power_family,
 )
-from abacus_core.tuning.registry import GRANGER_LAG_COUNT, PRIMARY_REFERENCE_LONG_HORIZON, registry_digest
+from abacus_core.tuning.registry import (
+    DF_FLOORS,
+    GRANGER_LAG_COUNT,
+    PRIMARY_REFERENCE_LONG_HORIZON,
+    registry_digest,
+)
 
 POLICY = hashlib.sha256(b"power-screen-synthetic").hexdigest()
 
@@ -508,6 +514,119 @@ class FeasibilityGateTests(unittest.TestCase):
         small = feasibility_gate((40,))
         self.assertGreaterEqual(small.median_mde, 0.10)
         self.assertFalse(small.runs)
+
+
+class PowerFloorCachingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.definitions = load_graph_definitions()
+
+    def _mixed_df_inputs(self, horizon: int) -> PairFamilyInputs:
+        """3-node panel where cause='C' has df_resid == 20, cause='B' has 17, cause='A' >= 30."""
+        fold = synthetic_fold(60, horizon)
+        inputs = family_inputs(fold, horizon)
+        standardized = inputs.standardized.copy()
+        ns = power_namespace(self.definitions, min(DF_FLOORS))
+        rows = pd.PeriodIndex(ns["granger_rows"](fold, horizon), freq="M")
+        for node, target_df in (("C", 20), ("B", 17)):
+            keep = target_df + POWER_DESIGN_WIDTH + (POWER_LAG_COUNT - 1)
+            standardized.loc[rows[: len(rows) - keep], node] = np.nan
+        return PairFamilyInputs(
+            changes=inputs.changes,
+            standardized=standardized,
+            fold=fold,
+            horizon=horizon,
+            nodes=inputs.nodes,
+        )
+
+    def test_matches_per_floor_build_power_graph_at_every_floor(self) -> None:
+        for horizon in (1, 3):
+            inputs = self._mixed_df_inputs(horizon)
+            cached = build_power_graphs_for_floors(inputs, self.definitions)
+            self.assertEqual([record.floor for record in cached], list(DF_FLOORS))
+            for record in cached:
+                with self.subTest(horizon=horizon, floor=record.floor):
+                    fresh = build_power_graph(inputs, self.definitions, floor=record.floor)
+                    self.assertEqual(
+                        (record.floor, record.record_digest, record.final_digest, record.tested, record.n_obs),
+                        (fresh.floor, fresh.record_digest, fresh.final_digest, fresh.tested, fresh.n_obs),
+                    )
+                    self.assertEqual(record.relation_0, fresh.relation_0)
+                    self.assertEqual(record.relation_1, fresh.relation_1)
+                    self.assertEqual(record.fallback, fresh.fallback)
+                    self.assertEqual(record.candidate_digest, fresh.candidate_digest)
+                    self.assertEqual(record.raw_digest, fresh.raw_digest)
+                    self.assertEqual(record.edge_index.edge_index.tolist(), fresh.edge_index.edge_index.tolist())
+                    self.assertEqual(record.edge_index.edge_type.tolist(), fresh.edge_index.edge_type.tolist())
+
+    def test_runs_power_family_once_at_minimum_floor_across_all_floors(self) -> None:
+        inputs = self._mixed_df_inputs(1)
+        for requested in (DF_FLOORS, tuple(reversed(DF_FLOORS))):
+            with self.subTest(floors=requested):
+                with mock.patch(
+                    "abacus_core.tuning.power_screen.wild_hc3_pvalue", side_effect=fake_pvalue,
+                ), mock.patch(
+                    "abacus_core.tuning.power_screen.run_power_family", wraps=run_power_family,
+                ) as spy:
+                    records = build_power_graphs_for_floors(inputs, self.definitions, floors=requested)
+                self.assertEqual(spy.call_count, 1)
+                self.assertEqual(spy.call_args.kwargs["floor"], min(DF_FLOORS))
+                self.assertEqual(tuple(record.floor for record in records), requested)
+
+    def test_df_20_pair_included_at_floor_15_and_excluded_at_floor_30(self) -> None:
+        inputs = self._mixed_df_inputs(1)
+        with mock.patch("abacus_core.tuning.power_screen.wild_hc3_pvalue", side_effect=fake_pvalue):
+            raw = build_power_raw_pairs(inputs, self.definitions, floor=15).table
+            ca_row = raw.loc[(raw["cause"] == "C") & (raw["effect"] == "A")].iloc[0]
+            self.assertEqual(int(ca_row["df_resid"]), 20)
+            self.assertEqual(int(ca_row["n_obs"]), 20 + POWER_DESIGN_WIDTH)
+
+            records = {
+                record.floor: record
+                for record in build_power_graphs_for_floors(
+                    inputs, self.definitions, floors=(30, 20, 15),
+                )
+            }
+            fresh_by_floor = {
+                floor: build_power_graph(inputs, self.definitions, floor=floor)
+                for floor in (30, 20, 15)
+            }
+
+        self.assertIn(("C", "A"), records[15].tested)
+        self.assertIn(("C", "A"), records[20].tested)
+        self.assertNotIn(("C", "A"), records[30].tested)
+        self.assertIn(("B", "A"), records[15].tested)
+        self.assertNotIn(("B", "A"), records[20].tested)
+        self.assertNotIn(("B", "A"), records[30].tested)
+        self.assertIn(("A", "B"), records[30].tested)
+        self.assertEqual(len(records[15].tested), 6)
+        self.assertEqual(len(records[20].tested), 4)
+        self.assertEqual(len(records[30].tested), 2)
+        for floor in (30, 20, 15):
+            self.assertEqual(
+                (
+                    records[floor].floor,
+                    records[floor].record_digest,
+                    records[floor].final_digest,
+                    records[floor].tested,
+                    records[floor].n_obs,
+                ),
+                (
+                    fresh_by_floor[floor].floor,
+                    fresh_by_floor[floor].record_digest,
+                    fresh_by_floor[floor].final_digest,
+                    fresh_by_floor[floor].tested,
+                    fresh_by_floor[floor].n_obs,
+                ),
+            )
+
+    def test_invalid_floor_is_refused_before_running_family(self) -> None:
+        inputs = self._mixed_df_inputs(1)
+        with mock.patch(
+            "abacus_core.tuning.power_screen.run_power_family", side_effect=AssertionError("must not run"),
+        ):
+            with self.assertRaises(ContractViolation):
+                build_power_graphs_for_floors(inputs, self.definitions, floors=(15, 99))
 
 
 if __name__ == "__main__":
