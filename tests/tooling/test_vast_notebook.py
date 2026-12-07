@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import json
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from _vast_helpers import load_script
-
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/vast/serve_notebook.py"
 MODULE = load_script(SCRIPT, "vast_notebook")
@@ -449,6 +448,278 @@ class VastNotebookTests(unittest.TestCase):
             MODULE.main()
         self.assertEqual(raised.exception.code, 2)
         timed.assert_not_called()
+
+
+class VastHardeningTests(unittest.TestCase):
+    """Box hardening, explicit GPU device mounts, env forwarding, H4 proof, canary, and per-GPU MPS."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "abacus"
+        self.sha = "a" * 40
+        release = self.root / "releases" / self.sha
+        release.mkdir(parents=True)
+        (release / ".abacus-source-sha").write_text(self.sha + "\n", encoding="utf-8")
+        (self.root / "shared").mkdir()
+        (self.root / "shared" / "current").symlink_to(release, target_is_directory=True)
+        (self.root / "outputs").mkdir()
+        (self.root / "provenance").mkdir()
+        self.image_id = "sha256:" + "b" * 64
+        (self.root / "provenance" / "runtime-test.json").write_text(json.dumps({
+            "source_sha": self.sha,
+            "runtime_image": "abacus-gpu:test",
+            "runtime_image_id": self.image_id,
+        }), encoding="utf-8")
+        self.fake_dev = Path(self.temporary.name) / "dev"
+        self.fake_dev.mkdir()
+
+    def _inspect_ok(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, self.image_id + "\n", "")
+
+    def test_container_launch_has_no_rm_fixed_name_detached_and_outputs_mount(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
+            commands = [
+                (MODULE.docker_command(self.root, 8888), "abacus-jupyter-8888"),
+                (MODULE.execute_command(self.root, "run-1"), "abacus-run-run-1"),
+                (MODULE.detached_command(self.root, "abacus-v21"), "abacus-v21"),
+            ]
+        for command, expected_name in commands:
+            with self.subTest(name=expected_name):
+                image_idx = command.index("abacus-gpu:test")
+                opts = command[:image_idx]
+                self.assertNotIn("--rm", opts)
+                self.assertIn("--detach", opts)
+                self.assertEqual(opts[opts.index("--name") + 1], expected_name)
+                self.assertEqual(opts[opts.index("--gpus") + 1], "all")
+                self.assertIn(f"type=bind,source={self.root / 'outputs'},target=/outputs", opts)
+
+    def test_container_launch_passes_every_existing_nvidia_device_node(self) -> None:
+        expected_nodes = [
+            "nvidia0", "nvidia1", "nvidia2",
+            "nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-modeset",
+        ]
+        for name in (*expected_nodes, "null", "nvme0n1"):
+            (self.fake_dev / name).touch()
+        (self.fake_dev / "nvidia-caps").mkdir()
+
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
+            commands = [
+                MODULE.docker_command(self.root, 8888),
+                MODULE.execute_command(self.root, "run-1"),
+                MODULE.detached_command(self.root, "abacus-v21"),
+            ]
+        for command in commands:
+            opts = command[:command.index("abacus-gpu:test")]
+            devices = [opts[i + 1] for i, part in enumerate(opts) if part == "--device"]
+            self.assertEqual(opts[opts.index("--gpus") + 1], "all")
+            for node in expected_nodes:
+                self.assertIn(f"/dev/{node}", devices)
+            for excluded in ("/dev/nvidia-caps", "/dev/null", "/dev/nvme0n1"):
+                self.assertNotIn(excluded, devices)
+
+    def test_partial_dev_listing_only_emits_existing_nodes(self) -> None:
+        for name in ("nvidia0", "nvidiactl", "nvidia-uvm"):
+            (self.fake_dev / name).touch()
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
+            command = MODULE.execute_command(self.root, "run-1")
+        opts = command[:command.index("abacus-gpu:test")]
+        devices = [opts[i + 1] for i, part in enumerate(opts) if part == "--device"]
+        self.assertEqual(set(devices), {"/dev/nvidia0", "/dev/nvidiactl", "/dev/nvidia-uvm"})
+
+    def test_timed_execute_container_has_no_rm_and_passes_nvidia_devices(self) -> None:
+        for name in ("nvidia0", "nvidiactl"):
+            (self.fake_dev / name).touch()
+        results = [
+            self._inspect_ok(),
+            subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            subprocess.CompletedProcess([], 0, "580.0\n", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results) as run, \
+                mock.patch.object(MODULE.subprocess, "Popen", mock.MagicMock()), \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
+            code = MODULE.timed_execute(self.root, "run-hard", monotonic=iter([0.0, 1.0]).__next__)
+        self.assertEqual(code, 0)
+        docker_args = run.call_args_list[3].args[0]
+        opts = docker_args[:docker_args.index("abacus-gpu:test")]
+        self.assertNotIn("--rm", opts)
+        self.assertNotIn("--detach", opts)
+        self.assertEqual(opts[opts.index("--name") + 1], "abacus-run-run-hard")
+        devices = [opts[i + 1] for i, part in enumerate(opts) if part == "--device"]
+        self.assertEqual(set(devices), {"/dev/nvidia0", "/dev/nvidiactl"})
+
+    def test_forwards_runtime_env_vars_and_defaults_omp_num_threads_to_one(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, {}, clear=True):
+            for command in (
+                MODULE.docker_command(self.root, 8888),
+                MODULE.execute_command(self.root, "run-1"),
+                MODULE.detached_command(self.root, "abacus-v21"),
+            ):
+                opts = command[:command.index("abacus-gpu:test")]
+                envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
+                self.assertIn("OMP_NUM_THREADS=1", envs)
+                for unset in ("ABACUS_BENCH_ROOT=", "ABACUS_PHASE3_BUNDLE=", "MKL_NUM_THREADS=", "OPENBLAS_NUM_THREADS="):
+                    self.assertFalse(any(e.startswith(unset) for e in envs), envs)
+
+        configured = {
+            "ABACUS_BENCH_ROOT": "/outputs/bench",
+            "ABACUS_PHASE3_BUNDLE": "/outputs/phase3",
+            "OMP_NUM_THREADS": "4",
+            "MKL_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "3",
+            "SECRET_KEY": "nope",
+        }
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, configured, clear=True):
+            for command in (
+                MODULE.docker_command(self.root, 8888),
+                MODULE.execute_command(self.root, "run-1"),
+                MODULE.detached_command(self.root, "abacus-v21"),
+            ):
+                opts = command[:command.index("abacus-gpu:test")]
+                envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
+                self.assertIn("ABACUS_BENCH_ROOT=/outputs/bench", envs)
+                self.assertIn("ABACUS_PHASE3_BUNDLE=/outputs/phase3", envs)
+                self.assertIn("OMP_NUM_THREADS=4", envs)
+                self.assertNotIn("OMP_NUM_THREADS=1", envs)
+                self.assertEqual([e for e in envs if e.startswith("OMP_NUM_THREADS=")], ["OMP_NUM_THREADS=4"])
+                self.assertIn("MKL_NUM_THREADS=2", envs)
+                self.assertIn("OPENBLAS_NUM_THREADS=3", envs)
+                self.assertFalse(any(e.startswith("SECRET_KEY=") for e in envs))
+
+    def test_h4_proof_commands_reload_then_nvidia_smi_and_new_torch_process(self) -> None:
+        commands = MODULE.h4_proof_commands("abacus-v21", 8)
+        self.assertEqual(commands, [
+            ["systemctl", "daemon-reload"],
+            ["docker", "exec", "abacus-v21", "nvidia-smi", "-L"],
+            [
+                "docker", "exec", "abacus-v21", "python", "-c",
+                "import torch; assert torch.cuda.is_available() and torch.cuda.device_count()==8",
+            ],
+        ])
+
+    def test_run_h4_proof_returns_zero_on_pass_and_nonzero_on_any_step_failure(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, "GPU 0: RTX 5090\n", "")
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=[ok, ok, ok]) as run:
+            self.assertEqual(MODULE.run_h4_proof("abacus-v21", 4), 0)
+        self.assertEqual(run.call_count, 3)
+
+        for fail_step, code in ((0, 1), (1, 9), (2, 1)):
+            with self.subTest(fail_step=fail_step):
+                seq = [ok, ok, ok]
+                seq[fail_step] = subprocess.CompletedProcess([], code, "", "failed")
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=seq) as run, \
+                        contextlib.redirect_stderr(__import__("io").StringIO()):
+                    result = MODULE.run_h4_proof("abacus-v21", 4)
+                self.assertEqual(result, code)
+                self.assertEqual(run.call_count, fail_step + 1)
+
+    def test_canary_runs_every_5_min_and_logs_one_timestamped_line_per_probe(self) -> None:
+        self.assertEqual(MODULE.CANARY_INTERVAL_SECONDS, 300)
+        log_path = self.root / "outputs" / "canary.log"
+        sleeps: list[float] = []
+        stamps = iter(["2026-12-07T18:00:00Z", "2026-12-07T18:05:00Z"])
+        results = [
+            subprocess.CompletedProcess([], 0, "GPU 0: RTX 5090\nGPU 1: RTX 5090\n", ""),
+            subprocess.CompletedProcess([], 9, "", "Failed to initialize NVML"),
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results) as run:
+            code = MODULE.run_canary(
+                "abacus-v21",
+                log_path=log_path,
+                max_iterations=2,
+                sleep=sleeps.append,
+                now=lambda: next(stamps),
+            )
+        self.assertEqual(code, 9)
+        self.assertEqual(sleeps, [300])
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0], ["docker", "exec", "abacus-v21", "nvidia-smi", "-L"])
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("2026-12-07T18:00:00Z "))
+        self.assertIn("GPU 0: RTX 5090", lines[0])
+        self.assertIn("GPU 1: RTX 5090", lines[0])
+        self.assertTrue(lines[1].startswith("2026-12-07T18:05:00Z "))
+        self.assertIn("Failed to initialize NVML", lines[1])
+
+    def test_mps_start_emits_nothing_without_mps_and_n_distinct_daemons_with_mps(self) -> None:
+        self.assertEqual(MODULE.mps_start_commands("abacus-v21", 4), [])
+        self.assertEqual(MODULE.mps_start_commands("abacus-v21", 4, mps=False), [])
+
+        commands = MODULE.mps_start_commands("abacus-v21", 4, mps=True)
+        self.assertEqual(len(commands), 4)
+        pipe_dirs: set[str] = set()
+        log_dirs: set[str] = set()
+        for i, cmd in enumerate(commands):
+            self.assertEqual(cmd[:2], ["docker", "exec"])
+            self.assertIn("abacus-v21", cmd)
+            envs = [cmd[j + 1] for j, part in enumerate(cmd) if part == "--env"]
+            self.assertIn(f"CUDA_VISIBLE_DEVICES={i}", envs)
+            self.assertIn(f"CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-{i}", envs)
+            self.assertIn(f"CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-mps-log-{i}", envs)
+            pipe_dirs.add(f"/tmp/nvidia-mps-{i}")
+            log_dirs.add(f"/tmp/nvidia-mps-log-{i}")
+            self.assertIn("nvidia-cuda-mps-control -d", " ".join(cmd))
+        self.assertEqual(len(pipe_dirs), 4)
+        self.assertEqual(len(log_dirs), 4)
+
+    def test_mps_stop_sends_quit_to_each_gpu_daemon(self) -> None:
+        commands = MODULE.mps_stop_commands("abacus-v21", 3)
+        self.assertEqual(len(commands), 3)
+        for i, cmd in enumerate(commands):
+            self.assertEqual(cmd[:2], ["docker", "exec"])
+            self.assertIn("abacus-v21", cmd)
+            envs = [cmd[j + 1] for j, part in enumerate(cmd) if part == "--env"]
+            self.assertIn(f"CUDA_VISIBLE_DEVICES={i}", envs)
+            self.assertIn(f"CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-{i}", envs)
+            joined = " ".join(cmd)
+            self.assertIn("quit", joined)
+            self.assertIn("nvidia-cuda-mps-control", joined)
+
+    def test_cli_mps_start_emits_no_commands_without_mps_flag(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run") as run:
+            code = MODULE.main(["mps-start", "4", "--container", "abacus-v21"])
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+
+    def test_cli_mps_start_and_stop_and_h4_proof_dispatch(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(MODULE.subprocess, "run", return_value=ok) as run:
+            self.assertEqual(MODULE.main(["mps-start", "2", "--container", "abacus-v21", "--mps"]), 0)
+        self.assertEqual(run.call_count, 2)
+
+        with mock.patch.object(MODULE.subprocess, "run", return_value=ok) as run:
+            self.assertEqual(MODULE.main(["mps-stop", "2", "--container", "abacus-v21"]), 0)
+        self.assertEqual(run.call_count, 2)
+
+        with mock.patch.object(MODULE.subprocess, "run", return_value=ok) as run:
+            self.assertEqual(MODULE.main(["h4-proof", "--container", "abacus-v21", "--gpus", "4"]), 0)
+        self.assertEqual(run.call_count, 3)
+
+        with mock.patch.object(MODULE.subprocess, "run", return_value=ok) as run:
+            self.assertEqual(MODULE.main(["canary", "--container", "abacus-v21", "--iterations", "1"]), 0)
+        self.assertEqual(run.call_count, 1)
+
+    def test_cli_launch_starts_mps_only_when_flag_is_passed(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=[self._inspect_ok(), ok]) as run, \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
+            code = MODULE.main(["launch", "--root", str(self.root), "--name", "abacus-v21"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_count, 2)  # inspect + docker run; no MPS
+
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=[self._inspect_ok(), ok, ok, ok]) as run, \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
+            code = MODULE.main(["launch", "--root", str(self.root), "--name", "abacus-v21", "--mps", "--gpus", "2"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_count, 4)  # inspect + docker run + 2 MPS daemons
 
 
 if __name__ == "__main__":
