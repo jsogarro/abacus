@@ -5111,12 +5111,12 @@ if t6p_out:
         raise ValueError(f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6p_screen!r}")
     t6p_clock = time.perf_counter()
     if t6p_screen == "power":
-        from abacus_core.tuning.power_screen import build_power_graph
-        t6p_jobs = [(key, floor) for key in t6p_keys for floor in DF_FLOORS]
-        t6p_records = tuple(parallel_map(
-            lambda job: build_power_graph(t6p_pairs[job[0]], t6p_definitions, floor=job[1]),
-            t6p_jobs, GRAPH_WORKERS,
-        ))
+        from abacus_core.tuning.power_screen import build_power_graphs_for_floors
+        t6p_built = parallel_map(                              # one worker per (horizon, fold): three floors share one raw-pair cache
+            lambda key: build_power_graphs_for_floors(t6p_pairs[key], t6p_definitions),
+            t6p_keys, GRAPH_WORKERS,
+        )
+        t6p_records = tuple(record for group in t6p_built for record in group)
     else:
         # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
         # samples, so those keys are discovered and added before the read-only cache is used.
