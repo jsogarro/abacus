@@ -12,6 +12,12 @@ releases instead moves the index level by at most 0.2 and the twelve-month log
 change by at most 0.12 percentage points, and every check below still passes.
 
     python scripts/report_figures.py [--ref origin/main] [--out report_figures]
+
+The report's figures were drawn at ``a2f25b8``.  ``--ref`` defaults to
+``origin/main``, which moves with each fetch, so read the report's exact data
+with:
+
+    python scripts/report_figures.py --ref a2f25b8
 """
 from __future__ import annotations
 
@@ -25,11 +31,11 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.figure import Figure  # noqa: E402
-from matplotlib.ticker import PercentFormatter  # noqa: E402
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.figure import Figure
+from matplotlib.ticker import PercentFormatter
 
 FEATURES = "data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.csv"
 EVENTS = "data/derived-v5/master_events.csv"

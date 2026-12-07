@@ -6785,7 +6785,9 @@ any test and is not covered by the CI notebook/export parity gate
 Draws Figures 4.1, 4.2 and 4.3 of the final report as 300 dpi PNGs in an
 untracked `report_figures/` folder (`--out` changes it). It reads every input
 with `git show <ref>:<path>` (`--ref`, default `origin/main`), never from the
-working tree, so the figures are tied to a commit. It imports nothing from
+working tree, so the figures are tied to a commit. The report's figures were
+drawn at `a2f25b8`; `--ref a2f25b8` reads exactly that data, since the default
+moves with each fetch. It imports nothing from
 `abacus_core` and touches no model or evaluation code.
 
 | Figure | Input | Drawn |
