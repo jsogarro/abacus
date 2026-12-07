@@ -4270,15 +4270,26 @@ with no fallback to fitting.
   `src/abacus_core/recorded_benchmarks.py:96-142`,
   `src/abacus_core/recorded_benchmarks.py:243-274`,
   `src/abacus_core/recorded_benchmarks.py:277-308`).
-- `load_recorded_benchmarks(root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"), target_digest: str | None = None, tuning_freeze: _TuningFreeze | None = None) -> RecordedBenchmarks`:
+- `load_recorded_benchmarks(root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"), target_digest: str | None = None, target_digests: Mapping[str, str] | None = None, tuning_freeze: _TuningFreeze | None = None) -> RecordedBenchmarks`:
   verifies and concatenates `root/panels/benchmarks-<period>` for each period
   in `periods`, returning `RecordedBenchmarks(panel, digests,
   mase_references)`. When `tuning_freeze` is supplied, verifies
   `root/benchmarks/freeze.json` against `freeze_digest` and
   `tuning_freeze.benchmarks` before reading any panel, and re-checks each
   verified `"test"` panel with `panel=stored.panel` so scored tuned test rows
-  must have a `"selected"` winner
-  (`src/abacus_core/recorded_benchmarks.py:355-409`).
+  must have a `"selected"` winner. `target_digests` pins named periods directly
+  and may not be combined with `target_digest`.
+- `validation_target_digest(bundle: LoadedBundle) -> str`: computes the
+  canonical SHA-256 `target_digest` of the bundle's PR-3.14-trimmed validation
+  CPI targets directly from `bundle.inputs.levels` and `bundle.inputs.folds`
+  using `abacus_core.model.artefacts._canonical_csv`, never from recorded
+  manifests.
+- `load_recorded_benchmark_freeze(root: Path, *, target_digest: str, freeze_digest: str | None = None, periods: tuple[str, ...] = ("validation", "test")) -> tuple[BenchmarkFreeze, ...]`:
+  reads `root/benchmarks/freeze.json`, converts its entries through
+  `benchmark_status_from_harness`, and verifies the root via
+  `load_recorded_benchmarks` with `target_digests={"validation": target_digest}`
+  before returning the `BenchmarkFreeze` rows to carry into a tuning freeze;
+  any mismatch raises `RecordedBenchmarkError` with no fallback to fitting.
 
 ### Invariants
 
@@ -6114,7 +6125,11 @@ keeps the lighter import surface. The v2 test period is not a command here.
   `run-v2-validation --inputs PATH --v1-freeze PATH --expect PATH
   --mase-reference PATH --selection PATH --freeze-out PATH --freeze-id ID
   --device {cpu,cuda} [--workers N] [--allow-unregistered-device]
-  [--record-dir PATH]`, and
+  [--benchmark-root PATH] [--record-dir PATH]` (`--benchmark-root` defaults to
+  `ABACUS_BENCH_ROOT` if set, else none; when set, verifies the recorded
+  benchmark root with `load_recorded_benchmark_freeze` and
+  `validation_target_digest(bundle)` before fitting and passes its rows as
+  `benchmarks=`), and
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
   bundle. `run-validation` compares the bundle's recorded `code_digest` with the
   running tree, records the pre-registration hash and start time in its selection,

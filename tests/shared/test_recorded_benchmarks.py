@@ -9,7 +9,6 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
-
 from abacus_core.benchmarks.harness import comparison_table, headline_table
 from abacus_core.benchmarks.tuning import FrozenConfig
 from abacus_core.model.artefacts import (
@@ -26,7 +25,9 @@ from abacus_core.recorded_benchmarks import (
     RecordedBenchmarkError,
     RecordedBenchmarks,
     check_benchmark_freeze_matches_tuning,
+    load_recorded_benchmark_freeze,
     load_recorded_benchmarks,
+    validation_target_digest,
 )
 from abacus_core.tuning.freeze import BENCHMARK_IDS, BenchmarkFreeze, load_frozen
 from abacus_core.tuning.freeze_build import benchmark_status_from_harness
@@ -608,6 +609,184 @@ class RealRecordedRootTests(unittest.TestCase):
     def test_real_root_refuses_another_freeze(self):
         with self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"):
             load_recorded_benchmarks(RECORDED_ROOT, freeze_digest="0" * 64)
+
+
+class ReplayCarryoverTests(unittest.TestCase):
+    """T7: compute target_digest from current data, verify recorded root, and carry freeze rows without refitting."""
+
+    @staticmethod
+    def _real_validation_bundle():
+        from abacus_core.arm1_graph import rolling_folds_for_horizon
+        from abacus_core.temporal import first_disclosed, validate_events
+        from abacus_core.timing import VALIDATION_LABEL_BOUND
+        from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
+
+        master_csv = RECORDED_ROOT.parents[2] / "data" / "derived-v5" / "master_events.csv"
+        raw = pd.read_csv(
+            master_csv,
+            usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
+            low_memory=False,
+        )
+        cpi = raw.loc[raw["series"].eq("CPIAUCNS") & raw["state"].eq("finite") & raw["value"].notna()].copy()
+        cpi["period_start"] = pd.to_datetime(cpi["period_start"])
+        cpi["period_end"] = pd.to_datetime(cpi["period_end"])
+        cpi["known_at"] = pd.to_datetime(cpi["known_at"])
+        truth = first_disclosed(
+            validate_events(cpi[["series", "period_start", "period_end", "known_at", "value", "version"]])
+        )
+        truth = truth.set_index("period_end").sort_index()
+        month_ends = pd.date_range("1990-01-31", periods=432, freq="ME")
+        grid = pd.PeriodIndex(month_ends, freq="M")
+        log_cpi = pd.Series(
+            [float(np.log(truth.loc[ts, "value"])) if ts in truth.index else float("nan") for ts in month_ends],
+            index=grid,
+            dtype="float64",
+        )
+        folds = {h: tuple(rolling_folds_for_horizon(month_ends, h)[:FIRST_TEST_FOLD_ID]) for h in HORIZONS}
+        inputs = SimpleNamespace(
+            levels=pd.DataFrame({"CPIAUCNS": log_cpi}, index=grid),
+            cpi_node="CPIAUCNS",
+            folds=folds,
+            label_bound=VALIDATION_LABEL_BOUND,
+        )
+        return SimpleNamespace(inputs=inputs)
+
+    def _copy_recorded_root(self) -> Path:
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(root))
+        shutil.copytree(RECORDED_ROOT / "benchmarks", root / "benchmarks")
+        shutil.copytree(RECORDED_ROOT / "panels", root / "panels", ignore=shutil.ignore_patterns("stgnn"))
+        return root
+
+    def _forbid_benchmark_fits(self):
+        return (
+            mock.patch("abacus_core.benchmarks.bridge_baseline.bridge_benchmark", side_effect=AssertionError("fitted")),
+            mock.patch("abacus_core.benchmarks.sarima_baseline.SARIMABenchmark.fit", side_effect=AssertionError("fitted")),
+            mock.patch("abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark.fit", side_effect=AssertionError("fitted")),
+        )
+
+    def test_validation_target_digest_matches_recorded_panel_from_current_data(self):
+        bundle = self._real_validation_bundle()
+        computed = validation_target_digest(bundle)
+        recorded_manifest = json.loads(
+            (RECORDED_ROOT / "panels" / "benchmarks-validation" / PANEL_MANIFEST).read_text(encoding="utf-8")
+        )
+        self.assertEqual(computed, recorded_manifest["target_digest"])
+
+        bumped_levels = bundle.inputs.levels.copy()
+        bumped_levels.iloc[120, 0] += 1e-6
+        bumped = SimpleNamespace(inputs=SimpleNamespace(**{**bundle.inputs.__dict__, "levels": bumped_levels}))
+        self.assertNotEqual(validation_target_digest(bumped), computed)
+
+        period_bound = SimpleNamespace(
+            inputs=SimpleNamespace(**{**bundle.inputs.__dict__, "label_bound": pd.Period("2009-12", freq="M")})
+        )
+        self.assertEqual(validation_target_digest(period_bound), computed)
+
+    def test_target_digests_mapping_pins_individual_periods_and_refuses_conflicts(self):
+        val_manifest = json.loads(
+            (RECORDED_ROOT / "panels" / "benchmarks-validation" / PANEL_MANIFEST).read_text(encoding="utf-8")
+        )
+        test_manifest = json.loads(
+            (RECORDED_ROOT / "panels" / "benchmarks-test" / PANEL_MANIFEST).read_text(encoding="utf-8")
+        )
+        recorded = load_recorded_benchmarks(
+            RECORDED_ROOT,
+            freeze_digest=RECORDED_FREEZE,
+            periods=("validation", "test"),
+            target_digests={
+                "validation": val_manifest["target_digest"],
+                "test": test_manifest["target_digest"],
+            },
+        )
+        self.assertEqual(len(recorded.frame("sarima_univariate")), (4608 + 2736) // 6)
+
+        with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
+            load_recorded_benchmarks(
+                RECORDED_ROOT,
+                freeze_digest=RECORDED_FREEZE,
+                periods=("validation", "test"),
+                target_digests={"validation": "0" * 64},
+            )
+        with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
+            load_recorded_benchmarks(
+                RECORDED_ROOT,
+                freeze_digest=RECORDED_FREEZE,
+                periods=("validation", "test"),
+                target_digest=test_manifest["target_digest"],
+                target_digests={"validation": val_manifest["target_digest"]},
+            )
+        with self.assertRaisesRegex(RecordedBenchmarkError, "target_digests"):
+            load_recorded_benchmarks(
+                RECORDED_ROOT,
+                freeze_digest=RECORDED_FREEZE,
+                periods=("validation",),
+                target_digests={"test": test_manifest["target_digest"]},
+            )
+
+    def test_load_recorded_benchmark_freeze_carries_exact_v1_rows_and_replays_cleanly(self):
+        computed_target = validation_target_digest(self._real_validation_bundle())
+        expected_v1 = load_frozen(RECORDED_TUNING_FREEZE).benchmarks
+        p1, p2, p3 = self._forbid_benchmark_fits()
+        with p1, p2, p3:
+            carried = load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest=computed_target)
+        self.assertEqual(len(carried), 12)
+        self.assertEqual(carried, expected_v1)
+        self.assertEqual([row.to_dict() for row in carried], [row.to_dict() for row in expected_v1])
+
+        check_benchmark_freeze_matches_tuning(
+            read_benchmark_freeze(RECORDED_ROOT).configs,
+            SimpleNamespace(benchmarks=carried),
+        )
+        replayed = load_recorded_benchmarks(
+            RECORDED_ROOT,
+            freeze_digest=RECORDED_FREEZE,
+            periods=("validation", "test"),
+            target_digests={"validation": computed_target},
+            tuning_freeze=SimpleNamespace(benchmarks=carried),
+        )
+        self.assertEqual(len(replayed.frame("sarima_univariate")), (4608 + 2736) // 6)
+
+    def test_load_recorded_benchmark_freeze_refuses_tampering_without_refit(self):
+        computed_target = validation_target_digest(self._real_validation_bundle())
+        p1, p2, p3 = self._forbid_benchmark_fits()
+        with p1, p2, p3:
+            with self.subTest("altered_validation_panel_byte"):
+                bad_val = self._copy_recorded_root()
+                val_csv = bad_val / "panels" / "benchmarks-validation" / PANEL
+                val_csv.write_bytes(val_csv.read_bytes().replace(b"7.09", b"7.19", 1))
+                with self.assertRaises(RecordedBenchmarkError):
+                    load_recorded_benchmark_freeze(bad_val, target_digest=computed_target)
+
+            with self.subTest("altered_test_panel_byte"):
+                bad_test = self._copy_recorded_root()
+                test_csv = bad_test / "panels" / "benchmarks-test" / PANEL
+                test_csv.write_bytes(test_csv.read_bytes().replace(b"0.29", b"0.39", 1))
+                with self.assertRaises(RecordedBenchmarkError):
+                    load_recorded_benchmark_freeze(bad_test, target_digest=computed_target)
+
+            with self.subTest("wrong_freeze_digest_from_altered_freeze_json"):
+                bad_freeze = self._copy_recorded_root()
+                freeze_file = bad_freeze / "benchmarks" / "freeze.json"
+                rows = json.loads(freeze_file.read_text(encoding="utf-8"))
+                rows[0]["pooled_mse"] += 1.0
+                freeze_file.write_text(json.dumps(rows, sort_keys=True) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"):
+                    load_recorded_benchmark_freeze(bad_freeze, target_digest=computed_target)
+
+            with self.subTest("wrong_explicit_freeze_digest"):
+                with self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"):
+                    load_recorded_benchmark_freeze(
+                        RECORDED_ROOT, target_digest=computed_target, freeze_digest="0" * 64,
+                    )
+
+            with self.subTest("wrong_target_digest"):
+                with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
+                    load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest="e" * 64)
+
+            with self.subTest("empty_target_digest"):
+                with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
+                    load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest="")
 
 
 if __name__ == "__main__":
