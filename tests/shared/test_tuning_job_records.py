@@ -777,6 +777,34 @@ class HeartbeatTests(unittest.TestCase):
 
 
 class EndToEndValidationResumeTests(unittest.TestCase):
+    def test_record_dir_none_matches_pre_t4_unchanged_golden(self) -> None:
+        """Golden SHA-256 captured on unmodified main before T4 edits."""
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        fixed_code = "9" * 64
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        with mock.patch("abacus_core.tuning.bundle.code_digest", return_value=fixed_code), \
+                mock.patch("test_tuning_v2.code_digest", return_value=fixed_code):
+            binding = _launch_binding(root, provider, registry)
+            sel = run_v2_validation(
+                registry, workers=1, device="cpu", pass1_epochs=20, checkpoints=(20,),
+                **binding,
+            )
+        self.assertEqual(
+            selection_fingerprint(sel),
+            "419ed375d4f9d422334a46eebac8ef1318a0a3ee58f89d7217cff9d7086bcea6",
+        )
+        expected_hashes = {
+            "selection.json": "709fa16f27e44523552d96d7cb9e45b9a3bc74b7a37cb00245b17013383755d8",
+            "selection.json.sha256": "e3b64cfce8f1b62a32b50b3e11c491be4ff61da63542291c91d46a2efea75fdb",
+            "freeze.json": "07755dd3f16f14ebdeff5df4f4dd400951b7938304acc83afe0638e69e69d0ca",
+        }
+        for filename, expected_sha in expected_hashes.items():
+            actual_sha = hashlib.sha256((root / filename).read_bytes()).hexdigest()
+            self.assertEqual(actual_sha, expected_sha, f"{filename} drifted from unchanged golden")
+
     def test_record_dir_none_and_record_dir_produce_identical_bytes(self) -> None:
         provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
         registry = _tiny_registry()
