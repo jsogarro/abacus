@@ -1,20 +1,30 @@
 """Task 4.3.2: AdamW groups with lower decay on linear heads, fixed epochs, no early stopping (PR-3.8, PR-10.2, PR-10.5, PR-19.6, D-064)."""
+import contextlib
 import inspect
 import math
+import struct
 import unittest
+from unittest import mock
 
 import torch
-from torch import nn
-
-from abacus_core.model.decoder import MLPDecoder, STGNN
+from abacus_core.model.decoder import STGNN, MLPDecoder
 from abacus_core.model.loss import TargetScale, supervised_loss
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.tcn import CausalTCN
 from abacus_core.model.tensors import OBSERVED
 from abacus_core.model.training import (
-    DROPOUT, EPOCHS, LEARNING_RATE, LINEAR_HEAD_LR_RATIO, LINEAR_HEAD_WEIGHT_DECAY, WEIGHT_DECAY, fit_fixed_epochs,
-    make_optimizer, param_groups,
+    DROPOUT,
+    EPOCHS,
+    LEARNING_RATE,
+    LINEAR_HEAD_LR_RATIO,
+    LINEAR_HEAD_WEIGHT_DECAY,
+    WEIGHT_DECAY,
+    TrainingDivergence,
+    fit_fixed_epochs,
+    make_optimizer,
+    param_groups,
 )
+from torch import nn
 
 SCALE = TargetScale(torch.zeros(2), torch.ones(2))
 
@@ -190,6 +200,310 @@ class FixedEpochTests(unittest.TestCase):
         finally:
             torch.use_deterministic_algorithms(previous)
             torch.set_num_threads(threads)
+
+
+def _float_bits(values):
+    return [struct.pack("!d", v) for v in values]
+
+
+def _reference_fit_fixed_epochs(
+    modules,
+    step,
+    optimizer,
+    epochs=EPOCHS,
+    *,
+    checkpoints=(),
+    on_checkpoint=None,
+):
+    """Pre-single-sync loop kept test-local to verify bit-identity and divergence parity."""
+    if type(epochs) is not int or epochs < 1:
+        raise ValueError("epochs must be a positive integer")
+    if checkpoints:
+        if any(type(k) is not int for k in checkpoints):
+            raise ValueError("checkpoints must be integers")
+        if checkpoints != tuple(sorted(checkpoints)) or len(set(checkpoints)) != len(checkpoints):
+            raise ValueError("checkpoints must be strictly ascending")
+        if checkpoints[0] < 1:
+            raise ValueError("checkpoints must be positive")
+        if checkpoints[-1] != epochs:
+            raise ValueError("the last checkpoint must equal epochs")
+    marked = set(checkpoints)
+    for module in modules:
+        module.train()
+    losses = []
+    for completed in range(1, epochs + 1):
+        optimizer.zero_grad(set_to_none=True)
+        loss = step()
+        if not bool(torch.isfinite(loss)):
+            raise TrainingDivergence("non-finite training loss", completed, losses)
+        torch.autograd.backward(loss)
+        grads = [p.grad for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
+        if not all(bool(torch.isfinite(grad).all()) for grad in grads):
+            raise TrainingDivergence("non-finite training gradient", completed, losses)
+        optimizer.step()
+        losses.append(float(loss.detach()))
+        if completed in marked and on_checkpoint is not None:
+            on_checkpoint(completed)
+            for module in modules:
+                module.train()
+    return losses
+
+
+def _setup_with_eval(seed=0, dropout=0.1):
+    torch.manual_seed(seed)
+    m = STGNN(CausalTCN(6, horizon=1, hidden=4), RGATStack(4, dropout=dropout), MLPDecoder(4, dropout=dropout),
+              (0, 1), SCALE)
+    head = nn.Linear(3, 1)
+    x = torch.randn(6, 8, 3, 6)
+    x[..., OBSERVED] = 1.0
+    ei = torch.tensor([[1, 2], [0, 0]])
+    et = torch.zeros(2, dtype=torch.int64)
+    ar_in, y = torch.randn(6, 3), torch.randn(6, 2)
+    mask = torch.ones(6, 2, dtype=torch.bool)
+    x_test = torch.randn(4, 8, 3, 6)
+    x_test[..., OBSERVED] = 1.0
+    ar_test = torch.randn(4, 3)
+
+    def step():
+        out = m(x, ei, et, linear_terms=head(ar_in).squeeze(-1))
+        return supervised_loss(out.pred, y, mask, SCALE, lam=0.2, n_aux=1)
+
+    def predict():
+        m.eval()
+        head.eval()
+        with torch.no_grad():
+            return m(x_test, ei, et, linear_terms=head(ar_test).squeeze(-1)).pred.detach().clone()
+
+    return m, head, step, predict
+
+
+def _count_host_transfers(modules, step, optimizer, epochs, *, checkpoints=(), on_checkpoint=None):
+    """Count Tensor->host sync operations invoked by fit_fixed_epochs outside step/optimizer/callbacks."""
+    paused = 0
+    transfers = []
+
+    def wrap_paused(fn):
+        def wrapped(*args, **kwargs):
+            nonlocal paused
+            paused += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                paused -= 1
+        return wrapped
+
+    def make_transfer_spy(name, original):
+        def wrapped(tensor, *args, **kwargs):
+            nonlocal paused
+            if paused == 0:
+                transfers.append(name)
+                paused += 1
+                try:
+                    return original(tensor, *args, **kwargs)
+                finally:
+                    paused -= 1
+            return original(tensor, *args, **kwargs)
+        return wrapped
+
+    traced_step = wrap_paused(step)
+    traced_checkpoint = wrap_paused(on_checkpoint) if on_checkpoint is not None else None
+    methods = ("__bool__", "__float__", "__int__", "item", "tolist", "numpy", "cpu")
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(optimizer, "zero_grad", wrap_paused(optimizer.zero_grad)))
+        stack.enter_context(mock.patch.object(optimizer, "step", wrap_paused(optimizer.step)))
+        for name in methods:
+            original = getattr(torch.Tensor, name)
+            stack.enter_context(mock.patch.object(torch.Tensor, name, make_transfer_spy(name, original)))
+        losses = fit_fixed_epochs(
+            modules, traced_step, optimizer, epochs=epochs,
+            checkpoints=checkpoints, on_checkpoint=traced_checkpoint,
+        )
+    return losses, transfers
+
+
+@contextlib.contextmanager
+def _deterministic_cpu():
+    previous = torch.are_deterministic_algorithms_enabled()
+    threads = torch.get_num_threads()
+    torch.use_deterministic_algorithms(True)
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(previous)
+        torch.set_num_threads(threads)
+
+
+class SingleSyncEpochTests(unittest.TestCase):
+    def test_non_finite_loss_divergence_matches_reference(self):
+        with _deterministic_cpu():
+            for bad in (math.nan, math.inf, -math.inf):
+                for fail_epoch in (1, 4):
+                    with self.subTest(bad=bad, fail_epoch=fail_epoch):
+                        outcomes = []
+                        for runner in (_reference_fit_fixed_epochs, fit_fixed_epochs):
+                            m, head, base_step = setup(seed=5)
+                            initial = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
+                            opt = make_optimizer(m, linear_heads=[head])
+                            calls = {"n": 0}
+
+                            def step():
+                                calls["n"] += 1
+                                loss = base_step()
+                                if calls["n"] == fail_epoch:
+                                    return loss * bad
+                                return loss
+
+                            with self.assertRaises(TrainingDivergence) as ctx:
+                                runner([m, head], step, opt, epochs=6)
+                            params = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
+                            outcomes.append((ctx.exception, params, initial))
+
+                        expected_err, expected_params, _ = outcomes[0]
+                        actual_err, actual_params, initial_params = outcomes[1]
+                        self.assertIs(type(actual_err), TrainingDivergence)
+                        self.assertEqual(str(actual_err), "non-finite training loss")
+                        self.assertEqual(str(actual_err), str(expected_err))
+                        self.assertEqual(actual_err.epoch, fail_epoch)
+                        self.assertEqual(actual_err.epoch, expected_err.epoch)
+                        self.assertEqual(len(actual_err.losses), fail_epoch - 1)
+                        self.assertEqual(_float_bits(actual_err.losses), _float_bits(expected_err.losses))
+                        for a, b in zip(actual_params, expected_params):
+                            self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+
+                        if fail_epoch == 1:
+                            for a, b in zip(actual_params, initial_params):
+                                self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+                        else:
+                            m_clean, head_clean, step_clean = setup(seed=5)
+                            clean_losses = fit_fixed_epochs(
+                                [m_clean, head_clean], step_clean,
+                                make_optimizer(m_clean, linear_heads=[head_clean]), epochs=fail_epoch - 1,
+                            )
+                            self.assertEqual(_float_bits(actual_err.losses), _float_bits(clean_losses))
+                            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()]):
+                                self.assertTrue(torch.equal(a.view(torch.int32), b.detach().view(torch.int32)))
+
+            # Non-finite tensor without requires_grad must still raise TrainingDivergence, not RuntimeError.
+            m, head, base_step = setup(seed=5)
+            opt = make_optimizer(m, linear_heads=[head])
+            calls = {"n": 0}
+
+            def gradless_nan_step():
+                calls["n"] += 1
+                return base_step() if calls["n"] == 1 else torch.tensor(math.nan)
+
+            with self.assertRaises(TrainingDivergence) as ctx:
+                fit_fixed_epochs([m, head], gradless_nan_step, opt, epochs=3)
+            self.assertEqual(str(ctx.exception), "non-finite training loss")
+            self.assertEqual(ctx.exception.epoch, 2)
+            self.assertEqual(len(ctx.exception.losses), 1)
+
+    def test_non_finite_gradient_divergence_matches_reference(self):
+        with _deterministic_cpu():
+            for bad in (math.nan, math.inf, -math.inf):
+                for fail_epoch in (1, 4):
+                    with self.subTest(bad=bad, fail_epoch=fail_epoch):
+                        outcomes = []
+                        for runner in (_reference_fit_fixed_epochs, fit_fixed_epochs):
+                            m, head, step = setup(seed=6)
+                            initial = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
+                            opt = make_optimizer(m, linear_heads=[head])
+                            calls = {"n": 0}
+
+                            def poison_grad(grad):
+                                calls["n"] += 1
+                                if calls["n"] == fail_epoch:
+                                    return torch.full_like(grad, bad)
+                                return grad
+
+                            handle = m.decoder.hidden.weight.register_hook(poison_grad)
+                            try:
+                                with self.assertRaises(TrainingDivergence) as ctx:
+                                    runner([m, head], step, opt, epochs=6)
+                            finally:
+                                handle.remove()
+                            params = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
+                            outcomes.append((ctx.exception, params, initial))
+
+                        expected_err, expected_params, _ = outcomes[0]
+                        actual_err, actual_params, initial_params = outcomes[1]
+                        self.assertIs(type(actual_err), TrainingDivergence)
+                        self.assertEqual(str(actual_err), "non-finite training gradient")
+                        self.assertEqual(str(actual_err), str(expected_err))
+                        self.assertEqual(actual_err.epoch, fail_epoch)
+                        self.assertEqual(actual_err.epoch, expected_err.epoch)
+                        self.assertEqual(len(actual_err.losses), fail_epoch - 1)
+                        self.assertEqual(_float_bits(actual_err.losses), _float_bits(expected_err.losses))
+                        for a, b in zip(actual_params, expected_params):
+                            self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+
+                        if fail_epoch == 1:
+                            for a, b in zip(actual_params, initial_params):
+                                self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+                        else:
+                            m_clean, head_clean, step_clean = setup(seed=6)
+                            clean_losses = fit_fixed_epochs(
+                                [m_clean, head_clean], step_clean,
+                                make_optimizer(m_clean, linear_heads=[head_clean]), epochs=fail_epoch - 1,
+                            )
+                            self.assertEqual(_float_bits(actual_err.losses), _float_bits(clean_losses))
+                            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()]):
+                                self.assertTrue(torch.equal(a.view(torch.int32), b.detach().view(torch.int32)))
+
+    def test_exactly_one_host_transfer_per_epoch(self):
+        m, head, step = setup(seed=0)
+        opt = make_optimizer(m, linear_heads=[head])
+        losses, transfers = _count_host_transfers([m, head], step, opt, epochs=5)
+        self.assertEqual(len(losses), 5)
+        self.assertEqual(len(transfers), 5, f"expected 1 host transfer per epoch, saw {transfers}")
+
+        m_ckpt, head_ckpt, step_ckpt = setup(seed=1)
+        opt_ckpt = make_optimizer(m_ckpt, linear_heads=[head_ckpt])
+        seen = []
+        losses_ckpt, transfers_ckpt = _count_host_transfers(
+            [m_ckpt, head_ckpt], step_ckpt, opt_ckpt, epochs=4,
+            checkpoints=(2, 4), on_checkpoint=seen.append,
+        )
+        self.assertEqual(seen, [2, 4])
+        self.assertEqual(len(losses_ckpt), 4)
+        self.assertEqual(len(transfers_ckpt), 4, f"expected 1 host transfer per epoch, saw {transfers_ckpt}")
+
+        # Parameters with no gradients (empty grads list) still sync exactly once per epoch.
+        orphan = nn.Linear(2, 1)
+        external = torch.tensor(1.5, requires_grad=True)
+        losses_empty, transfers_empty = _count_host_transfers(
+            [orphan], lambda: external * external, make_optimizer(orphan), epochs=3,
+        )
+        self.assertEqual(len(losses_empty), 3)
+        self.assertEqual(len(transfers_empty), 3, f"expected 1 host transfer per epoch, saw {transfers_empty}")
+
+    def test_50_epoch_cpu_fit_bit_identical_to_reference(self):
+        with _deterministic_cpu():
+            for dropout in (0.0, 0.1):
+                for checkpoints in ((), (10, 30, 50)):
+                    with self.subTest(dropout=dropout, checkpoints=checkpoints):
+                        runs = []
+                        for runner in (_reference_fit_fixed_epochs, fit_fixed_epochs):
+                            m, head, step, predict = _setup_with_eval(seed=7, dropout=dropout)
+                            opt = make_optimizer(m, linear_heads=[head])
+                            snaps = {}
+                            on_ckpt = (lambda k, p=predict, s=snaps: s.__setitem__(k, p())) if checkpoints else None
+                            losses = runner([m, head], step, opt, epochs=50, checkpoints=checkpoints, on_checkpoint=on_ckpt)
+                            final_pred = predict()
+                            params = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
+                            runs.append((losses, final_pred, params, snaps))
+
+                        ref_losses, ref_pred, ref_params, ref_snaps = runs[0]
+                        new_losses, new_pred, new_params, new_snaps = runs[1]
+                        self.assertEqual(len(new_losses), 50)
+                        self.assertEqual(_float_bits(new_losses), _float_bits(ref_losses))
+                        self.assertTrue(torch.equal(new_pred.view(torch.int32), ref_pred.view(torch.int32)))
+                        for a, b in zip(new_params, ref_params):
+                            self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+                        self.assertEqual(set(new_snaps), set(ref_snaps))
+                        for k in checkpoints:
+                            self.assertTrue(torch.equal(new_snaps[k].view(torch.int32), ref_snaps[k].view(torch.int32)))
 
 
 if __name__ == "__main__":
