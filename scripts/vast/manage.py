@@ -35,6 +35,7 @@ FORBIDDEN_KEY = re.compile(r"(?:api[_-]?key|token|private[_-]?key|password|secre
 HEX_SHA1_OR_SHA256 = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 SAFE_LABEL = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$")
+SAFE_RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_GPU_NAME = re.compile(r"^[A-Za-z0-9_]+$")
 MAX_RESULTS = 20
 COMMAND_TIMEOUT_SECONDS = 30
@@ -164,6 +165,32 @@ def resolve_state_file(
     if state_file is not None:
         return state_file, True
     return DEFAULT_STATE, False
+
+
+def _resolve_effective_label(
+    config_label: str,
+    *,
+    box: str | None,
+    state_file: Path | None,
+) -> str:
+    """Ensure every per-box state file carries its own label so inventory lookups cannot collide."""
+    if box is not None:
+        return box
+    if state_file is not None:
+        if state_file.expanduser().resolve(strict=False) == DEFAULT_STATE.expanduser().resolve(strict=False):
+            return config_label
+        derived = state_file.stem
+        if not SAFE_LABEL.fullmatch(derived):
+            raise PlanError(
+                "--state-file filename stem must contain 1-63 safe letters, digits, dots, underscores, or hyphens"
+            )
+        if derived == config_label:
+            raise PlanError(
+                f"custom --state-file stem {derived!r} must differ from the default config label "
+                "to avoid colliding with another box"
+            )
+        return derived
+    return config_label
 
 
 def _is_number(value: object) -> bool:
@@ -1105,13 +1132,12 @@ def _validate_credit_gate_args(
     planned_hours: float | None,
     planned_boxes: int | None,
     pilot_usd: float | None,
-) -> tuple[bool, Decimal, int, Decimal]:
-    enabled = check_credit or planned_hours is not None or planned_boxes is not None or pilot_usd is not None
-    if not enabled:
-        return False, Decimal(0), 1, Decimal(0)
-    if planned_hours is None:
+    default_planned_hours: float | int,
+) -> tuple[Decimal, int, Decimal]:
+    if (check_credit or planned_boxes is not None or pilot_usd is not None) and planned_hours is None:
         raise PlanError("credit gate requires --planned-hours")
-    if not _is_number(planned_hours) or not math.isfinite(float(planned_hours)) or float(planned_hours) <= 0:
+    effective_hours = default_planned_hours if planned_hours is None else planned_hours
+    if not _is_number(effective_hours) or not math.isfinite(float(effective_hours)) or float(effective_hours) <= 0:
         raise PlanError("--planned-hours must be a finite number greater than zero")
     boxes = 1 if planned_boxes is None else planned_boxes
     if not isinstance(boxes, int) or isinstance(boxes, bool) or boxes < 1:
@@ -1119,7 +1145,7 @@ def _validate_credit_gate_args(
     pilot = 0.0 if pilot_usd is None else pilot_usd
     if not _is_number(pilot) or not math.isfinite(float(pilot)) or float(pilot) < 0:
         raise PlanError("--pilot-usd must be a finite number >= 0")
-    return True, Decimal(str(planned_hours)), boxes, Decimal(str(pilot))
+    return Decimal(str(effective_hours)), boxes, Decimal(str(pilot))
 
 
 CREDIT_GATE_USABLE_FRACTION = Decimal("0.85")
@@ -1161,30 +1187,63 @@ def _check_credit_gate(
     }
 
 
-def _is_valid_verified_file(marker: Path) -> bool:
+def _verify_output_marker(
+    output_dir: Path,
+    *,
+    expected_instance_id: int,
+    expected_run: str | None,
+) -> None:
+    marker = output_dir / "VERIFIED"
     if marker.is_symlink() or not marker.is_file():
-        return False
+        raise PlanError(
+            f"destroy refused: no valid VERIFIED manifest found in {output_dir}; "
+            "fetch and verify outputs first, or pass --force-unverified in addition to --ack-data-loss"
+        )
     try:
         content = marker.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return False
-    lines = [line for line in content.splitlines() if line.strip()]
-    return bool(lines) and all(SHA256_MANIFEST_LINE.fullmatch(line) for line in lines)
-
-
-def _has_verified_outputs(output_dir: Path, *, exact_dir: bool) -> bool:
-    if _is_valid_verified_file(output_dir / "VERIFIED"):
-        return True
-    if exact_dir or output_dir.is_symlink() or not output_dir.is_dir():
-        return False
-    try:
-        children = sorted(output_dir.iterdir())
-    except OSError:
-        return False
-    return any(
-        not child.is_symlink() and child.is_dir() and _is_valid_verified_file(child / "VERIFIED")
-        for child in children
-    )
+    except (OSError, UnicodeDecodeError) as error:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} is unreadable") from error
+    recorded_instance: int | None = None
+    recorded_run: str | None = None
+    manifest_count = 0
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            header = line[1:].strip()
+            if header.startswith("instance_id="):
+                if recorded_instance is not None:
+                    raise PlanError(f"destroy refused: duplicate instance_id in VERIFIED manifest ({marker})")
+                recorded_instance = _positive_id(header.split("=", 1)[1].strip())
+                if recorded_instance is None:
+                    raise PlanError(f"destroy refused: invalid instance_id in VERIFIED manifest ({marker})")
+            elif header.startswith("run="):
+                if recorded_run is not None:
+                    raise PlanError(f"destroy refused: duplicate run name in VERIFIED manifest ({marker})")
+                candidate_run = header.split("=", 1)[1].strip()
+                if not SAFE_RUN_NAME.fullmatch(candidate_run):
+                    raise PlanError(f"destroy refused: invalid run name in VERIFIED manifest ({marker})")
+                recorded_run = candidate_run
+            else:
+                raise PlanError(f"destroy refused: unexpected header in VERIFIED manifest ({marker})")
+            continue
+        if not SHA256_MANIFEST_LINE.fullmatch(raw):
+            raise PlanError(f"destroy refused: malformed entry in VERIFIED manifest ({marker})")
+        manifest_count += 1
+    if manifest_count == 0:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} contains no verified files")
+    if recorded_instance != expected_instance_id:
+        raise PlanError(
+            f"destroy refused: VERIFIED manifest in {output_dir} is stamped for instance {recorded_instance}, "
+            f"not instance {expected_instance_id}"
+        )
+    want_run = output_dir.name if expected_run is None else expected_run
+    if recorded_run != want_run:
+        raise PlanError(
+            f"destroy refused: VERIFIED manifest in {output_dir} is stamped for run {recorded_run!r}, "
+            f"not run {want_run!r}"
+        )
 
 
 def _default_box_output_dir(box: str | None) -> Path:
@@ -1496,11 +1555,12 @@ def run_create(
     if _positive_id(offer_id) is None:
         raise PlanError("offer ID must be a positive integer")
     _check_polling(readiness_timeout_seconds, poll_interval_seconds)
-    credit_enabled, hours_dec, boxes_int, pilot_dec = _validate_credit_gate_args(
+    hours_dec, boxes_int, pilot_dec = _validate_credit_gate_args(
         check_credit=check_credit,
         planned_hours=planned_hours,
         planned_boxes=planned_boxes,
         pilot_usd=pilot_usd,
+        default_planned_hours=config["rental"]["max_runtime_hours"],
     )
     effective_state = DEFAULT_STATE if state_file is None else state_file
     requested_state = effective_state.expanduser().resolve(strict=False)
@@ -1517,9 +1577,7 @@ def run_create(
             offer_id,
             state_path=path,
             no_price_ceiling=no_price_ceiling,
-            credit_gate=(
-                (hours_dec, boxes_int, pilot_dec) if credit_enabled else None
-            ),
+            credit_gate=(hours_dec, boxes_int, pilot_dec),
             binary=binary,
             runner=runner,
             readiness_timeout_seconds=readiness_timeout_seconds,
@@ -2092,6 +2150,7 @@ def run_destroy(
     acknowledge_data_loss: bool,
     force_unverified: bool = False,
     output_dir: Path | None = None,
+    run_name: str | None = None,
     box: str | None = None,
     state_file: Path | None = None,
     binary: str = "vastai",
@@ -2102,6 +2161,8 @@ def run_destroy(
         raise PlanError("instance ID must be a positive integer")
     if acknowledge_data_loss is not True:
         raise PlanError("destroy requires explicit --ack-data-loss acknowledgement")
+    if run_name is not None and not SAFE_RUN_NAME.fullmatch(run_name):
+        raise PlanError("--run must contain 1-128 safe letters, digits, dots, underscores, or hyphens")
     path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
@@ -2115,12 +2176,17 @@ def run_destroy(
         if state["instance_id"] != instance_id or _instance_id(instance) != instance_id:
             raise PlanError("destroy target must exactly match the recorded instance ID")
         if not force_unverified:
-            target_dir = output_dir if output_dir is not None else _default_box_output_dir(box)
-            if not _has_verified_outputs(target_dir, exact_dir=output_dir is not None):
+            if output_dir is None and run_name is None:
                 raise PlanError(
-                    f"destroy refused: no valid VERIFIED manifest found in {target_dir}; "
-                    "fetch and verify outputs first, or pass --force-unverified in addition to --ack-data-loss"
+                    "destroy refused: pass --output-dir PATH or --run NAME pointing to a VERIFIED output "
+                    "directory (or pass --force-unverified in addition to --ack-data-loss)"
                 )
+            target_dir = output_dir if output_dir is not None else (_default_box_output_dir(box) / run_name)  # type: ignore[operator]
+            _verify_output_marker(
+                target_dir,
+                expected_instance_id=instance_id,
+                expected_run=run_name,
+            )
         state["status"] = "destroy_requested"
         _write_state(path, state)
         try:
@@ -2457,6 +2523,11 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=None,
         help="local output directory to check for VERIFIED before destroy",
     )
+    destroy.add_argument(
+        "--run",
+        default=None,
+        help="run name whose local output dir must contain a VERIFIED manifest for this instance",
+    )
     reconcile = commands.add_parser("reconcile", parents=[common], allow_abbrev=False)
     reconcile.add_argument(
         "--confirm-no-instance-and-no-pending-create-after-review",
@@ -2487,8 +2558,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             price_caps.max_hourly_usd is None or price_caps.max_total_usd is None
         )
         config = load_config(args.config, price_caps=price_caps)
-        if args.box is not None:
-            config["label"] = args.box
+        config["label"] = _resolve_effective_label(
+            config["label"], box=args.box, state_file=args.state_file
+        )
         if uncapped:
             hourly_text = "none" if config["rental"]["max_hourly_usd"] is None else f"${config['rental']['max_hourly_usd']}"
             total_text = "none" if config["rental"]["max_total_usd"] is None else f"${config['rental']['max_total_usd']}"
@@ -2538,6 +2610,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 acknowledge_data_loss=args.ack_data_loss,
                 force_unverified=args.force_unverified,
                 output_dir=args.output_dir,
+                run_name=args.run,
                 box=args.box,
                 state_file=state_file,
                 binary=binary,

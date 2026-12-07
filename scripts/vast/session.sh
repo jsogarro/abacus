@@ -72,7 +72,9 @@ mismatched = sorted(k for k in set(remote) & set(local) if remote[k] != local[k]
 if missing or extra or mismatched:
     print(f"sha256 mismatch: missing={missing} extra={extra} mismatched={mismatched}", file=sys.stderr)
     sys.exit(1)
-canonical = "".join(f"{local[k]}  ./{k}\n" for k in sorted(local))
+canonical = f"# instance_id={sys.argv[2]}\n# run={sys.argv[3]}\n" + "".join(
+    f"{local[k]}  ./{k}\n" for k in sorted(local)
+)
 tmp = os.path.join(root, ".VERIFIED.tmp")
 with open(tmp, "w", encoding="utf-8") as out:
     out.write(canonical)
@@ -94,7 +96,6 @@ MAX_HOURLY_ARG=""
 MAX_TOTAL_ARG=""
 NO_PRICE_CEILING=0
 FORCE_UNVERIFIED=0
-CHECK_CREDIT=0
 PLANNED_HOURS=""
 PLANNED_BOXES=""
 PILOT_USD=""
@@ -381,9 +382,14 @@ for o in json.loads(sys.argv[1])["offers"]:
     printf 'Offer %s: %s, %s vCPUs, $%s/h, about $%s for a full max-runtime session.\n' "$id" "$gpu" "$vcpus" "$hourly" "$total"
     print_caps
     confirm "Rent offer $id now?" || die "aborted; nothing was rented"
-    local create_args=(--offer-id "$id" --acknowledge-manual-runtime)
-    if (( CHECK_CREDIT )); then create_args+=(--check-credit); fi
-    if [[ -n "$PLANNED_HOURS" ]]; then create_args+=(--planned-hours "$PLANNED_HOURS"); fi
+    local planned_hours create_args
+    planned_hours="${PLANNED_HOURS:-$(jget rental.max_runtime_hours < "$CONFIG")}"
+    create_args=(
+        --offer-id "$id"
+        --acknowledge-manual-runtime
+        --check-credit
+        --planned-hours "$planned_hours"
+    )
     if [[ -n "$PLANNED_BOXES" ]]; then create_args+=(--planned-boxes "$PLANNED_BOXES"); fi
     if [[ -n "$PILOT_USD" ]]; then create_args+=(--pilot-usd "$PILOT_USD"); fi
     created="$(manage create "${create_args[@]}")" \
@@ -456,11 +462,6 @@ if [[ "$actual_sha" != "$sha" ]]; then
     echo "error: HEAD SHA mismatch (expected $sha, got $actual_sha)" >&2
     exit 1
 fi
-git -C "$src" fetch -q origin main
-if ! git -C "$src" merge-base --is-ancestor "$sha" origin/main; then
-    echo "error: source_sha $sha is not an ancestor of origin/main" >&2
-    exit 1
-fi
 source_tree="$(git -C "$src" rev-parse 'HEAD^{tree}')"
 if [[ ! "$source_tree" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
     echo "error: invalid HEAD tree hash: $source_tree" >&2
@@ -494,7 +495,7 @@ up() {
             --yes) YES=1 ;;
             --budget-reviewed) BUDGET_REVIEWED=1 ;;
             --no-price-ceiling) NO_PRICE_CEILING=1 ;;
-            --check-credit) CHECK_CREDIT=1 ;;
+            --check-credit) : ;;
             --box)
                 [[ -n "${2:-}" ]] || die "--box needs a label"
                 BOX_LABEL="$2"; shift ;;
@@ -536,6 +537,10 @@ up() {
     [[ "$sha" =~ $FULL_SHA ]] || die "source_sha in $CONFIG must be a full lowercase commit hash"
     git -C "$REPO_ROOT" cat-file -e "$sha^{commit}" 2>/dev/null \
         || die "this checkout does not have source_sha $sha; fetch it (or fix source_sha) before renting"
+    git -C "$REPO_ROOT" fetch -q origin main \
+        || die "could not fetch origin/main locally to verify source_sha $sha"
+    git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" origin/main \
+        || die "source_sha $sha is not an ancestor of origin/main; refusing to rent"
     state_status="$(state_field status)"
     INSTANCE_ID="$(state_field instance_id)"
     if [[ -z "$state_status" || "$state_status" == destroyed ]]; then
@@ -592,7 +597,7 @@ fetch_outputs() {
     fi
     remote_manifest="$(ssh_as "$OPERATOR" 'cd "$HOME/abacus/outputs/'"$run"'" && find . -type f ! -name VERIFIED -exec sha256sum {} + | LC_ALL=C sort -k 2')" \
         || { rm -rf "${dest_dir:?}"; die "could not compute SHA-256 manifest for outputs/$run on the VM"; }
-    if ! printf '%s\n' "$remote_manifest" | python3 -c "$VERIFY_SHA256_PY" "$dest_dir"; then
+    if ! printf '%s\n' "$remote_manifest" | python3 -c "$VERIFY_SHA256_PY" "$dest_dir" "$INSTANCE_ID" "$run"; then
         rm -rf "${dest_dir:?}"
         die "SHA-256 verification failed for $run; no VERIFIED marker written; nothing was stopped or destroyed"
     fi
@@ -675,7 +680,7 @@ down() {
         confirm "Destroy instance $INSTANCE_ID and everything on its disk?" || die "aborted; nothing was destroyed"
         local destroy_args=(--instance-id "$INSTANCE_ID" --ack-data-loss)
         if [[ -n "$run" ]]; then
-            destroy_args+=(--output-dir "$BOX_OUTPUTS_DIR/$run")
+            destroy_args+=(--run "$run" --output-dir "$BOX_OUTPUTS_DIR/$run")
         fi
         if (( nothing || FORCE_UNVERIFIED )); then
             destroy_args+=(--force-unverified)
