@@ -1221,9 +1221,9 @@ class CliRecordDirTests(unittest.TestCase):
 
     def test_cli_threads_benchmark_root_flag_and_env_to_plain_v2_launcher(self) -> None:
         fake_bundle = mock.Mock()
-        fake_v1 = mock.Mock(cells=())
-        fake_selection = mock.Mock(development_run=True)
         sentinel_benchmarks = (mock.Mock(name="bench_row"),)
+        fake_v1 = mock.Mock(cells=(), benchmarks=sentinel_benchmarks)
+        fake_selection = mock.Mock(development_run=True)
         clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
         base_argv = [
             "run-v2-validation",
@@ -1254,7 +1254,9 @@ class CliRecordDirTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 rc = cli.main([*base_argv, "--benchmark-root", "/tmp/bench-flag"])
         self.assertEqual(rc, 0)
-        load_bench.assert_called_once_with(Path("/tmp/bench-flag"), target_digest="d" * 64)
+        load_bench.assert_called_once_with(
+            Path("/tmp/bench-flag"), target_digest="d" * 64, tuning_freeze=fake_v1,
+        )
         self.assertEqual(v2_run.call_args.kwargs["benchmarks"], sentinel_benchmarks)
 
         # 2. ABACUS_BENCH_ROOT env var reaches run_v2_validation(benchmarks=...).
@@ -1274,7 +1276,9 @@ class CliRecordDirTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 rc = cli.main(base_argv)
         self.assertEqual(rc, 0)
-        load_bench.assert_called_once_with(Path("/tmp/bench-env"), target_digest="e" * 64)
+        load_bench.assert_called_once_with(
+            Path("/tmp/bench-env"), target_digest="e" * 64, tuning_freeze=fake_v1,
+        )
         self.assertEqual(v2_run.call_args.kwargs["benchmarks"], sentinel_benchmarks)
 
         # 3. Neither flag nor env -> benchmarks=().
