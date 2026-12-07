@@ -451,10 +451,12 @@ def validation_target_digest(bundle: LoadedBundle) -> str:
     inputs = bundle.inputs
     cpi_levels = inputs.levels[inputs.cpi_node]
     grid = inputs.levels.index
+    raw_bound = inputs.label_bound
+    label_bound = raw_bound.asfreq("M").to_timestamp(how="end") if isinstance(raw_bound, pd.Period) else raw_bound
     rows: list[tuple[int, pd.Timestamp, float]] = []
     for horizon in sorted(inputs.folds):
         windows = tuple(sorted(inputs.folds[horizon], key=lambda window: window.fold_id))
-        trim = scoreable_validation_origins(windows, horizon, label_bound=inputs.label_bound)
+        trim = scoreable_validation_origins(windows, horizon, label_bound=label_bound)
         for position, origin in zip(trim.positions, trim.origins, strict=True):
             if position < 0 or position + horizon >= len(cpi_levels):
                 raise RecordedBenchmarkError(

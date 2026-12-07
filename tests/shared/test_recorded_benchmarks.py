@@ -678,6 +678,11 @@ class ReplayCarryoverTests(unittest.TestCase):
         bumped = SimpleNamespace(inputs=SimpleNamespace(**{**bundle.inputs.__dict__, "levels": bumped_levels}))
         self.assertNotEqual(validation_target_digest(bumped), computed)
 
+        period_bound = SimpleNamespace(
+            inputs=SimpleNamespace(**{**bundle.inputs.__dict__, "label_bound": pd.Period("2009-12", freq="M")})
+        )
+        self.assertEqual(validation_target_digest(period_bound), computed)
+
     def test_target_digests_mapping_pins_individual_periods_and_refuses_conflicts(self):
         val_manifest = json.loads(
             (RECORDED_ROOT / "panels" / "benchmarks-validation" / PANEL_MANIFEST).read_text(encoding="utf-8")
