@@ -5095,7 +5095,7 @@ bundle written by `6a.PREGATE2` via `tuning/bundle.py` and `run-validation
 power screen is `power_screen.py` (`TypedEdge`, `PowerGraphRecord`,
 `FeasibilityReport`, `power_reference`, `power_namespace`, `power_screen_fold`,
 `run_power_family`, `build_power_raw_pairs`, `select_power_family`,
-`build_power_graph`, `feasibility_mde`, `feasibility_gate`). Arm 4's
+`build_power_graph`, `build_power_graphs_for_floors`, `feasibility_mde`, `feasibility_gate`). Arm 4's
 per-relation merge is `combine_typed_edge_index`. The v1.1 / v2.1 lists are
 `power_registry.py` (`SCREEN_POLICY`, `V11Cell`, `V11Registry`,
 `neural_stage_profile_ids`, `neural_stage_ids`, `v11_baseline_id`,
@@ -5572,12 +5572,13 @@ screen still builds today's graph.
 - `run_power_family(inputs, definitions, *, floor) -> DataFrame`: the same
   columns as `run_granger_family`. `h = 1` calls `wild_hc3_pvalue`; `h > 1`
   calls `dependent_wild_hac_pvalue`.
-- `build_power_raw_pairs`, `select_power_family`, `build_power_graph`: cache at
-  the permissive floor, BH at 0.05 and 0.10 on the same family, type edges,
-  fall back only when both sets are empty. Relation-1 edges alone do not fall
-  back. `class TypedEdge(source, target, relation)` and `class
-  PowerGraphRecord`: candidate, raw and final digests are `digest_of_graph`
-  over the typed edge index.
+- `build_power_raw_pairs`, `select_power_family`, `build_power_graph`,
+  `build_power_graphs_for_floors(inputs, definitions, *, floors=DF_FLOORS)`:
+  cache at the permissive floor, filter per requested floor, BH at 0.05 and 0.10
+  on the same family, type edges, fall back only when both sets are empty.
+  Relation-1 edges alone do not fall back. `class TypedEdge(source, target,
+  relation)` and `class PowerGraphRecord`: candidate, raw and final digests are
+  `digest_of_graph` over the typed edge index.
 - `power_screen_n_obs(inputs, definitions, *, floor) -> int`: the design-row
   count shared by every admissible pair that clears the floor, before any
   p-value. The test launcher's gate reads this number.
