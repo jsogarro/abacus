@@ -119,7 +119,7 @@ class FakeVastCli:
         start_detail_statuses: list[str | None] | None = None,
         ssh_keys: list[dict[str, object]] | None = None,
         stop_verification_fails: bool = False,
-        credit: float | None = None,
+        credit: float | None = 1000.0,
     ) -> None:
         self.inventories = list(inventories or [[]])
         self.last_inventory: list[dict[str, object]] = []
@@ -590,7 +590,11 @@ class LifecycleTests(unittest.TestCase):
         self.addCleanup(setattr, vast_manage, "DEFAULT_LOCK_PATH", original_lock_path)
         outputs_dir = Path(self.temporary_directory.name) / "vast-outputs" / "verified-run"
         outputs_dir.mkdir(parents=True)
-        (outputs_dir / "VERIFIED").write_text("a" * 64 + "  ./timing.json\n", encoding="utf-8")
+        (outputs_dir / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=verified-run\n" + "a" * 64 + "  ./timing.json\n",
+            encoding="utf-8",
+        )
+        self.verified_output_dir = outputs_dir
         env_patcher = mock.patch.dict(
             os.environ,
             {
@@ -931,6 +935,7 @@ class LifecycleTests(unittest.TestCase):
             self.config,
             771122,
             acknowledge_data_loss=True,
+            output_dir=self.verified_output_dir,
             state_file=self.state_file,
             runner=cli,
         )
@@ -1202,6 +1207,7 @@ class LifecycleTests(unittest.TestCase):
 
         result = vast_manage.run_destroy(
             self.config, 771122, acknowledge_data_loss=True,
+            output_dir=self.verified_output_dir,
             state_file=self.state_file, runner=cli,
         )
         self.assertTrue(result["destroyed"])
@@ -1218,6 +1224,7 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(vast_manage.PlanError, "state remains blocked"):
             vast_manage.run_destroy(
                 self.config, 771122, acknowledge_data_loss=True,
+                output_dir=self.verified_output_dir,
                 state_file=self.state_file, runner=cli,
             )
         state = json.loads(self.state_file.read_text(encoding="utf-8"))
@@ -1250,11 +1257,13 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(vast_manage.PlanError, "destroy result is uncertain"):
             vast_manage.run_destroy(
                 self.config, 771122, acknowledge_data_loss=True,
+                output_dir=self.verified_output_dir,
                 state_file=self.state_file, runner=cli,
             )
         with self.assertRaisesRegex(vast_manage.PlanError, "separate reconcile command"):
             vast_manage.run_destroy(
                 self.config, 771122, acknowledge_data_loss=True,
+                output_dir=self.verified_output_dir,
                 state_file=self.state_file, runner=cli,
             )
         self.assertEqual(sum(call[1:3] == ["destroy", "instance"] for call in cli.calls), 1)
@@ -1265,6 +1274,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(reconciliation["resolution"], "recorded_instance_present")
         result = vast_manage.run_destroy(
             self.config, 771122, acknowledge_data_loss=True,
+            output_dir=self.verified_output_dir,
             state_file=self.state_file, runner=cli,
         )
         self.assertTrue(result["destroyed"])
@@ -1863,10 +1873,20 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
             side_effect=lambda binary, args, *, runner=None: orig_run_cli(binary, args, runner=cli),
         )
 
-    def write_verified(self, directory: Path) -> Path:
+    def write_verified(
+        self,
+        directory: Path,
+        *,
+        instance_id: int = 771122,
+        run_name: str | None = None,
+    ) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
         marker = directory / "VERIFIED"
-        marker.write_text("a" * 64 + "  ./timing.json\n", encoding="utf-8")
+        effective_run = directory.name if run_name is None else run_name
+        marker.write_text(
+            f"# instance_id={instance_id}\n# run={effective_run}\n" + "a" * 64 + "  ./timing.json\n",
+            encoding="utf-8",
+        )
         return marker
 
     # --- 1. Per-box state files ---
@@ -1933,6 +1953,8 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
             if args == ["show", "ssh-keys", "--raw"]:
                 return subprocess.CompletedProcess(command, 0, json.dumps([{"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}]), "")
+            if args == ["show", "user", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps({"credit": 500.0}), "")
             if args == ["show", "instances", "--raw"]:
                 return subprocess.CompletedProcess(command, 0, json.dumps(live_inventory), "")
             if args[:2] == ["search", "offers"]:
@@ -1988,10 +2010,10 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
             self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
 
             # Verified marker on head authorizes destroying head only, never spare.
-            self.write_verified(self.outputs_dir / "head" / "run-1")
+            self.write_verified(self.outputs_dir / "head" / "run-1", instance_id=101, run_name="run-1")
             cd_spare, _, err_spare = self.run_cli(
                 "destroy", "--config", str(self.config_path), "--box", "spare",
-                "--instance-id", "202", "--ack-data-loss",
+                "--instance-id", "202", "--ack-data-loss", "--run", "run-1",
             )
             self.assertEqual(cd_spare, 2)
             self.assertIn("VERIFIED", err_spare)
@@ -1999,11 +2021,65 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
 
             cd_head, _, err_head = self.run_cli(
                 "destroy", "--config", str(self.config_path), "--box", "head",
-                "--instance-id", "101", "--ack-data-loss",
+                "--instance-id", "101", "--ack-data-loss", "--run", "run-1",
             )
             self.assertEqual(cd_head, 0, err_head)
             self.assertEqual(json.loads(head_state_path.read_text())["status"], "destroyed")
             self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
+
+    def test_state_file_without_box_derives_label_from_stem_and_never_adopts_head_box(self) -> None:
+        head_instance = valid_instance(101, label="abacus-gpu", actual_status="running")
+        live_inventory: list[dict[str, object]] = [head_instance]
+        base_offer = valid_offer()
+
+        def fake_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            args = command[1:]
+            if args == ["--version"]:
+                return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
+            if args == ["show", "ssh-keys", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps([{"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}]), "")
+            if args == ["show", "user", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps({"credit": 500.0}), "")
+            if args == ["show", "instances", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps(live_inventory), "")
+            if args[:2] == ["search", "offers"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps([base_offer]), "")
+            if args[:2] == ["create", "instance"]:
+                label = args[args.index("--label") + 1]
+                live_inventory.append(valid_instance(202, label=label, actual_status="running"))
+                return subprocess.CompletedProcess(command, 0, json.dumps({"success": True, "new_contract": 202}), "")
+            if len(args) == 4 and args[:2] == ["show", "instance"] and args[3] == "--raw":
+                inst_id = int(args[2])
+                inst = next(item for item in live_inventory if item["id"] == inst_id)
+                return subprocess.CompletedProcess(command, 0, json.dumps(inst), "")
+            raise AssertionError(f"unexpected command: {command}")
+
+        spare_path = self.tmp / "spare-box.json"
+        colliding_path = self.tmp / "abacus-gpu.json"
+        with self.patch_cli(fake_runner):
+            # Stem colliding with the default config label must be refused.
+            c_bad, _, err_bad = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--state-file", str(colliding_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c_bad, 2)
+            self.assertIn("label", err_bad.lower())
+
+            # Distinct stem creates its own instance labeled "spare-box" and never adopts head 101.
+            c_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--state-file", str(spare_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c_ok, 0, err_ok)
+            result = json.loads(out_ok)
+            self.assertTrue(result["created"])
+            self.assertEqual(result["instance_id"], 202)
+            self.assertEqual(result["label"], "spare-box")
+            saved = json.loads(spare_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["label"], "spare-box")
+            self.assertEqual(saved["instance_id"], 202)
 
     # --- 2. Per-run price caps ---
 
@@ -2114,10 +2190,61 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         with self.patch_cli(cli):
             code, _, err = self.run_cli(
                 "destroy", "--config", str(self.config_path),
-                "--instance-id", "771122", "--ack-data-loss",
+                "--instance-id", "771122", "--ack-data-loss", "--run", "run-1",
             )
         self.assertEqual(code, 2)
         self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+    def test_destroy_requires_output_dir_or_run_and_rejects_stale_verified(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        # Stale VERIFIED in an old child dir must NOT allow destroy when --output-dir / --run is omitted.
+        self.write_verified(self.outputs_dir / "last-month", instance_id=771122, run_name="last-month")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("--output-dir", err)
+        self.assertIn("--run", err)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # VERIFIED stamped for a different instance_id is refused.
+        self.write_verified(self.outputs_dir / "wrong-inst", instance_id=999999, run_name="wrong-inst")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "wrong-inst",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("instance", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # VERIFIED stamped for a different run name is refused.
+        self.write_verified(self.outputs_dir / "run-new", instance_id=771122, run_name="run-old")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "run-new",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("run", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # VERIFIED matching both instance_id and run succeeds.
+        self.write_verified(self.outputs_dir / "run-ok", instance_id=771122, run_name="run-ok")
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "run-ok",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["destroyed"])
 
     def test_destroy_allows_force_unverified_only_with_ack_data_loss(self) -> None:
         config = vast_manage.validate_config(valid_config())
@@ -2241,6 +2368,43 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertIn("18.00", err2)
         self.assertIn("PASS", err2)
         self.assertTrue(json.loads(out2)["created"])
+
+    def test_credit_gate_always_runs_on_create_and_fails_closed_when_credit_unreadable(self) -> None:
+        # Plain create (no --check-credit, no --planned-hours) must STILL check credit and fail closed.
+        cli_unreadable = FakeVastCli(offers=[valid_offer()], credit=None)
+        with self.patch_cli(cli_unreadable):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("credit", err.lower())
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_unreadable.calls))
+        self.assertFalse(self.default_state.exists())
+
+        # Default offer is $1.25/h * 12h = $15.00 projected; $10 credit (usable $8.50) must FAIL.
+        cli_low = FakeVastCli(offers=[valid_offer()], credit=10.0)
+        with self.patch_cli(cli_low):
+            code_low, _, err_low = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+        self.assertEqual(code_low, 2)
+        self.assertIn("FAIL", err_low)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_low.calls))
+
+        # Sufficient credit passes and prints PASS + reserve even without --check-credit.
+        cli_ok = FakeVastCli(offers=[valid_offer()], credit=100.0)
+        with self.patch_cli(cli_ok):
+            code_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertIn("PASS", err_ok)
+        self.assertIn("15.00", err_ok)
+        self.assertTrue(json.loads(out_ok)["created"])
 
 
 if __name__ == "__main__":

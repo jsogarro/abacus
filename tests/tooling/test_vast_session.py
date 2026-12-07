@@ -168,6 +168,10 @@ esac""")
         (fake / "fake_head_sha").write_text(SHA + "\n", encoding="utf-8")
         (fake / "fake_head_tree").write_text("2" * 40 + "\n", encoding="utf-8")
         stub(self.bin, "git", log + """
+if [[ "${VM_SIDE:-0}" == 1 && "$*" == *"fetch"*"origin"* ]]; then
+  echo "fatal: could not read Username for 'https://github.com': No such device or address" >&2
+  exit 128
+fi
 if [[ "$*" == *"merge-base --is-ancestor"* ]]; then
   [[ -f "%(f)s/not_on_main" ]] && exit 1
   exit 0
@@ -206,13 +210,13 @@ if [[ "$*" == *"python3 -"* ]]; then
   name="$(basename "$(echo "${@: -1}" | tr -d '"')")"
   exec python3 "%(f)s/summary.py" "%(f)s/remote/$name"
 fi
-if [[ "$*" == *"bash -s --"* ]] && grep -q "merge-base --is-ancestor" "$inp" 2>/dev/null; then
+if [[ "$*" == *"bash -s --"* ]] && grep -q "HEAD SHA mismatch" "$inp" 2>/dev/null; then
   args=()
   seen=0
   for tok in "$@"; do
     if (( seen )); then args+=("$tok"); elif [[ "$tok" == "--" ]]; then seen=1; fi
   done
-  HOME="%(f)s/remote_home" bash "$inp" "${args[@]}"
+  VM_SIDE=1 HOME="%(f)s/remote_home" bash "$inp" "${args[@]}"
   exit $?
 fi
 if [[ "$*" == *" true" && -f "%(f)s/ssh_hang" ]]; then /bin/sleep 30; fi
@@ -640,6 +644,8 @@ class SessionPerBoxCapsAndSha256Tests(SessionLifecycleHarness):
         verified = self.outputs / "run-1/VERIFIED"
         self.assertTrue(verified.is_file())
         text = verified.read_text(encoding="utf-8")
+        self.assertIn("# instance_id=123", text)
+        self.assertIn("# run=run-1", text)
         self.assertIn("./timing.json", text)
         self.assertIn("./nb/out.ipynb", text)
         self.assertRegex(text, r"(?m)^[0-9a-f]{64}  \./timing\.json$")
@@ -683,6 +689,7 @@ class SessionPerBoxCapsAndSha256Tests(SessionLifecycleHarness):
         self.assertIn("--box head", destroy)
         self.assertIn("--instance-id 101", destroy)
         self.assertIn("--ack-data-loss", destroy)
+        self.assertIn("--run run-2", destroy)
         self.assertIn(f"--output-dir {self.outputs}/head/run-2", destroy)
 
     def test_state_file_forwarded_and_caps_flags_forwarded(self) -> None:
@@ -770,6 +777,31 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
             for p in self.fake.glob("stdin.*")
         ))
         self.assertFalse((self.fake / "remote_home/abacus/outputs/v21-run/provenance.json").exists())
+
+    def test_not_on_main_checked_on_operator_before_rent_new_and_vm_never_fetches_origin(self) -> None:
+        # Remove ready state so up would otherwise call rent_new -> manage create.
+        (self.home / ".abacus/vast/vast-instance.json").unlink()
+        (self.fake / "not_on_main").touch()
+        refused = self.session("up", "--yes", "--run", "v21-run")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("origin/main", refused.stderr)
+        self.assertEqual(self.called("manage create"), [])
+        self.assertEqual(self.called("manage plan"), [])
+
+        # On happy path (with VM_SIDE=1 fetch-origin trap armed), up checks origin/main locally before rent_new,
+        # always passes --check-credit to manage create, and never runs git fetch origin on the VM.
+        (self.fake / "not_on_main").unlink()
+        self.log.write_text("", encoding="utf-8")
+        ok = self.session("up", "--yes", "--run", "v21-run")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertOrder(
+            "git -C",
+            f"merge-base --is-ancestor {SHA} origin/main",
+            "manage create",
+        )
+        create_call = self.called("manage create")[0]
+        self.assertIn("--check-credit", create_call)
+        self.assertIn("--planned-hours 6", create_call)
 
 
 if __name__ == "__main__":
