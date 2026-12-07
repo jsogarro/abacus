@@ -322,10 +322,44 @@ def _reuse_pass1(
     return tuple(reused)
 
 
+class _SharedProviderPlaceholder:
+    """Slot-1 marker in a spawned v2 job: the worker reads the provider from its shared state."""
+
+
+_SHARED_PROVIDER: Final = _SharedProviderPlaceholder()
+
+
+def _resolve_provider(provider: object) -> object:
+    if isinstance(provider, _SharedProviderPlaceholder):
+        from ..model.walkforward import _spawned_shared
+
+        return _spawned_shared()
+    return provider
+
+
+def _shared_provider_payload(
+    jobs: Sequence[tuple[object, ...]],
+) -> tuple[list[tuple[object, ...]], object | None]:
+    shared_provider = (
+        jobs[0][1]
+        if jobs
+        and jobs[0][1] is not None
+        and not isinstance(jobs[0][1], _SharedProviderPlaceholder)
+        and all(job[1] is jobs[0][1] for job in jobs)
+        else None
+    )
+    if shared_provider is None:
+        return list(jobs), None
+    payload_jobs: list[tuple[object, ...]] = [
+        (job[0], _SHARED_PROVIDER, *job[2:]) for job in jobs
+    ]
+    return payload_jobs, shared_provider
+
+
 def _run_v2_job(job: tuple[object, ...]) -> object:
     """Top-level spawn target: one Pass 1 checkpoint fit or one Pass 2 fit."""
     kind = job[0]
-    provider, device = job[1], job[2]
+    provider, device = _resolve_provider(job[1]), job[2]
     if kind == "pilot":
         return _pilot_seconds(
             cast(DataProvider, provider),
@@ -363,7 +397,7 @@ def _run_v2_job(job: tuple[object, ...]) -> object:
 def _run_v2_job_with_losses(job: tuple[object, ...]) -> tuple[object, NDArray[np.float64]]:
     """Top-level spawn target returning ``(result, train_loss)`` for durable job records."""
     kind = job[0]
-    provider, device = job[1], job[2]
+    provider, device = _resolve_provider(job[1]), job[2]
     runner = ProviderStagedRunner(provider=cast(DataProvider, provider), device=cast(str, device))
     if kind == "checkpoints":
         _, _, _, cell, base_id, seed, fold_id, head, neural, lam, floor, checkpoints = job
@@ -517,10 +551,14 @@ def _dispatch(
                 (_run_v2_job(job) for job in jobs), label=progress, total=len(jobs),
             )
         device = "cuda" if any(job[2] == "cuda" for job in jobs) else "cpu"
+        payload_jobs, shared_provider = _shared_provider_payload(jobs)
         with cuda_determinism(device):
-            return _collect_with_progress(
-                _map_spawned(_run_v2_job, list(jobs), workers), label=progress, total=len(jobs),
+            mapped = (
+                _map_spawned(_run_v2_job, payload_jobs, workers, shared=shared_provider)
+                if shared_provider is not None
+                else _map_spawned(_run_v2_job, payload_jobs, workers)
             )
+            return _collect_with_progress(mapped, label=progress, total=len(jobs))
 
     total = len(jobs)
     label = progress or ""
@@ -569,12 +607,18 @@ def _dispatch(
             )
         else:
             device = "cuda" if any(job[2] == "cuda" for job in pending_jobs) else "cpu"
+            payload_jobs, shared_provider = _shared_provider_payload(pending_jobs)
             with cuda_determinism(device):
+                outcomes = (
+                    _map_spawned(_run_v2_job_with_losses, payload_jobs, workers, shared=shared_provider)
+                    if shared_provider is not None
+                    else _map_spawned(_run_v2_job_with_losses, payload_jobs, workers)
+                )
                 done = _collect_recorded(
                     results,
                     pending_indices,
                     pending_meta,
-                    _map_spawned(_run_v2_job_with_losses, pending_jobs, workers),
+                    outcomes,
                     record_store=record_store,
                     progress=progress,
                     label=label,

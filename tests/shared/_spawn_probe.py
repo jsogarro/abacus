@@ -60,3 +60,35 @@ def where_then_hold(item: int) -> int:
 def die(item: int) -> int:
     os._exit(1)
 
+
+def gpu_env(delay: float) -> tuple[int, str | None, str | None]:
+    if delay > 0:
+        time.sleep(delay)
+    return (
+        os.getpid(),
+        os.environ.get("CUDA_VISIBLE_DEVICES"),
+        os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+    )
+
+
+def gpu_env_barrier(item: tuple[str, int]) -> tuple[int, str | None, str | None]:
+    """Wait until every worker in the pool has started, then return its pid and GPU/MPS env."""
+    marker_dir, expected = item
+    root = Path(marker_dir)
+    (root / f"{os.getpid()}.ready").write_text("1")
+    deadline = time.monotonic() + 30.0
+    while len(list(root.glob("*.ready"))) < expected and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return (
+        os.getpid(),
+        os.environ.get("CUDA_VISIBLE_DEVICES"),
+        os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+    )
+
+
+def read_shared(item: int) -> tuple[object, int]:
+    from abacus_core.model import walkforward
+
+    return walkforward._spawned_shared(), item
+
+
