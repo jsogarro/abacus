@@ -240,6 +240,12 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: ABACUS_BENCH_ROOT if set, else none)"
         ),
     )
+    v2_validation.add_argument(
+        "--record-dir",
+        metavar="PATH",
+        default=None,
+        help="optional directory for durable per-job records, resume, and parent heartbeat",
+    )
     freeze = commands.add_parser(
         "freeze",
         help="build a freeze record from a verified bundle and a recorded selection",
@@ -954,6 +960,7 @@ def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
             bundle=bundle,
             benchmarks=benchmarks,
             allow_unregistered_device=arguments.allow_unregistered_device,
+            record_dir=arguments.record_dir,
         )
     except (
         ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,
@@ -1016,6 +1023,7 @@ def _run_v2_validation_command(arguments: argparse.Namespace) -> int:
             device=arguments.device,
             benchmarks=benchmarks,
             allow_unregistered_device=arguments.allow_unregistered_device,
+            record_dir=arguments.record_dir,
         )
     except (
         ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,

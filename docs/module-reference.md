@@ -5106,7 +5106,7 @@ bundle written by `6a.PREGATE2` via `tuning/bundle.py` and `run-validation
 power screen is `power_screen.py` (`TypedEdge`, `PowerGraphRecord`,
 `FeasibilityReport`, `power_reference`, `power_namespace`, `power_screen_fold`,
 `run_power_family`, `build_power_raw_pairs`, `select_power_family`,
-`build_power_graph`, `feasibility_mde`, `feasibility_gate`). Arm 4's
+`build_power_graph`, `build_power_graphs_for_floors`, `feasibility_mde`, `feasibility_gate`). Arm 4's
 per-relation merge is `combine_typed_edge_index`. The v1.1 / v2.1 lists are
 `power_registry.py` (`SCREEN_POLICY`, `V11Cell`, `V11Registry`,
 `neural_stage_profile_ids`, `neural_stage_ids`, `v11_baseline_id`,
@@ -5464,12 +5464,20 @@ decision in the provider — and it adds only three things.
     served graph's own `df_floor` so a provider that ignored the argument cannot
     fit one floor while recording another. A provider failure propagates rather
     than becoming a score.
+  - `run_spec(cell, config_id, seed, folds, *, head, neural, lam, floor,
+    with_losses=False)`: fits one already-decoded `NeuralSpec` for v2 Pass 2
+    and v2.1 floor-cross. With `with_losses=True`, returns
+    `(record, train_loss)` where `train_loss` is a 1-D `float64` array of
+    per-epoch training losses (partial history on `TrainingDivergence`); the
+    default path is unchanged.
   - `run_checkpoints(cell, base_id, seed, folds, *, head, neural, lam, floor,
-    checkpoints=V2_EPOCH_CHECKPOINTS)`: one 200-epoch `fit_one_fold` with
-    checkpoints, returning one `ResultRecord` per checkpoint. Ids are
-    `{base_id}-E{k:03d}`. A checkpoint the fit reached is complete; one after
-    a `TrainingDivergence` is empty and incomplete, the way `run` marks a
-    diverged v1 candidate. `run` is unchanged.
+    checkpoints=V2_EPOCH_CHECKPOINTS, with_losses=False)`: one 200-epoch
+    `fit_one_fold` with checkpoints, returning one `ResultRecord` per
+    checkpoint. Ids are `{base_id}-E{k:03d}`. A checkpoint the fit reached is
+    complete; one after a `TrainingDivergence` is empty and incomplete, the
+    way `run` marks a diverged v1 candidate. With `with_losses=True`, returns
+    `(records, train_loss)` with the fit's per-epoch training losses. `run` is
+    unchanged.
   - `run_head_screen(horizon, head_id)` screens one A.7.1 head profile across
     every fold at the horizon through `screen_head` and returns a
     `HeadScreenRecord`. It refuses an unapproved head id.
@@ -5575,12 +5583,13 @@ screen still builds today's graph.
 - `run_power_family(inputs, definitions, *, floor) -> DataFrame`: the same
   columns as `run_granger_family`. `h = 1` calls `wild_hc3_pvalue`; `h > 1`
   calls `dependent_wild_hac_pvalue`.
-- `build_power_raw_pairs`, `select_power_family`, `build_power_graph`: cache at
-  the permissive floor, BH at 0.05 and 0.10 on the same family, type edges,
-  fall back only when both sets are empty. Relation-1 edges alone do not fall
-  back. `class TypedEdge(source, target, relation)` and `class
-  PowerGraphRecord`: candidate, raw and final digests are `digest_of_graph`
-  over the typed edge index.
+- `build_power_raw_pairs`, `select_power_family`, `build_power_graph`,
+  `build_power_graphs_for_floors(inputs, definitions, *, floors=DF_FLOORS)`:
+  cache at the permissive floor, filter per requested floor, BH at 0.05 and 0.10
+  on the same family, type edges, fall back only when both sets are empty.
+  Relation-1 edges alone do not fall back. `class TypedEdge(source, target,
+  relation)` and `class PowerGraphRecord`: candidate, raw and final digests are
+  `digest_of_graph` over the typed edge index.
 - `power_screen_n_obs(inputs, definitions, *, floor) -> int`: the design-row
   count shared by every admissible pair that clears the floor, before any
   p-value. The test launcher's gate reads this number.
@@ -5920,9 +5929,9 @@ on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
 - `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
   new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
-- `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
+- `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ..., record_dir=None) -> V2Selection`.
   The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
-  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Each Pass 1 horizon and Pass 2 cell then prints when its fits start, the first finished fit, every 500 fits, and the last, so a search of about 20 hours shows which cell is in progress. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
+  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Each Pass 1 horizon and Pass 2 cell then prints when its fits start, the first finished fit, every 500 fits, and the last, so a search of about 20 hours shows which cell is in progress. When `record_dir` is set, non-pilot jobs are persisted per job in the parent via `tuning/job_records.py` (with resume and parent heartbeat); `None` preserves the exact original path. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
   the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256.
   Selection, receipt and freeze paths must be fresh; existing evidence is not overwritten
@@ -6026,10 +6035,13 @@ below. This does not admit other `tuning` modules. Synthetic import cases in
   `seconds_per_fit`. Pass 2 omits the held CPI settings (lags 3, hidden 8,
   dropout 0), which reuse a Pass 1 checkpoint. Hours stay the serial total.
 - `run_v11_validation(..., workers=4, device="cuda")` and
-  `run_v21_validation(..., device="cuda")`: print the fit budget before
+  `run_v21_validation(..., device="cuda", record_dir=None)`: print the fit budget before
   fitting. v1.1 then prints each cell's neural stage and floor-cross as they
   start, the first finished fit, every 500 fits, and the last. v2.1 does the
-  same for the floor-30 search and for each floor-cross cell. A search can run
+  same for the floor-30 search and for each floor-cross cell, and when
+  `record_dir` is set threads one `JobRecordStore` across Pass 1, Pass 2, and
+  the floor-cross dispatches for per-job durability, resume, `train_loss`
+  persistence, and parent heartbeat. A search can run
   for about 20 hours, and these lines are what `docker logs` shows while it
   runs. The launchers write the power bundle when `bundle_out` is set, run the search,
   then write the sealed selection, `write_selection_receipt`, `build_freeze`
@@ -6055,6 +6067,44 @@ below. This does not admit other `tuning` modules. Synthetic import cases in
 
 **Tests:** `tests/shared/test_tuning_power_part_b.py`.
 
+### tuning/job_records.py
+
+Durable per-job record store, resume verification, per-epoch `train_loss`
+persistence, and atomic parent heartbeat for v2 / v2.1 validation runs. Each
+non-pilot job writes one immutable file `<record_dir>/<key>.pkl` in the parent
+process as soon as its result arrives, using `_write_durable` + `_fsync_dir`
+from `model/artefacts.py` with an embedded payload SHA-256. `train_loss` never
+enters `ResultRecord`, `selection_fingerprint`, the selection, its receipt, or
+the freeze.
+
+- `JOB_RECORD_SCHEMA = "abacus-v2-job-record-v1"`,
+  `HEARTBEAT_FILENAME = "heartbeat.json"`, `HEARTBEAT_INTERVAL_SECONDS = 30.0`
+- `class CorruptJobRecordError(ValueError)`: torn, unreadable, or
+  SHA-256-mismatched record file; `JobRecordStore.load_or_prune` deletes the
+  file and refits the job.
+- `class JobRecord(key, identity, result, train_loss, payload_sha256)`
+- `device_class_string(device)`: canonical JSON device-class string; prefers
+  NVML / `nvidia-smi` on CUDA so the parent avoids creating a CUDA context.
+- `job_identity(job, *, bundle_digest, code_digest, device_class)` and
+  `job_key(identity)`: deterministic identity mapping (covering kind, cell,
+  config/base id, seed, fold id, head, full resolved `NeuralSpec` including
+  locked lr/wd/epochs, lambda, floor, checkpoints, bundle digest,
+  `code_digest`, and device class) and its SHA-256 hex key.
+- `write_job_record(record_dir, key, identity, result, train_loss)` and
+  `read_job_record(path, *, expected_key=None, expected_identity=None)`:
+  atomic durable writer (refuses a second write to an existing key with
+  `ContractViolation`) and verifying reader (raises `CorruptJobRecordError` on
+  torn/hash-mismatched files, `ContractViolation` when a hash-verified file's
+  embedded identity disagrees with its filename or expected key).
+- `class HeartbeatWriter(record_dir, *, interval_seconds=30.0, ...)`: atomically
+  rewrites `<record_dir>/heartbeat.json` (`utc_time`, `pid`, `cell`, `done`,
+  `total`, `cumulative_done`) at each cell start/end and at most every 30 s.
+- `class JobRecordStore(record_dir, *, bundle_digest, code_digest,
+  device_class, heartbeat_interval=30.0)`: binds provenance and heartbeat for
+  `_dispatch` resume and per-result writes.
+
+**Tests:** `tests/shared/test_tuning_job_records.py`.
+
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
 The explicit command modes, and the only place a command's output is decided.
@@ -6075,10 +6125,11 @@ keeps the lighter import surface. The v2 test period is not a command here.
   `run-v2-validation --inputs PATH --v1-freeze PATH --expect PATH
   --mase-reference PATH --selection PATH --freeze-out PATH --freeze-id ID
   --device {cpu,cuda} [--workers N] [--allow-unregistered-device]
-  [--benchmark-root PATH]` (default: `ABACUS_BENCH_ROOT` if set, else none;
-  when set, verifies the recorded benchmark root with
-  `load_recorded_benchmark_freeze` and `validation_target_digest(bundle)`
-  before fitting and passes its rows as `benchmarks=`), and
+  [--benchmark-root PATH] [--record-dir PATH]` (`--benchmark-root` defaults to
+  `ABACUS_BENCH_ROOT` if set, else none; when set, verifies the recorded
+  benchmark root with `load_recorded_benchmark_freeze` and
+  `validation_target_digest(bundle)` before fitting and passes its rows as
+  `benchmarks=`), and
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
   bundle. `run-validation` compares the bundle's recorded `code_digest` with the
   running tree, records the pre-registration hash and start time in its selection,

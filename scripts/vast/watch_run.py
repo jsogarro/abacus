@@ -18,19 +18,21 @@ Each event goes to a Markdown log and a macOS notification. The box is never sto
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+import fnmatch
+import hashlib
 import json
+import math
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
-
 
 VAST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = VAST_DIR.parents[1]
@@ -46,10 +48,23 @@ INFRA_PATTERNS = (
     "CUDA out of memory", "OutOfMemoryError", "CUDA error: out of memory",
     "DeadKernelError", "Kernel died", "kernel died", "Killed",
     "No space left on device", "unspecified launch failure", "NCCL error",
+    "Can't initialize NVML", "NVML",
+    "CUDA driver initialization failed",
+    "no CUDA-capable device",
+    "CUDA unavailable", "CUDA is not available",
+    "torch.cuda.is_available() is False",
+    "BrokenProcessPool",
+    "cudaErrorDevicesUnavailable",
+    "nvidia-cuda-mps",
 )
 OOM_PATTERNS = INFRA_PATTERNS[:3]
 UNREACHABLE_LIMIT = 6  # consecutive polls without SSH while the box reports running
 CPU_PROGRESS_SECONDS = 60.0  # container CPU time that counts as progress while notebook.log is quiet
+HEARTBEAT_MAX_AGE_MINUTES = 10.0
+CREDIT_WARN_HOURS = 3.0
+CREDIT_CRIT_HOURS = 1.0
+SYNC_EXCLUDES = (".*.tmp", "*.partial")
+_MANIFEST_LINE = re.compile(r"([0-9a-fA-F]{64}) [ \*](.+)")
 
 
 def classify(timing: dict[str, Any], tail: str, *, stalled: bool = False) -> str:
@@ -90,7 +105,7 @@ class Budget:
 
     @classmethod
     def start(cls, spend_usd: float, hourly_usd: float, max_hours: float, extra_usd: float,
-              total_cap_usd: float | None = None) -> "Budget":
+              total_cap_usd: float | None = None) -> Budget:
         worst = hourly_usd * max_hours
         ceiling = spend_usd + worst + extra_usd
         return cls(ceiling_usd=ceiling if total_cap_usd is None else min(ceiling, total_cap_usd),
@@ -103,7 +118,7 @@ class Budget:
 
 @dataclass
 class Caps:
-    infra_retries: int = 2
+    infra_retries: int = 3
     code_fixes: int = 1
 
 
@@ -137,10 +152,17 @@ def launch_script(run: str, env: dict[str, str], max_hours: float) -> str:
 
 
 # Runs on the VM: one JSON line describing outputs/<run> and whether its processes are alive.
-PROBE_PY = r'''import json, os, subprocess, sys
+PROBE_PY = r'''import json, os, subprocess, sys, time
 run = sys.argv[1]
-d = os.path.expanduser("~/abacus/outputs/" + run)
-out = {"timing": None, "log_size": 0, "tail": ""}
+hb_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+base = os.path.expanduser("~/abacus")
+d = os.path.join(base, "outputs", run)
+out = {"timing": None, "log_size": 0, "tail": "", "heartbeat_age_seconds": None}
+hb = os.path.expanduser(hb_arg) if hb_arg else os.path.join(d, "heartbeat.json")
+if not os.path.isabs(hb):
+    hb = os.path.join(base, hb)
+if os.path.isfile(hb):
+    out["heartbeat_age_seconds"] = max(0.0, time.time() - os.path.getmtime(hb))
 t = os.path.join(d, "timing.json")
 if os.path.isfile(t):
     with open(t, encoding="utf-8") as f:
@@ -188,6 +210,123 @@ class Probe:
     tail: str
     alive: bool
     cpu_seconds: float = 0.0  # the run container's CPU time; a long cell writes no log lines
+    heartbeat_age_seconds: float | None = None
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    ok: bool
+    files_checked: int
+    missing: tuple[str, ...] = ()
+    mismatched: tuple[str, ...] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class CreditStatus:
+    credit_usd: float
+    burn_per_hour_usd: float
+
+    @property
+    def hours_left(self) -> float | None:
+        if self.burn_per_hour_usd <= 0:
+            return None
+        return self.credit_usd / self.burn_per_hour_usd
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def parse_user_credit(raw_json: str) -> float | None:
+    try:
+        value = json.loads(raw_json)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    return _finite_float(value.get("credit"))
+
+
+def parse_running_burn(raw_json: str) -> float | None:
+    try:
+        value = json.loads(raw_json)
+    except ValueError:
+        return None
+    if not isinstance(value, list):
+        return None
+    total = 0.0
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("actual_status") or item.get("cur_state") or "").strip().lower()
+        if status != "running":
+            continue
+        raw_dph = item.get("dph_total")
+        if raw_dph is None:
+            raw_dph = item.get("dph")
+        dph = _finite_float(raw_dph)
+        if dph is not None and dph > 0:
+            total += dph
+    return total
+
+
+def parse_sha256_manifest(text: str) -> dict[str, str]:
+    manifest: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = _MANIFEST_LINE.fullmatch(line)
+        if not match:
+            raise ValueError(f"malformed sha256sum line: {line!r}")
+        digest, raw_path = match.group(1).lower(), match.group(2)
+        manifest[raw_path.removeprefix("./")] = digest
+    return manifest
+
+
+def _is_sync_excluded(name: str) -> bool:
+    return any(fnmatch.fnmatch(name, pattern) for pattern in SYNC_EXCLUDES)
+
+
+def local_sha256_manifest(local_dir: Path) -> dict[str, str]:
+    manifest: dict[str, str] = {}
+    if not local_dir.is_dir():
+        return manifest
+    for root, _, filenames in os.walk(local_dir):
+        for filename in sorted(filenames):
+            if _is_sync_excluded(filename):
+                continue
+            path = Path(root) / filename
+            if path.is_symlink() or not path.is_file():
+                continue
+            hasher = hashlib.sha256()
+            with path.open("rb") as handle:
+                while chunk := handle.read(65536):
+                    hasher.update(chunk)
+            manifest[path.relative_to(local_dir).as_posix()] = hasher.hexdigest()
+    return manifest
+
+
+def compare_manifests(remote: dict[str, str], local: dict[str, str]) -> SyncResult:
+    missing = tuple(sorted(path for path in remote if path not in local))
+    mismatched = tuple(sorted(path for path, digest in remote.items() if path in local and local[path] != digest))
+    return SyncResult(
+        ok=not missing and not mismatched,
+        files_checked=len(remote),
+        missing=missing,
+        mismatched=mismatched,
+    )
+
+
+def remote_manifest_command(run: str) -> str:
+    excludes = " ".join(f"! -name {shlex.quote(pattern)}" for pattern in SYNC_EXCLUDES)
+    return (
+        f'd="$HOME/abacus/outputs/"{shlex.quote(run)}; '
+        f'if [ -d "$d" ]; then cd "$d" && find . -type f {excludes} -exec sha256sum {{}} +; fi'
+    )
 
 
 class Box:
@@ -235,15 +374,63 @@ class Box:
         command = ["ssh", *SSH_OPTS, "-p", self.port, f"{OPERATOR}@{self.host}", remote]
         return self._ok(command, input=stdin, timeout=timeout)
 
-    def probe(self, run: str) -> Probe | None:
+    def probe(self, run: str, heartbeat_file: str | None = None) -> Probe | None:
         if not self.resolve():
             return None
-        result = self.ssh(f"python3 - {shlex.quote(run)}", stdin=PROBE_PY)
+        command = f"python3 - {shlex.quote(run)}"
+        if heartbeat_file:
+            command += f" {shlex.quote(heartbeat_file)}"
+        result = self.ssh(command, stdin=PROBE_PY)
         try:
             value = json.loads(result.stdout) if result.returncode == 0 else None
-            return Probe(value["timing"], value["log_size"], value["tail"], value["alive"], value["cpu_seconds"])
+            return Probe(
+                value["timing"], value["log_size"], value["tail"], value["alive"],
+                value["cpu_seconds"], value.get("heartbeat_age_seconds"),
+            )
         except (ValueError, KeyError, TypeError):
             return None
+
+    def sync(self, run: str, local_dir: Path) -> SyncResult:
+        if not self.resolve():
+            return SyncResult(ok=False, files_checked=0, error="could not resolve SSH address")
+        local_dir.mkdir(parents=True, exist_ok=True)
+        ssh_cmd = " ".join(shlex.quote(arg) for arg in ["ssh", *SSH_OPTS, "-p", self.port])
+        rsync_cmd = [os.environ.get("RSYNC_BIN", "rsync"), "-a"]
+        for pattern in SYNC_EXCLUDES:
+            rsync_cmd.extend(["--exclude", pattern])
+        rsync_cmd.extend([
+            "-e", ssh_cmd,
+            f"{OPERATOR}@{self.host}:abacus/outputs/{run}/",
+            f"{local_dir}/",
+        ])
+        copied = self._ok(rsync_cmd, timeout=600)
+        if copied.returncode != 0:
+            return SyncResult(ok=False, files_checked=0, error=f"rsync failed (exit {copied.returncode})")
+        manifest_out = self.ssh(remote_manifest_command(run), timeout=300)
+        if manifest_out.returncode != 0:
+            return SyncResult(ok=False, files_checked=0, error=f"remote sha256sum failed (exit {manifest_out.returncode})")
+        try:
+            remote_hashes = parse_sha256_manifest(manifest_out.stdout)
+            local_hashes = local_sha256_manifest(local_dir)
+        except (OSError, ValueError) as error:
+            return SyncResult(ok=False, files_checked=0, error=str(error))
+        return compare_manifests(remote_hashes, local_hashes)
+
+    def credit_status(self) -> CreditStatus | None:
+        vastai = os.environ.get("VASTAI_BIN", "vastai")
+        user = self._ok([vastai, "show", "user", "--raw"], timeout=60)
+        if user.returncode != 0:
+            return None
+        credit = parse_user_credit(user.stdout)
+        if credit is None:
+            return None
+        instances = self._ok([vastai, "show", "instances", "--raw"], timeout=60)
+        if instances.returncode != 0:
+            return None
+        burn = parse_running_burn(instances.stdout)
+        if burn is None:
+            return None
+        return CreditStatus(credit_usd=credit, burn_per_hour_usd=burn)
 
     def launch(self, run: str, env: dict[str, str], max_hours: float) -> bool:
         return self.resolve() and self.ssh(launch_script(run, env, max_hours)).returncode == 0
@@ -351,7 +538,26 @@ def configured_total_cap() -> float | None:
 def notify(message: str) -> None:
     if shutil.which("osascript"):
         script = f"display notification {json.dumps(message)} with title \"Abacus run\""
-        subprocess.run(["osascript", "-e", script], check=False, capture_output=True)
+        try:
+            subprocess.run(["osascript", "-e", script], check=False, capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def send_hc_alert(
+    target: str,
+    message: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout: int = 30,
+) -> bool:
+    """Deliver an alert through `hc send <target> <message>`. Never raises."""
+    command = [os.environ.get("HC_BIN", "hc"), "send", target, message]
+    try:
+        result = runner(command, check=False, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 @dataclass
@@ -363,8 +569,13 @@ class Watcher:
     log_path: Path
     caps: Caps = field(default_factory=Caps)
     extra_usd: float = 50.0
-    interval: float = 300.0
+    interval: float = 120.0
     stall_minutes: float = 45.0
+    heartbeat_file: str | None = None
+    heartbeat_max_age_minutes: float = HEARTBEAT_MAX_AGE_MINUTES
+    hc_target: str | None = None
+    hc_sender: Callable[[str, str], Any] = send_hc_alert
+    sync_dir: Path | None = None
     outputs_dir: Path = REPO_ROOT / "vast-outputs"
     fix_model: str = "sonnet"
     fixer: Callable[..., str | None] = default_fixer
@@ -377,15 +588,88 @@ class Watcher:
     attempt: str = ""
     provisional: bool = False
     note: str = ""  # appended to the final alert, e.g. that the config now points at a fix
+    _credit_alert_tier: int = field(default=0, init=False)
 
-    def event(self, message: str, *, alert: bool = False) -> None:
+    def _record(self, message: str) -> str:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as log:
             log.write(f"- {stamp} {message}\n")
         print(f"{stamp} {message}", flush=True)
-        if alert:
+        return stamp
+
+    def event(self, message: str, *, alert: bool = False) -> None:
+        stamp = self._record(message)
+        if not alert:
+            return
+        try:
             self.notifier(message)
+        except Exception as error:  # noqa: BLE001 - a failing alert command must never stop the watcher
+            self._record(f"alert notifier failed ({type(error).__name__}: {error})")
+        if self.hc_target:
+            try:
+                ok = self.hc_sender(self.hc_target, f"{stamp} {message}")
+            except Exception as error:  # noqa: BLE001 - a failing alert command must never stop the watcher
+                self._record(f"hc alert to `{self.hc_target}` failed ({type(error).__name__}: {error})")
+            else:
+                if ok is False:
+                    self._record(f"hc alert to `{self.hc_target}` failed")
+
+    def alarm(self, message: str) -> None:
+        """Record and alert an operational alarm without triggering autofix or stopping the run."""
+        self.event(f"ALARM: {message}", alert=True)
+
+    def _probe(self) -> Probe | None:
+        if self.heartbeat_file is not None:
+            hb = self.heartbeat_file.replace("{run}", self.attempt)
+            return self.box.probe(self.attempt, hb)
+        return self.box.probe(self.attempt)
+
+    def _sync_poll(self) -> None:
+        if self.sync_dir is None:
+            return
+        sync_fn = getattr(self.box, "sync", None)
+        if sync_fn is None:
+            return
+        result: SyncResult = sync_fn(self.attempt, self.sync_dir / self.attempt)
+        if result.ok:
+            self.event(f"sync `{self.attempt}` OK ({result.files_checked} files verified)")
+            return
+        parts: list[str] = []
+        if result.error:
+            parts.append(result.error)
+        if result.missing:
+            parts.append(f"missing={','.join(result.missing[:5])}")
+        if result.mismatched:
+            parts.append(f"mismatched={','.join(result.mismatched[:5])}")
+        detail = "; ".join(parts) or "verification failed"
+        self.alarm(f"sync `{self.attempt}` MISMATCH ({detail})")
+
+    def _check_credit(self) -> None:
+        credit_fn = getattr(self.box, "credit_status", None)
+        if credit_fn is None:
+            return
+        status: CreditStatus | None = credit_fn()
+        if status is None or status.hours_left is None:
+            return
+        hours = status.hours_left
+        if hours >= CREDIT_WARN_HOURS:
+            self._credit_alert_tier = 0
+            return
+        if hours < CREDIT_CRIT_HOURS:
+            if self._credit_alert_tier < 2:
+                self._credit_alert_tier = 2
+                self.alarm(
+                    f"Vast credit critically low: ${status.credit_usd:.2f} left at "
+                    f"${status.burn_per_hour_usd:.2f}/h ({hours:.2f} h < {CREDIT_CRIT_HOURS:.0f} h)"
+                )
+            return
+        if self._credit_alert_tier < 1:
+            self._credit_alert_tier = 1
+            self.alarm(
+                f"Vast credit low: ${status.credit_usd:.2f} left at "
+                f"${status.burn_per_hour_usd:.2f}/h ({hours:.2f} h < {CREDIT_WARN_HOURS:.0f} h)"
+            )
 
     def spend(self) -> tuple[str | None, float | None, float | None]:
         status = self.box.status()
@@ -406,9 +690,11 @@ class Watcher:
         only at cell boundaries, and one cell can run for hours.
         """
         last_size, last_cpu, last_change, stalled, misses = -1, -1.0, self.clock(), False, 0
+        heartbeat_alarmed = False
         while True:
             self.sleep(self.interval)
-            probe = self.box.probe(self.attempt)
+            self._check_credit()
+            probe = self._probe()
             if probe is None:
                 misses += 1
                 actual, _, _ = self.spend()
@@ -417,14 +703,29 @@ class Watcher:
                     return actual or "unknown"
                 continue
             misses = 0
+            self._sync_poll()
             if probe.timing is not None:
                 return probe.timing, probe.tail, stalled
             if not probe.alive:  # the launcher died, or the stop finished, without writing timing.json
                 return {"exit_code": None}, probe.tail, True
+            if probe.heartbeat_age_seconds is not None:
+                if probe.heartbeat_age_seconds > self.heartbeat_max_age_minutes * 60:
+                    if not heartbeat_alarmed:
+                        age_min = probe.heartbeat_age_seconds / 60.0
+                        self.alarm(
+                            f"`{self.attempt}` heartbeat stale ({age_min:.1f} min > "
+                            f"{self.heartbeat_max_age_minutes:.0f} min)"
+                        )
+                        heartbeat_alarmed = True
+                else:
+                    heartbeat_alarmed = False
             if probe.log_size != last_size or probe.cpu_seconds - last_cpu >= CPU_PROGRESS_SECONDS:
                 last_size, last_cpu, last_change = probe.log_size, probe.cpu_seconds, self.clock()
             elif not stalled and self.clock() - last_change > self.stall_minutes * 60:
-                self.event(f"`{self.attempt}`: no log or CPU progress for {self.stall_minutes:.0f} min; stopping it")
+                self.event(
+                    f"`{self.attempt}`: no log or CPU progress for {self.stall_minutes:.0f} min; stopping it",
+                    alert=True,
+                )
                 self.box.stop_container(self.attempt)
                 stalled = True
 
@@ -464,7 +765,10 @@ class Watcher:
                 timing, tail, stalled = finished
                 category, restart = classify(timing, tail, stalled=stalled), False
                 copied = "outputs copied back" if self.box.fetch(self.attempt) else "outputs NOT copied back"
-                self.event(f"`{self.attempt}` ended: {category}, exit {timing.get('exit_code')}, {copied}")
+                self.event(
+                    f"`{self.attempt}` ended: {category}, exit {timing.get('exit_code')}, {copied}",
+                    alert=(category == "infra"),
+                )
             _, spend, _ = self.spend()
             action = decide(category, self.used, self.caps, budget, spend)
             if action == "finish":
@@ -525,10 +829,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env", action="append", default=[], metavar="ABACUS_6A_NAME=VALUE")
     parser.add_argument("--max-hours", type=float, required=True, help="per-attempt deadline")
     parser.add_argument("--extra-usd", type=float, default=50.0, help="spend allowed beyond one attempt's worst case")
-    parser.add_argument("--infra-retries", type=int, default=2)
+    parser.add_argument("--infra-retries", type=int, default=3)
     parser.add_argument("--code-fixes", type=int, default=1)
-    parser.add_argument("--interval", type=float, default=300.0, help="seconds between polls")
+    parser.add_argument("--interval", type=float, default=120.0, help="seconds between polls")
     parser.add_argument("--stall-minutes", type=float, default=45.0, help="setup alone idles ~30 min")
+    parser.add_argument(
+        "--heartbeat-file", default=None,
+        help="VM heartbeat path relative to ~/abacus (default outputs/<run>/heartbeat.json; {run} expands to attempt)",
+    )
+    parser.add_argument(
+        "--heartbeat-max-age-minutes", type=float, default=HEARTBEAT_MAX_AGE_MINUTES,
+        help="alarm if a live run's heartbeat is older than this many minutes",
+    )
+    parser.add_argument("--hc-target", default=None, help="herdr target for `hc send <target> <msg>` alerts")
+    parser.add_argument(
+        "--sync-dir", type=Path, default=REPO_ROOT / "vast-outputs" / "sync",
+        help="local directory for per-poll off-box rsync backups",
+    )
+    parser.add_argument("--no-sync", action="store_true", help="disable per-poll off-box rsync")
     parser.add_argument("--fix-model", default="sonnet")
     parser.add_argument("--log", type=Path, help="Markdown event log (default vast-outputs/<run>.watch.md)")
     args = parser.parse_args(argv)
@@ -536,6 +854,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--run must be 1-48 letters, digits, dots, underscores or hyphens")
     if args.max_hours <= 0:
         parser.error("--max-hours must be positive")
+    if args.interval <= 0:
+        parser.error("--interval must be positive")
+    if args.heartbeat_max_age_minutes <= 0:
+        parser.error("--heartbeat-max-age-minutes must be positive")
     try:
         env = parse_env(args.env)
     except argparse.ArgumentTypeError as error:
@@ -544,8 +866,10 @@ def main(argv: list[str] | None = None) -> int:
         run=args.run, env=env, max_hours=args.max_hours, box=Box(),
         log_path=args.log or REPO_ROOT / "vast-outputs" / f"{args.run}.watch.md",
         caps=Caps(args.infra_retries, args.code_fixes), extra_usd=args.extra_usd,
-        interval=args.interval, stall_minutes=args.stall_minutes, fix_model=args.fix_model,
-        total_cap_usd=configured_total_cap(),
+        interval=args.interval, stall_minutes=args.stall_minutes,
+        heartbeat_file=args.heartbeat_file, heartbeat_max_age_minutes=args.heartbeat_max_age_minutes,
+        hc_target=args.hc_target, sync_dir=None if args.no_sync else args.sync_dir,
+        fix_model=args.fix_model, total_cap_usd=configured_total_cap(),
     )
     return 0 if watcher.watch() == "success" else 1
 

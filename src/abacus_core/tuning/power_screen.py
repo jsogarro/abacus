@@ -69,6 +69,7 @@ __all__: tuple[str, ...] = (
     "build_power_raw_pairs",
     "select_power_family",
     "build_power_graph",
+    "build_power_graphs_for_floors",
     "feasibility_mde",
     "feasibility_gate",
 )
@@ -589,6 +590,22 @@ def build_power_graph(
     """Build one ``(fold, horizon, floor)`` power-screen graph."""
     cache = build_power_raw_pairs(inputs, definitions, floor=floor)
     return select_power_family(cache.table, inputs, definitions, floor=floor)
+
+
+def build_power_graphs_for_floors(
+    inputs: PairFamilyInputs,
+    definitions: GraphDefinitions,
+    *,
+    floors: Sequence[int] = DF_FLOORS,
+) -> tuple[PowerGraphRecord, ...]:
+    """Test once at the permissive floor, filter for each requested floor."""
+    requested = tuple(floors)
+    for floor in requested:
+        _require_floor(floor)
+    cache = build_power_raw_pairs(inputs, definitions)
+    return tuple(
+        select_power_family(cache.table, inputs, definitions, floor=floor) for floor in requested
+    )
 
 
 @dataclass(frozen=True, slots=True)

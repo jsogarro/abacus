@@ -34,9 +34,10 @@ setup.sh and preflight.sh need, and installs and configures the pinned NVIDIA
 Container Toolkit. Safe to rerun: a prepared host installs nothing and keeps
 Docker running. It never installs
 GPU drivers or Docker; those come from the VM image. It turns off automatic
-upgrades and holds the installed NVIDIA driver packages and the running
-kernel's packages. The NVIDIA Container Toolkit is pinned at install but not
-held. To take security updates on a long-lived box, release the holds:
+upgrades, stops and masks snapd, holds the installed NVIDIA driver packages
+and the running kernel's packages, and enables GPU persistence mode. The NVIDIA
+Container Toolkit is pinned at install but not held. To take security updates
+on a long-lived box, release the holds:
   apt-mark unhold $(apt-mark showhold)    # then apt-get upgrade, then reboot
 
 From a local checkout:
@@ -113,6 +114,22 @@ stop_automatic_upgrades() {
     systemctl stop apt-daily.service apt-daily-upgrade.service || true
 }
 
+# snapd's periodic refresh runs `systemctl daemon-reload`, which under Docker's systemd
+# cgroup driver resets GPU device permissions for the next new process inside a container
+# ("Can't initialize NVML"). Stop and mask snapd before any container starts.
+stop_and_mask_snapd() {
+    local unit=""
+    for unit in snapd.service snapd.socket snapd.seeded.service; do
+        systemctl stop "$unit" || printf 'warning: could not stop %s (absent on this image?)\n' "$unit" >&2
+        systemctl mask "$unit" || printf 'warning: could not mask %s (absent on this image?)\n' "$unit" >&2
+    done
+}
+
+# Persistence mode keeps the NVIDIA kernel driver loaded between worker pools.
+enable_gpu_persistence() {
+    nvidia-smi -pm 1 >/dev/null
+}
+
 wait_for_dpkg_lock() {
     local waited=0
     command -v fuser >/dev/null 2>&1 || return 0
@@ -182,6 +199,7 @@ main() {
     done
 
     stop_automatic_upgrades
+    stop_and_mask_snapd
     wait_for_dpkg_lock || return 1
     while IFS= read -r line; do
         [[ -n "$line" ]] && packages+=("$line")
@@ -206,6 +224,7 @@ main() {
         fail "Docker does not list the nvidia runtime after configuration"
         return 1
     }
+    enable_gpu_persistence
     ensure_operator "$operator"
     printf 'host prep complete: operator %s, NVIDIA Container Toolkit %s\n' "$operator" "$TOOLKIT_VERSION"
 }

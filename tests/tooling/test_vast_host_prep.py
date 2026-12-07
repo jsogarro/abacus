@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from _vast_helpers import stub as write_stub
-
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST_PREP_SCRIPT = ROOT / "scripts/vast/host_prep.sh"
@@ -43,8 +42,9 @@ class HostPrepHarness:
         flag = lambda name: f'[[ -e "{self.flags}/{name}" ]]'  # noqa: E731
         write_stub(self.bin, "uname", f'[[ "$1" == "-r" ]] && echo 6.8.0-1-generic || /bin/cat "{self.arch}"')
         write_stub(self.bin, "getent", log + "\nexit 2")
-        for name in ("useradd", "usermod", "install", "chown", "nvidia-smi"):
+        for name in ("useradd", "usermod", "install", "chown"):
             write_stub(self.bin, name, log)
+        write_stub(self.bin, "nvidia-smi", log + f"\n{flag('nvidia-smi-fails')} && exit 1\nexit 0")
         write_stub(self.bin, "nvidia-container-cli", log + f"\n{flag('cli-fails')} && exit 1\nexit 0")
         # A unit named in flags/missing-units makes `systemctl <verb> ... UNIT` exit 5, as for an absent unit.
         write_stub(
@@ -495,6 +495,56 @@ class HostPrepBranchTests(unittest.TestCase):
         update = next(i for i, call in enumerate(calls) if call.startswith("apt-get") and " update" in call)
         install = next(i for i, call in enumerate(calls) if call.startswith("apt-get") and " install" in call)
         self.assertLess(update, install)
+
+
+class HostPrepHardeningTests(unittest.TestCase):
+    """Box hardening against systemd daemon-reload GPU revocation and driver state loss."""
+
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.harness = HostPrepHarness(Path(self._temporary.name), toolkit_installed=True)
+        self.harness.add_nvidia_source()
+
+    def test_stops_and_masks_snapd_units_and_disables_apt_timers(self) -> None:
+        result = self.harness.run("--operator", "abacus")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.harness.calls()
+        for unit in ("snapd.service", "snapd.socket", "snapd.seeded.service"):
+            self.assertIn(f"systemctl stop {unit}", calls)
+            self.assertIn(f"systemctl mask {unit}", calls)
+            self.assertLess(calls.index(f"systemctl stop {unit}"), calls.index(f"systemctl mask {unit}"), calls)
+        for unit in ("apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"):
+            self.assertIn(f"systemctl disable --now {unit}", calls)
+
+    def test_missing_snapd_units_warn_without_aborting(self) -> None:
+        self.harness.flag("missing-units", "snapd.service\nsnapd.seeded.service\n")
+
+        result = self.harness.run("--operator", "abacus")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("snapd.service", result.stderr)
+        self.assertIn("snapd.seeded.service", result.stderr)
+        self.assertIn("systemctl mask snapd.socket", self.harness.calls())
+        self.assertIn("host prep complete", result.stdout)
+
+    def test_enables_nvidia_persistence_mode(self) -> None:
+        result = self.harness.run("--operator", "abacus")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.harness.calls()
+        self.assertIn("nvidia-smi -pm 1", calls)
+        self.assertLess(calls.index("nvidia-smi -pm 1"), calls.index("useradd --create-home --shell /bin/bash abacus"))
+
+    def test_fails_closed_when_nvidia_persistence_mode_fails(self) -> None:
+        self.harness.flag("nvidia-smi-fails")
+
+        result = self.harness.run("--operator", "abacus")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("host prep complete", result.stdout)
+        self.assertFalse([c for c in self.harness.calls() if c.startswith("useradd")])
 
 
 if __name__ == "__main__":

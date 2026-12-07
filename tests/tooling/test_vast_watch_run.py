@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import contextlib
+import fnmatch
+import io
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any
+import time
 import unittest
 import unittest.mock
+from pathlib import Path
+from typing import Any
 
 from _vast_helpers import load_script
-
 
 ROOT = Path(__file__).resolve().parents[2]
 watch = load_script(ROOT / "scripts/vast/watch_run.py", "vast_watch_run")
@@ -19,6 +23,11 @@ watch = load_script(ROOT / "scripts/vast/watch_run.py", "vast_watch_run")
 OK = {"exit_code": 0}
 TRACEBACK = "Traceback (most recent call last):\n  ...\nabacus_core.contracts.ContractViolation: fold 39 missing\n"
 OOM = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB\n"
+NVML_TRACEBACK = (
+    "Traceback (most recent call last):\n"
+    "  File \"walkforward.py\", line 776, in _map_spawned\n"
+    "RuntimeError: Can't initialize NVML\n"
+)
 
 
 class ClassifyTests(unittest.TestCase):
@@ -41,6 +50,22 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(watch.halved_workers({"ABACUS_6A_WORKERS": "4"})["ABACUS_6A_WORKERS"], "2")
         self.assertEqual(watch.halved_workers({"ABACUS_6A_WORKERS": "1"})["ABACUS_6A_WORKERS"], "1")
         self.assertEqual(watch.halved_workers({})["ABACUS_6A_WORKERS"], "2")
+
+    def test_nvml_and_cuda_mps_tracebacks_classify_as_infra_not_code(self) -> None:
+        tails = (
+            NVML_TRACEBACK,
+            "Traceback (most recent call last):\n  pynvml.NVMLError: NVML initialization failed\n",
+            "Traceback (most recent call last):\n  RuntimeError: CUDA driver initialization failed\n",
+            "Traceback (most recent call last):\n  RuntimeError: Found no CUDA-capable device\n",
+            "Traceback (most recent call last):\n  RuntimeError: CUDA unavailable on worker\n",
+            "Traceback (most recent call last):\n  AssertionError: torch.cuda.is_available() is False\n",
+            "Traceback (most recent call last):\n  concurrent.futures.process.BrokenProcessPool: terminated\n",
+            "Traceback (most recent call last):\n  RuntimeError: CUDA error: cudaErrorDevicesUnavailable\n",
+            "Traceback (most recent call last):\n  nvidia-cuda-mps-server exited with status 1\n",
+        )
+        for tail in tails:
+            self.assertEqual(watch.classify({"exit_code": 1}, tail), "infra", tail)
+            self.assertFalse(watch.is_oom(tail), tail)
 
 
 class DecideTests(unittest.TestCase):
@@ -70,6 +95,9 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(decide("code", watch.Used(), self.caps, self.budget, None), "halt")
         self.assertEqual(decide("halt", watch.Used(), self.caps, self.budget, 20.0), "halt")
 
+    def test_default_infra_retries_is_three(self) -> None:
+        self.assertEqual(watch.Caps().infra_retries, 3)
+
 
 class LaunchAndArgumentTests(unittest.TestCase):
     def test_launch_line_is_detached_and_quoted(self) -> None:
@@ -89,11 +117,49 @@ class LaunchAndArgumentTests(unittest.TestCase):
         self.assertIsNone(watch.RUN_NAME.fullmatch("x" * 49))
         self.assertTrue(watch.RUN_NAME.fullmatch("x" * 48))
 
+    def test_cli_defaults_and_new_options(self) -> None:
+        captured: dict[str, Any] = {}
+
+        class DummyWatcher:
+            def __init__(self, **kwargs: Any) -> None:
+                captured.update(kwargs)
+
+            def watch(self) -> str:
+                return "success"
+
+        with (
+            unittest.mock.patch.object(watch, "Watcher", DummyWatcher),
+            unittest.mock.patch.object(watch, "configured_total_cap", return_value=None),
+        ):
+            rc = watch.main(["--run", "run-1", "--max-hours", "4"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["interval"], 120.0)
+            self.assertEqual(captured["caps"].infra_retries, 3)
+            self.assertEqual(captured["heartbeat_max_age_minutes"], 10.0)
+            self.assertIsNone(captured["heartbeat_file"])
+            self.assertIsNone(captured["hc_target"])
+            self.assertEqual(captured["sync_dir"], watch.REPO_ROOT / "vast-outputs" / "sync")
+
+            captured.clear()
+            rc = watch.main([
+                "--run", "run-1", "--max-hours", "4", "--interval", "60",
+                "--hc-target", "t2xy", "--heartbeat-file", "outputs/{run}/records/heartbeat.json",
+                "--sync-dir", "/tmp/custom-sync",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["interval"], 60.0)
+            self.assertEqual(captured["hc_target"], "t2xy")
+            self.assertEqual(captured["heartbeat_file"], "outputs/{run}/records/heartbeat.json")
+            self.assertEqual(captured["sync_dir"], Path("/tmp/custom-sync"))
+
 
 class ProbeScriptTests(unittest.TestCase):
-    def run_probe(self, home: Path, bin_dir: str = "empty-bin") -> dict:
+    def run_probe(self, home: Path, bin_dir: str = "empty-bin", heartbeat_file: str | None = None) -> dict:
         env = {"HOME": str(home), "PATH": str(home / bin_dir)}
-        result = subprocess.run([sys.executable, "-", "run-1"], input=watch.PROBE_PY, capture_output=True,
+        cmd = [sys.executable, "-", "run-1"]
+        if heartbeat_file is not None:
+            cmd.append(heartbeat_file)
+        result = subprocess.run(cmd, input=watch.PROBE_PY, capture_output=True,
                                 text=True, env=env, check=True)
         return json.loads(result.stdout)
 
@@ -126,6 +192,28 @@ class ProbeScriptTests(unittest.TestCase):
             self.assertEqual(value["cpu_seconds"], 90 + 86410 + 120)
             self.assertTrue(value["alive"])
 
+    def test_probe_reports_heartbeat_age_for_default_and_custom_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            run = home / "abacus/outputs/run-1"
+            run.mkdir(parents=True)
+            self.assertIsNone(self.run_probe(home)["heartbeat_age_seconds"])
+
+            hb = run / "heartbeat.json"
+            hb.write_text(json.dumps({"utc": "2026-12-07T00:00:00Z"}), encoding="utf-8")
+            old = time.time() - 900
+            os.utime(hb, (old, old))
+            age = self.run_probe(home)["heartbeat_age_seconds"]
+            self.assertIsNotNone(age)
+            self.assertGreaterEqual(age, 890.0)
+
+            custom = run / "records/heartbeat.json"
+            custom.parent.mkdir(parents=True)
+            custom.write_text(json.dumps({"utc": "2026-12-07T12:00:00Z"}), encoding="utf-8")
+            custom_age = self.run_probe(home, heartbeat_file="outputs/run-1/records/heartbeat.json")["heartbeat_age_seconds"]
+            self.assertIsNotNone(custom_age)
+            self.assertLess(custom_age, 60.0)
+
 
 class BoxTests(unittest.TestCase):
     def runner(self, stdout: str, code: int = 0):
@@ -156,6 +244,29 @@ class BoxTests(unittest.TestCase):
                 box.run_cmd = self.runner("no url here")
                 self.assertFalse(box.resolve())
 
+    def test_probe_forwards_custom_heartbeat_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
+            seen: list[list[str]] = []
+            payload = json.dumps({
+                "timing": None, "log_size": 12, "tail": "", "alive": True,
+                "cpu_seconds": 3.0, "heartbeat_age_seconds": 45.0,
+            })
+
+            def runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                seen.append(command)
+                if "ssh-url" in command:
+                    return subprocess.CompletedProcess(command, 0, "ssh://root@203.0.113.7:2222\n", "")
+                return subprocess.CompletedProcess(command, 0, payload, "")
+
+            with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                box = watch.Box(runner)
+                probe = box.probe("run-1", "outputs/run-1/records/heartbeat.json")
+                self.assertIsNotNone(probe)
+                self.assertEqual(probe.heartbeat_age_seconds, 45.0)
+                self.assertIn("outputs/run-1/records/heartbeat.json", seen[-1][-1])
+
 
 class BoxFailureTests(unittest.TestCase):
     """A hung or failing helper command must never raise out of Box: the watcher would die silently."""
@@ -179,6 +290,8 @@ class BoxFailureTests(unittest.TestCase):
                     self.assertFalse(box.launch("run-1", {}, 1.0))
                     self.assertFalse(box.fetch("run-1"))
                     self.assertFalse(box.restage())
+                    self.assertFalse(box.sync("run-1", Path(tmp) / "sync").ok)
+                    self.assertIsNone(box.credit_status())
                     box.stop_container("run-1")
 
     def test_garbled_output_and_missing_state_are_failures(self) -> None:
@@ -380,10 +493,18 @@ class WatcherTests(unittest.TestCase):
 
     def test_infra_retries_are_capped(self) -> None:
         killed = [done({"exit_code": 137}, "Killed")]
-        box = FakeBox([killed, killed, killed, [done(OK)]])
+        box = FakeBox([killed, killed, killed, killed, [done(OK)]])
         self.assertEqual(self.make(box).loop(), "halt")
-        self.assertEqual(len(box.launched), 3)
+        self.assertEqual(len(box.launched), 4)
         self.assertIn("halted", self.alerts[-1])
+
+    def test_three_infra_retries_succeed_under_default_cap(self) -> None:
+        nvml = [done({"exit_code": 1}, NVML_TRACEBACK)]
+        box = FakeBox([nvml, nvml, nvml, [done(OK)]])
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertEqual([run for run, _ in box.launched], ["run-1", "run-1-retry1", "run-1-retry2", "run-1-retry3"])
+        self.assertEqual(self.fixes, [])
+        self.assertEqual(box.launched[1][1]["ABACUS_6A_WORKERS"], "4")
 
     def test_dead_launcher_without_timing_is_infra(self) -> None:
         box = FakeBox([[running(1), watch.Probe(None, 1, "", False)], [done(OK)]])
@@ -448,6 +569,344 @@ class WatcherTests(unittest.TestCase):
         box.status = status
         self.assertEqual(watcher.loop(), "halt")
         self.assertEqual(len(box.launched), 1)
+
+    def test_default_watcher_poll_interval_is_120s(self) -> None:
+        box = FakeBox([[done(OK)]])
+        watcher = watch.Watcher(run="run-1", env={}, max_hours=1.0, box=box, log_path=Path("/tmp/w.md"))
+        self.assertEqual(watcher.interval, 120.0)
+
+    def test_stale_heartbeat_raises_alarm_and_never_autofixes(self) -> None:
+        hc_calls: list[tuple[str, str]] = []
+        stale = watch.Probe(None, 5, "", True, 0.0, heartbeat_age_seconds=601.0)
+        fresh = watch.Probe(None, 6, "", True, 0.0, heartbeat_age_seconds=30.0)
+        box = FakeBox([[stale, stale, fresh, stale, done(OK)]])
+        watcher = self.make(box, hc_target="t2xy", hc_sender=lambda t, m: hc_calls.append((t, m)) or True)
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(self.fixes, [])
+        self.assertNotIn("stop run-1", box.calls)
+        heartbeat_alarms = [msg for msg in self.alerts if "ALARM" in msg and "heartbeat" in msg]
+        self.assertEqual(len(heartbeat_alarms), 2)
+        hc_alarms = [msg for target, msg in hc_calls if target == "t2xy" and "ALARM" in msg and "heartbeat" in msg]
+        self.assertEqual(len(hc_alarms), 2)
+
+    def test_fresh_heartbeat_does_not_alarm(self) -> None:
+        fresh = watch.Probe(None, 5, "", True, 0.0, heartbeat_age_seconds=599.0)
+        box = FakeBox([[fresh, done(OK)]])
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertFalse(any("ALARM" in msg for msg in self.alerts))
+
+    def test_failing_alert_command_does_not_raise_or_stop_watcher(self) -> None:
+        def boom_notifier(_msg: str) -> None:
+            raise RuntimeError("osascript crashed")
+
+        def boom_hc(_target: str, _msg: str) -> bool:
+            raise OSError("hc binary missing")
+
+        stale = watch.Probe(None, 5, "", True, 0.0, heartbeat_age_seconds=700.0)
+        box = FakeBox([[stale, done(OK)]])
+        watcher = self.make(box, notifier=boom_notifier, hc_target="t2xy", hc_sender=boom_hc)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(watcher.loop(), "success")
+        output = buf.getvalue()
+        self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z ALARM:")
+        self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z `run-1` succeeded")
+
+    def test_hc_alerts_fire_on_alarm_stall_infra_and_completion(self) -> None:
+        hc_calls: list[tuple[str, str]] = []
+        stall = [running(5)] * 11
+        box = FakeBox([
+            [watch.Probe(None, 5, "", True, 0.0, heartbeat_age_seconds=650.0)] + stall + [done({"exit_code": 1}, NVML_TRACEBACK)],
+            [done(OK)],
+        ])
+        watcher = self.make(box, hc_target="t2xy", hc_sender=lambda t, m: hc_calls.append((t, m)) or True)
+        self.assertEqual(watcher.loop(), "success")
+        msgs = [msg for target, msg in hc_calls if target == "t2xy"]
+        self.assertTrue(any("ALARM" in m and "heartbeat" in m for m in msgs), msgs)
+        self.assertTrue(any("no log or CPU progress" in m for m in msgs), msgs)
+        self.assertTrue(any("ended: infra" in m for m in msgs), msgs)
+        self.assertTrue(any("succeeded" in m for m in msgs), msgs)
+
+    def test_watcher_syncs_every_poll_logs_ok_and_alarms_on_mismatch(self) -> None:
+        hc_calls: list[tuple[str, str]] = []
+        sync_results = [
+            watch.SyncResult(ok=True, files_checked=3),
+            watch.SyncResult(ok=False, files_checked=3, mismatched=("records/job1.pkl",)),
+            watch.SyncResult(ok=True, files_checked=3),
+        ]
+        sync_calls: list[tuple[str, Path]] = []
+
+        class SyncFakeBox(FakeBox):
+            def sync(self, run: str, local_dir: Path) -> Any:
+                sync_calls.append((run, local_dir))
+                return sync_results.pop(0)
+
+        box = SyncFakeBox([[running(1), running(2), done(OK)]])
+        watcher = self.make(
+            box,
+            hc_target="t2xy",
+            hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
+        )
+        watcher.sync_dir = self.tmp / "sync"
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(len(sync_calls), 3)
+        self.assertEqual(sync_calls[0], ("run-1", self.tmp / "sync" / "run-1"))
+        self.assertEqual(self.fixes, [])
+        log = self.log()
+        self.assertIn("sync `run-1` OK", log)
+        self.assertIn("ALARM: sync `run-1` MISMATCH", log)
+        self.assertIn("records/job1.pkl", log)
+        self.assertTrue(any("MISMATCH" in msg for _, msg in hc_calls))
+
+
+class AlertTests(unittest.TestCase):
+    def test_send_hc_alert_invokes_hc_send_and_never_raises(self) -> None:
+        seen: list[list[str]] = []
+
+        def ok_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        self.assertTrue(watch.send_hc_alert("t2xy", "hello world", runner=ok_runner))
+        self.assertEqual(seen[-1][-3:], ["send", "t2xy", "hello world"])
+
+        def fail_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 1, "", "no such target")
+
+        self.assertFalse(watch.send_hc_alert("t2xy", "hello", runner=fail_runner))
+
+        for exc in (FileNotFoundError("hc"), subprocess.TimeoutExpired(["hc"], 30)):
+            def raise_runner(_cmd: list[str], _e: BaseException = exc, **_kwargs: Any) -> Any:
+                raise _e
+
+            self.assertFalse(watch.send_hc_alert("t2xy", "hello", runner=raise_runner))
+
+
+class SyncTests(unittest.TestCase):
+    def _make_fake_remote_runner(self, fake_home: Path):
+        """Simulate vastai ssh-url, rsync -a (size+mtime skip, --exclude), and real remote sh/sha256sum."""
+        def runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            exe = Path(command[0]).name
+            if exe == "vastai" or "ssh-url" in command:
+                return subprocess.CompletedProcess(command, 0, "ssh://root@203.0.113.7:2222\n", "")
+            if exe == "rsync":
+                excludes: list[str] = []
+                for idx, arg in enumerate(command):
+                    if arg == "--exclude" and idx + 1 < len(command):
+                        excludes.append(command[idx + 1])
+                src_spec, dst_spec = command[-2], command[-1]
+                remote_rel = src_spec.split(":", 1)[1].rstrip("/")
+                src_root = fake_home / remote_rel
+                dst_root = Path(dst_spec.rstrip("/"))
+                dst_root.mkdir(parents=True, exist_ok=True)
+                if not src_root.is_dir():
+                    return subprocess.CompletedProcess(command, 23, "", "source missing")
+                for src in src_root.rglob("*"):
+                    if not src.is_file():
+                        continue
+                    if any(fnmatch.fnmatch(src.name, pat) for pat in excludes):
+                        continue
+                    rel = src.relative_to(src_root)
+                    dst = dst_root / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.is_file():
+                        s_st, d_st = src.stat(), dst.stat()
+                        if s_st.st_size == d_st.st_size and int(s_st.st_mtime) == int(d_st.st_mtime):
+                            continue
+                    shutil.copy2(src, dst)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if exe == "ssh":
+                remote_cmd = command[-1]
+                env = {**os.environ, "HOME": str(fake_home)}
+                return subprocess.run(
+                    ["sh", "-c", remote_cmd],
+                    input=kwargs.get("input"),
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+            return subprocess.CompletedProcess(command, 1, "", f"unexpected command: {command}")
+
+        return runner
+
+    def test_sync_round_trip_restores_deleted_file_and_detects_corrupted_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "remote-home"
+            remote_run = fake_home / "abacus" / "outputs" / "run-1"
+            (remote_run / "records").mkdir(parents=True)
+            (remote_run / "records" / "job1.pkl").write_bytes(b"record-payload-001")
+            (remote_run / "records" / ".job2.pkl.tmp").write_bytes(b"in-flight-temp")
+            (remote_run / "heartbeat.json").write_text('{"done": 1}\n', encoding="utf-8")
+            (remote_run / "notebook.log").write_text("cell 1 ok\n", encoding="utf-8")
+
+            state = root / "state.json"
+            state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
+            local_dir = root / "local-sync" / "run-1"
+
+            with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                box = watch.Box(self._make_fake_remote_runner(fake_home))
+
+                # 1. Initial sync copies all durable files (excluding temp files) and hashes match.
+                res1 = box.sync("run-1", local_dir)
+                self.assertTrue(res1.ok, res1)
+                self.assertEqual(res1.files_checked, 3)
+                self.assertEqual((local_dir / "records" / "job1.pkl").read_bytes(), b"record-payload-001")
+                self.assertFalse((local_dir / "records" / ".job2.pkl.tmp").exists())
+
+                # 2. Deleting a local file is restored on the next sync round-trip.
+                target = local_dir / "records" / "job1.pkl"
+                target.unlink()
+                self.assertFalse(target.exists())
+                res2 = box.sync("run-1", local_dir)
+                self.assertTrue(res2.ok, res2)
+                self.assertEqual(target.read_bytes(), b"record-payload-001")
+
+                # 3. Corrupting a local file (preserving size+mtime so rsync -a skips it) is detected.
+                st = target.stat()
+                target.write_bytes(b"CORRUPT-yload-001!")
+                os.utime(target, (st.st_atime, st.st_mtime))
+                res3 = box.sync("run-1", local_dir)
+                self.assertFalse(res3.ok)
+                self.assertEqual(res3.mismatched, ("records/job1.pkl",))
+
+                # 4. Direct manifest verification also detects arbitrary-length corruption and missing files.
+                remote_manifest = watch.local_sha256_manifest(remote_run)
+                target.write_bytes(b"short")
+                bad = watch.compare_manifests(remote_manifest, watch.local_sha256_manifest(local_dir))
+                self.assertFalse(bad.ok)
+                self.assertIn("records/job1.pkl", bad.mismatched)
+
+
+class CreditBurnTests(unittest.TestCase):
+    def _cli_runner(self, user_payload: Any, instances_payload: Any):
+        commands: list[list[str]] = []
+
+        def runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            commands.append(command)
+            if command[1:4] == ["show", "user", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps(user_payload), "")
+            if command[1:4] == ["show", "instances", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps(instances_payload), "")
+            return subprocess.CompletedProcess(command, 1, "", f"unexpected: {command}")
+
+        return runner, commands
+
+    def test_box_credit_status_sums_only_running_instances_dph(self) -> None:
+        instances = [
+            {"id": 1, "actual_status": "running", "dph_total": 6.0},
+            {"id": 2, "actual_status": "running", "dph": 4.0},
+            {"id": 3, "actual_status": "stopped", "dph_total": 8.0},
+            {"id": 4, "cur_state": "exited", "dph_total": 5.0},
+        ]
+        runner, commands = self._cli_runner({"credit": 25.0}, instances)
+        box = watch.Box(runner)
+        status = box.credit_status()
+        self.assertIsNotNone(status)
+        self.assertEqual(status.credit_usd, 25.0)
+        self.assertEqual(status.burn_per_hour_usd, 10.0)
+        self.assertAlmostEqual(status.hours_left, 2.5)
+        self.assertEqual(commands[0][-3:], ["show", "user", "--raw"])
+        self.assertEqual(commands[1][-3:], ["show", "instances", "--raw"])
+
+    def test_credit_alerts_at_3h_and_1h_and_never_stops_run(self) -> None:
+        # Burn rate is $10/h across two running instances (stopped instance ignored).
+        # Sequence of credit readings:
+        #   poll 1: $40 (4.0 h left) -> no alert
+        #   poll 2: $25 (2.5 h left) -> first alert (< 3 h)
+        #   poll 3: $20 (2.0 h left) -> no duplicate alert
+        #   poll 4: $5  (0.5 h left) -> second alert (< 1 h)
+        #   poll 5: $3  (0.3 h left) -> no duplicate alert
+        credits = iter([40.0, 25.0, 20.0, 5.0, 3.0])
+        instances = [
+            {"id": 1, "actual_status": "running", "dph_total": 6.0},
+            {"id": 2, "actual_status": "running", "dph_total": 4.0},
+            {"id": 3, "actual_status": "stopped", "dph_total": 12.0},
+        ]
+
+        def cli_runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if command[1:4] == ["show", "user", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps({"credit": next(credits)}), "")
+            if command[1:4] == ["show", "instances", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps(instances), "")
+            return subprocess.CompletedProcess(command, 1, "", "")
+
+        real_box = watch.Box(cli_runner)
+
+        class CreditFakeBox(FakeBox):
+            def credit_status(self) -> Any:
+                return real_box.credit_status()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            alerts: list[str] = []
+            hc_calls: list[tuple[str, str]] = []
+            now = [0.0]
+
+            def sleep(seconds: float) -> None:
+                now[0] += seconds
+
+            box = CreditFakeBox([[running(1), running(2), running(3), running(4), done(OK)]])
+            watcher = watch.Watcher(
+                run="run-1",
+                env={"ABACUS_6A_WORKERS": "4"},
+                max_hours=5.0,
+                box=box,
+                log_path=tmp_path / "watch.md",
+                outputs_dir=tmp_path,
+                notifier=alerts.append,
+                hc_target="t2xy",
+                hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
+                sleep=sleep,
+                clock=lambda: now[0],
+                interval=120.0,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(watcher.loop(), "success")
+
+            self.assertNotIn("stop run-1", box.calls)
+            credit_alerts = [m for m in alerts if "credit" in m.lower()]
+            self.assertEqual(len(credit_alerts), 2, credit_alerts)
+            self.assertIn("2.50 h", credit_alerts[0])
+            self.assertIn("< 3 h", credit_alerts[0])
+            self.assertIn("0.50 h", credit_alerts[1])
+            self.assertIn("< 1 h", credit_alerts[1])
+
+            hc_credit = [m for target, m in hc_calls if target == "t2xy" and "credit" in m.lower()]
+            self.assertEqual(len(hc_credit), 2, hc_credit)
+
+            # Verify timestamped lines were printed for both alerts.
+            out_lines = [line for line in buf.getvalue().splitlines() if "credit" in line.lower()]
+            self.assertEqual(len(out_lines), 2, out_lines)
+            for line in out_lines:
+                self.assertRegex(line, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z ALARM:")
+
+    def test_credit_four_hours_left_produces_no_alert(self) -> None:
+        instances = [{"id": 1, "actual_status": "running", "dph_total": 10.0}]
+        runner, _ = self._cli_runner({"credit": 40.0}, instances)
+        real_box = watch.Box(runner)
+
+        class CreditFakeBox(FakeBox):
+            def credit_status(self) -> Any:
+                return real_box.credit_status()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            alerts: list[str] = []
+            hc_calls: list[tuple[str, str]] = []
+            now = [0.0]
+            box = CreditFakeBox([[running(1), done(OK)]])
+            watcher = watch.Watcher(
+                run="run-1", env={}, max_hours=5.0, box=box, log_path=tmp_path / "watch.md",
+                outputs_dir=tmp_path, notifier=alerts.append, hc_target="t2xy",
+                hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
+                sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0], interval=120.0,
+            )
+            self.assertEqual(watcher.loop(), "success")
+            self.assertFalse(any("credit" in m.lower() for m in alerts))
+            self.assertFalse(any("credit" in m.lower() for _, m in hc_calls))
 
 
 if __name__ == "__main__":
