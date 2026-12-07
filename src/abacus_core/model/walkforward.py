@@ -765,7 +765,7 @@ def _pipe_dir_matches_gpu(pipe_dir: str, gpu_id: str) -> bool:
 
 def _pin_worker_gpu(gpu_id: str, mps_pipe_prefix: str | None) -> None:
     """Bind this worker to one GPU (and optional per-GPU MPS pipe) before CUDA initialises."""
-    if torch.cuda.is_initialized():
+    if torch.cuda.is_initialized():  # type: ignore[no-untyped-call]
         raise RuntimeError("CUDA was already initialised before worker GPU pinning")
     raw_existing = os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
     existing_pipe = raw_existing.strip() if raw_existing and raw_existing.strip() else None
