@@ -144,14 +144,28 @@ def fit_fixed_epochs(
     for completed in range(1, epochs + 1):
         optimizer.zero_grad(set_to_none=True)
         loss = step()
-        if not bool(torch.isfinite(loss)):
-            raise TrainingDivergence("non-finite training loss", completed, losses)
-        torch.autograd.backward(loss)          # typed call; loss.backward() is untyped under mypy strict
+        if loss.requires_grad:
+            torch.autograd.backward(loss)      # typed call; loss.backward() is untyped under mypy strict
         grads = [p.grad for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
-        if not all(bool(torch.isfinite(grad).all()) for grad in grads):
+        loss_value = loss.detach().to(torch.float64).reshape(())
+        loss_finite = torch.isfinite(loss_value).to(torch.float64)
+        grads_finite = (
+            torch.stack([torch.isfinite(grad).all() for grad in grads]).all().to(
+                device=loss_value.device, dtype=torch.float64,
+            )
+            if grads
+            else torch.ones_like(loss_value)
+        )
+        # Single device->host sync per epoch: loss value plus both finiteness flags together.
+        epoch_loss, loss_ok, grads_ok = torch.stack((loss_value, loss_finite, grads_finite)).tolist()
+        if not loss_ok:
+            raise TrainingDivergence("non-finite training loss", completed, losses)
+        if not loss.requires_grad:
+            torch.autograd.backward(loss)      # keep PyTorch's error on a finite gradless loss
+        if not grads_ok:
             raise TrainingDivergence("non-finite training gradient", completed, losses)
         optimizer.step()
-        losses.append(float(loss.detach()))
+        losses.append(float(epoch_loss))
         if completed in marked and on_checkpoint is not None:
             on_checkpoint(completed)
             for module in modules:
