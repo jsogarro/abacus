@@ -835,6 +835,74 @@ def _call_spawned(fn: Callable[[object], object], payload: bytes) -> bytes:
     return _outcome(run)
 
 
+_CUDA_PROBE_TIMEOUT_SECONDS: Final[float] = 60.0
+# NVML / CUDA-unavailable / MPS / BrokenProcessPool family (reference: scripts/vast/watch_run.py INFRA_PATTERNS).
+_POOL_INFRA_PATTERNS: Final[tuple[str, ...]] = (
+    "Can't initialize NVML",
+    "CUDA driver initialization failed",
+    "no CUDA-capable device",
+    "CUDA unavailable",
+    "CUDA is not available",
+    "torch.cuda.is_available() is False",
+    "BrokenProcessPool",
+    "cudaErrorDevicesUnavailable",
+    "nvidia-cuda-mps",
+)
+# Exclude identifier-prefixed names like PYTORCH_NVML_BASED_CUDA_CHECK in WorkerSetupError.
+_NVML_TOKEN_RE: Final = re.compile(r"(?<![A-Za-z0-9_])NVML")
+
+
+def _error_message(error: BaseException) -> str:
+    text = str(error)
+    if isinstance(error, WorkerError):
+        return text.split("\nTraceback (most recent call last):", 1)[0]
+    return f"{type(error).__qualname__}: {text}" if text else type(error).__qualname__
+
+
+def _error_summary(error: BaseException) -> str:
+    message = _error_message(error)
+    return message.splitlines()[0] if message else type(error).__qualname__
+
+
+def _is_pool_infra_error(error: BaseException) -> bool:
+    if isinstance(error, BrokenProcessPool):
+        return True
+    message = _error_message(error)
+    return any(pattern in message for pattern in _POOL_INFRA_PATTERNS) or _NVML_TOKEN_RE.search(message) is not None
+
+
+def _run_cuda_probe_child(gpu_id: str | None, mps_pipe_prefix: str | None) -> None:
+    try:
+        if gpu_id is not None:
+            _pin_worker_gpu(gpu_id, mps_pipe_prefix)
+        ok = _cuda_probe(0) == 2.0
+    except Exception:
+        os._exit(1)
+    os._exit(0 if ok else 1)
+
+
+def _probe_cuda_spawned(
+    gpu_ids: tuple[str, ...] | None = None,
+    mps_pipe_prefix: str | None = None,
+    *,
+    timeout: float = _CUDA_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Run one CUDA kernel in a fresh spawned process so the parent never initialises CUDA."""
+    context = multiprocessing.get_context("spawn")
+    gpu_id = gpu_ids[0] if gpu_ids else None
+    proc = context.Process(target=_run_cuda_probe_child, args=(gpu_id, mps_pipe_prefix))
+    proc.start()
+    proc.join(timeout=timeout)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=10.0)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5.0)
+        return False
+    return proc.exitcode == 0
+
+
 def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
                  group_timeout: float | None = GROUP_TIMEOUT_SECONDS,
                  describe: Callable[[_T], str] | None = None,
@@ -848,9 +916,12 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
     ``CUDA_MPS_PIPE_DIRECTORY`` under ``ABACUS_MPS_PIPE_PREFIX``) before CUDA initialises. At most
     ``2 * workers`` items are in flight, so a lazy ``items`` is built only as fast as the workers take
     it. Each worker starts with the caller's torch settings (``_init_spawned_worker``) and exits if the
-    parent dies. Waiting longer than ``group_timeout`` seconds for the next result raises ``RuntimeError``,
-    as does a dead pool; both name the item ``describe`` gives for the one being waited on. An error, or
-    closing this iterator, cancels the queued items and terminates the workers, so none outlives the call.
+    parent dies. On ``BrokenProcessPool`` or a CUDA/NVML-unavailable worker error, a fresh spawned
+    process probes CUDA; if it succeeds, the pool is rebuilt at most once with the same initializer
+    args and only unyielded items are resubmitted in order. Waiting longer than ``group_timeout``
+    seconds for the next result raises ``RuntimeError``, as does an unrecoverable dead pool; both name
+    the item ``describe`` gives for the one being waited on. An error, or closing this iterator,
+    cancels the queued items and terminates the workers, so none outlives the call.
     """
     if _spawn_reruns_main():
         raise RuntimeError("spawned workers would re-run __main__ (a script run as `python file.py`); "
@@ -858,52 +929,119 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
     gpu_ids = _worker_gpu_ids()
     mps_pipe_prefix = _mps_pipe_prefix(has_worker_gpus=gpu_ids is not None)
     context = multiprocessing.get_context("spawn")
-    gpu_queue: SimpleQueue[str] | None = None
-    if gpu_ids is not None:
-        gpu_queue = context.SimpleQueue()
-        for index in range(workers):
-            gpu_queue.put(gpu_ids[index % len(gpu_ids)])
+    settings = _worker_settings()
+    parent_pid = os.getpid()
     shared_payload = None if shared is _NO_SHARED else pickle.dumps(shared)
-    pending: deque[tuple[Future[bytes], _T]] = deque()
+    pending: deque[tuple[Future[bytes], _T, bytes]] = deque()
+    gpu_queue: SimpleQueue[str] | None = None
     pool: ProcessPoolExecutor | None = None
+    rebuilt = False
+
+    def open_pool() -> tuple[ProcessPoolExecutor, SimpleQueue[str] | None]:
+        queue_for_pool: SimpleQueue[str] | None = None
+        if gpu_ids is not None:
+            queue_for_pool = context.SimpleQueue()
+            for index in range(workers):
+                queue_for_pool.put(gpu_ids[index % len(gpu_ids)])
+        try:
+            executor = ProcessPoolExecutor(
+                workers,
+                mp_context=context,
+                initializer=_start_spawned_worker,
+                initargs=(settings, parent_pid, queue_for_pool, mps_pipe_prefix, shared_payload),
+            )
+        except Exception:
+            if queue_for_pool is not None:
+                queue_for_pool.close()
+            raise
+        return executor, queue_for_pool
+
+    def close_pool(*, abort: bool) -> None:
+        nonlocal pool, gpu_queue
+        if pool is not None:
+            _stop_pool(pool, abort=abort)
+            pool = None
+        if gpu_queue is not None:
+            gpu_queue.close()
+            gpu_queue = None
+
+    def try_rebuild(label: str, error: BaseException, extra: tuple[_T, bytes] | None = None) -> bool:
+        nonlocal pool, gpu_queue, rebuilt
+        if rebuilt:
+            return False
+        close_pool(abort=True)
+        if not _probe_cuda_spawned(gpu_ids, mps_pipe_prefix):
+            return False
+        rebuilt = True
+        print(
+            f"rebuilding spawn pool once while waiting for {label}: {_error_summary(error)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        pool, gpu_queue = open_pool()
+        unfinished = [(it, raw) for _, it, raw in pending]
+        if extra is not None:
+            unfinished.append(extra)
+        pending.clear()
+        for it, raw in unfinished:
+            try:
+                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), raw)
+            except BrokenProcessPool as submit_error:
+                raise RuntimeError(
+                    f"a worker died while rebuilding the pool for {label} (killed, or out of memory?)"
+                ) from submit_error
+            pending.append((future, it, raw))
+        return True
 
     def head() -> _R:
-        future, item = pending.popleft()
-        label = describe(item) if describe is not None else "the next item"
-        try:
-            payload = future.result(timeout=group_timeout)
-        except TimeoutError as error:
-            raise RuntimeError(f"{label} did not finish within {group_timeout:g} s; the workers were stopped") from error
-        except BrokenProcessPool as error:
-            raise RuntimeError(f"a worker died while the parent waited for {label} (killed, or out of memory?)") from error
-        return cast(_R, _unwrap(payload))
+        while True:
+            future, item, _ = pending[0]
+            label = describe(item) if describe is not None else "the next item"
+            try:
+                payload = future.result(timeout=group_timeout)
+                result = cast(_R, _unwrap(payload))
+            except TimeoutError as error:
+                raise RuntimeError(f"{label} did not finish within {group_timeout:g} s; the workers were stopped") from error
+            except BrokenProcessPool as error:
+                if not try_rebuild(label, error):
+                    raise RuntimeError(
+                        f"a worker died while the parent waited for {label} (killed, or out of memory?)"
+                    ) from error
+                continue
+            except Exception as error:
+                if not (_is_pool_infra_error(error) and try_rebuild(label, error)):
+                    raise
+                continue
+            pending.popleft()
+            return result
 
     finished = False
     try:
-        pool = ProcessPoolExecutor(
-            workers,
-            mp_context=context,
-            initializer=_start_spawned_worker,
-            initargs=(_worker_settings(), os.getpid(), gpu_queue, mps_pipe_prefix, shared_payload),
-        )
+        pool, gpu_queue = open_pool()
         for item in items:
+            raw = pickle.dumps(item)
+            assert pool is not None
             try:
-                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item))
+                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), raw)
             except BrokenProcessPool as error:   # a worker died while the parent was building this item
                 oldest = describe(pending[0][1]) if pending and describe is not None else "the items in flight"
-                raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
-                                   f"the oldest group in flight is {oldest}") from error
-            pending.append((future, item))
+                label = (
+                    describe(pending[0][1])
+                    if pending and describe is not None
+                    else (describe(item) if describe is not None else "the next item")
+                )
+                if not try_rebuild(label, error, extra=(item, raw)):
+                    raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
+                                       f"the oldest group in flight is {oldest}") from error
+            else:
+                pending.append((future, item, raw))
             if len(pending) == 2 * workers:
                 yield head()
         while pending:
             yield head()
         finished = True
     finally:
-        if pool is not None:
-            _stop_pool(pool, abort=not finished)
-        if gpu_queue is not None:
-            gpu_queue.close()
+        close_pool(abort=not finished)
 
 
 def _run_key(spec: RunSpec) -> RunKey:
