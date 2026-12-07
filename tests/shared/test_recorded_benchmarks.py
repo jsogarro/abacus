@@ -788,6 +788,35 @@ class ReplayCarryoverTests(unittest.TestCase):
                 with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
                     load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest="")
 
+    def test_load_recorded_benchmark_freeze_refuses_consistently_resealed_foreign_root(self):
+        v1_freeze = load_frozen(RECORDED_TUNING_FREEZE)
+        resealed = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(resealed))
+        real_configs = read_benchmark_freeze(RECORDED_ROOT).configs
+        swapped = [
+            FrozenConfig("sarima", 6, "S99", "f" * 64, 1.23) if (fam, h) == ("sarima", 6) else cfg
+            for (fam, h), cfg in real_configs.items()
+        ]
+        write_benchmark_freeze(resealed, swapped)
+        resealed_freeze = read_benchmark_freeze(resealed)
+        val_panel = panel(("2005-01-31", "2005-02-28"), fold_id=0)
+        test_panel = panel(("2012-01-31", "2012-02-29"), fold_id=1)
+        val_dir = write_panel(
+            val_panel, reference(0), resealed,
+            name="benchmarks-validation", period="validation", code_commit=COMMIT, freeze_digest=None,
+        )
+        write_panel(
+            test_panel, reference(1), resealed,
+            name="benchmarks-test", period="test", code_commit=COMMIT, freeze_digest=resealed_freeze.digest,
+        )
+        val_target = json.loads((val_dir / PANEL_MANIFEST).read_text(encoding="utf-8"))["target_digest"]
+
+        with (
+            mock.patch("abacus_core.recorded_benchmarks.read_panel", side_effect=AssertionError("must not read panels")),
+            self.assertRaisesRegex(RecordedBenchmarkError, r"S99|does not match"),
+        ):
+            load_recorded_benchmark_freeze(resealed, target_digest=val_target, tuning_freeze=v1_freeze)
+
 
 if __name__ == "__main__":
     unittest.main()
