@@ -111,6 +111,9 @@ stop_automatic_upgrades() {
     for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
         systemctl disable --now "$unit" || printf 'warning: could not disable %s (absent on this image?)\n' "$unit" >&2
     done
+    for unit in apt-daily.timer apt-daily-upgrade.timer; do
+        systemctl mask "$unit" || printf 'warning: could not mask %s (absent on this image?)\n' "$unit" >&2
+    done
     systemctl stop apt-daily.service apt-daily-upgrade.service || true
 }
 

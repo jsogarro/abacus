@@ -517,6 +517,19 @@ class HostPrepHardeningTests(unittest.TestCase):
             self.assertLess(calls.index(f"systemctl stop {unit}"), calls.index(f"systemctl mask {unit}"), calls)
         for unit in ("apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"):
             self.assertIn(f"systemctl disable --now {unit}", calls)
+        for timer in ("apt-daily.timer", "apt-daily-upgrade.timer"):
+            self.assertIn(f"systemctl mask {timer}", calls)
+            self.assertLess(calls.index(f"systemctl disable --now {timer}"), calls.index(f"systemctl mask {timer}"), calls)
+
+    def test_missing_apt_timer_warns_without_aborting_mask(self) -> None:
+        self.harness.flag("missing-units", "apt-daily.timer\n")
+
+        result = self.harness.run("--operator", "abacus")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("apt-daily.timer", result.stderr)
+        self.assertIn("systemctl mask apt-daily-upgrade.timer", self.harness.calls())
+        self.assertIn("host prep complete", result.stdout)
 
     def test_missing_snapd_units_warn_without_aborting(self) -> None:
         self.harness.flag("missing-units", "snapd.service\nsnapd.seeded.service\n")
