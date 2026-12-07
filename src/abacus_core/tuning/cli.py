@@ -26,9 +26,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-import sys
 from typing import TYPE_CHECKING
 
 from .protocol import SearchPlan, compute_fit_count, plan_readiness
@@ -228,6 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
             "allow a development run that is not the registered CUDA search; "
             "the selection is sealed as a development run"
         ),
+    )
+    v2_validation.add_argument(
+        "--record-dir",
+        metavar="PATH",
+        default=None,
+        help="optional directory for durable per-job records, resume, and parent heartbeat",
     )
     freeze = commands.add_parser(
         "freeze",
@@ -916,6 +922,7 @@ def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
             mase_reference=mase,
             bundle=bundle,
             allow_unregistered_device=arguments.allow_unregistered_device,
+            record_dir=arguments.record_dir,
         )
     except (
         ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,
@@ -976,6 +983,7 @@ def _run_v2_validation_command(arguments: argparse.Namespace) -> int:
             workers=arguments.workers,
             device=arguments.device,
             allow_unregistered_device=arguments.allow_unregistered_device,
+            record_dir=arguments.record_dir,
         )
     except (
         ContractViolation, FreezeViolation, BundleError, OSError, KeyError, TypeError, ValueError,
