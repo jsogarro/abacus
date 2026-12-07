@@ -60,3 +60,20 @@ def where_then_hold(item: int) -> int:
 def die(item: int) -> int:
     os._exit(1)
 
+
+def gpu_env(delay: float) -> tuple[int, str | None, str | None]:
+    if delay > 0:
+        time.sleep(delay)
+    return (
+        os.getpid(),
+        os.environ.get("CUDA_VISIBLE_DEVICES"),
+        os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+    )
+
+
+def read_shared(item: int) -> tuple[object, int]:
+    from abacus_core.model import walkforward
+
+    return walkforward._spawned_shared(), item
+
+

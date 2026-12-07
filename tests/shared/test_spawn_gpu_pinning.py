@@ -1,0 +1,446 @@
+"""Tests for spawned-worker GPU pinning, MPS pipe checks, and one-time shared provider shipping (T5)."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import pickle
+import queue
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stderr
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+from abacus_core.model import walkforward
+from abacus_core.tuning.v2_launch import _run_v2_job
+
+_POOL_SCRIPT = """
+import json, os, pickle, sys, torch
+sys.path[:0] = json.loads(sys.argv[1])
+import _spawn_probe as probe
+from abacus_core.model import walkforward
+torch.use_deterministic_algorithms(True)
+torch.set_num_threads(1)
+"""
+
+
+def _run_pool_script(
+    body: str,
+    *,
+    env: dict[str, str | None] | None = None,
+    timeout: float = 120,
+) -> subprocess.CompletedProcess[str]:
+    merged = dict(os.environ)
+    for key in ("ABACUS_WORKER_GPUS", "ABACUS_MPS_PIPE_PREFIX", "CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY"):
+        merged.pop(key, None)
+    for key, value in (env or {}).items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return subprocess.run(
+        [sys.executable, "-c", _POOL_SCRIPT + body, json.dumps(sys.path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+        env=merged,
+    )
+
+
+class SharedProviderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._previous = (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.get_num_threads(),
+        )
+        torch.use_deterministic_algorithms(True)
+        torch.set_num_threads(1)
+
+    def tearDown(self) -> None:
+        walkforward._init_error = None
+        if hasattr(walkforward, "_worker_shared") and hasattr(walkforward, "_NO_SHARED"):
+            walkforward._worker_shared = walkforward._NO_SHARED
+        torch.use_deterministic_algorithms(self._previous[0])
+        torch.set_num_threads(self._previous[1])
+
+    def test_map_spawned_ships_shared_object_once_to_worker_global(self) -> None:
+        done = _run_pool_script("""
+shared = {"tag": "once", "values": [1, 2, 3]}
+rows = list(walkforward._map_spawned(probe.read_shared, [10, 20, 30, 40], 2, shared=shared))
+print(json.dumps(rows))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            rows,
+            [[{"tag": "once", "values": [1, 2, 3]}, item] for item in (10, 20, 30, 40)],
+        )
+
+    def test_dispatch_with_shared_provider_is_bit_equal_to_serial_per_job_provider(self) -> None:
+        done = _run_pool_script("""
+from abacus_core.model.fold_fit import HeadSpec, NeuralSpec
+from abacus_core.tuning.protocol import Cell
+from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.search import ResultRecord
+from abacus_core.tuning.v2_launch import _dispatch, _run_v2_job
+
+provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+head = HeadSpec(3, 12)
+neural = NeuralSpec(0.003, 8, 0.0, 20, network="v2", lags=6, weight_decay=0.1, rgat_layers=1)
+cell = Cell(horizon=1, supervision="cpi_only")
+jobs = [
+    ("checkpoints", provider, "cpu", cell, "V2A-D1-R003-W01", 0, 0, head, neural, 0.0, 30, (20,)),
+    ("checkpoints", provider, "cpu", cell, "V2A-D1-R003-W01", 1, 0, head, neural, 0.0, 30, (20,)),
+    ("fit", provider, "cpu", cell, "V2-D1-L6-W8-DR0-LM0-G30", 0, 1, head, neural, 0.0, 30),
+    ("fit", provider, "cpu", cell, "V2-D1-L6-W8-DR0-LM0-G30", 1, 1, head, neural, 0.0, 30),
+]
+
+def encode(results):
+    flat = []
+    for item in results:
+        rows = (item,) if isinstance(item, ResultRecord) else item
+        for rec in rows:
+            flat.append([
+                rec.cell.horizon,
+                rec.cell.supervision,
+                rec.config_id,
+                rec.seed,
+                list(rec.folds),
+                rec.complete,
+                rec.predictions.tobytes().hex(),
+                rec.labels.tobytes().hex(),
+                rec.mask.tobytes().hex(),
+            ])
+    return flat
+
+serial = encode([_run_v2_job(job) for job in jobs])
+spawned = encode(_dispatch(jobs, workers=2))
+print(json.dumps({"serial": serial, "spawned": spawned}))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(out["spawned"]), 4)
+        self.assertEqual(out["spawned"], out["serial"])
+
+    def test_pickled_job_does_not_contain_provider(self) -> None:
+        done = _run_pool_script("""
+from concurrent.futures import ProcessPoolExecutor
+from abacus_core.model.fold_fit import HeadSpec, NeuralSpec
+from abacus_core.tuning.protocol import Cell
+from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.v2_launch import _dispatch
+
+provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+provider_bytes = pickle.dumps(provider)
+head = HeadSpec(3, 12)
+neural = NeuralSpec(0.003, 8, 0.0, 20, network="v2", lags=6, weight_decay=0.1, rgat_layers=1)
+cell = Cell(horizon=1, supervision="cpi_only")
+jobs = [
+    ("checkpoints", provider, "cpu", cell, "V2A-D1-R003-W01", 0, 0, head, neural, 0.0, 30, (20,)),
+    ("checkpoints", provider, "cpu", cell, "V2A-D1-R003-W01", 1, 0, head, neural, 0.0, 30, (20,)),
+    ("fit", provider, "cpu", cell, "V2-D1-L6-W8-DR0-LM0-G30", 0, 1, head, neural, 0.0, 30),
+    ("fit", provider, "cpu", cell, "V2-D1-L6-W8-DR0-LM0-G30", 1, 1, head, neural, 0.0, 30),
+]
+
+submitted = []
+shared_seen = []
+provider_pickles = [0]
+real_submit = ProcessPoolExecutor.submit
+real_map = walkforward._map_spawned
+real_dumps = walkforward.pickle.dumps
+
+def spy_submit(pool, fn, *args):
+    submitted.append(args[-1])
+    return real_submit(pool, fn, *args)
+
+def spy_map(fn, items, workers, **kwargs):
+    shared_seen.append(kwargs.get("shared") is provider)
+    return real_map(fn, items, workers, **kwargs)
+
+def spy_dumps(obj, *args, **kwargs):
+    if obj is provider:
+        provider_pickles[0] += 1
+    return real_dumps(obj, *args, **kwargs)
+
+ProcessPoolExecutor.submit = spy_submit
+walkforward._map_spawned = spy_map
+walkforward.pickle.dumps = spy_dumps
+try:
+    _dispatch(jobs, workers=2)
+finally:
+    ProcessPoolExecutor.submit = real_submit
+    walkforward._map_spawned = real_map
+    walkforward.pickle.dumps = real_dumps
+
+print(json.dumps({
+    "shared_seen": shared_seen,
+    "provider_pickles": provider_pickles[0],
+    "payload_count": len(submitted),
+    "all_bytes": all(isinstance(p, bytes) for p in submitted),
+    "any_provider_name": any(b"SyntheticProvider" in p or b"RealDataProvider" in p for p in submitted),
+    "any_slot1_provider": any(isinstance(pickle.loads(p)[1], SyntheticProvider) for p in submitted),
+    "max_payload_len": max(len(p) for p in submitted),
+    "provider_bytes_len": len(provider_bytes),
+}))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["shared_seen"], [True])
+        self.assertEqual(out["provider_pickles"], 1)
+        self.assertEqual(out["payload_count"], 4)
+        self.assertTrue(out["all_bytes"])
+        self.assertFalse(out["any_provider_name"])
+        self.assertFalse(out["any_slot1_provider"])
+        self.assertLess(out["max_payload_len"], out["provider_bytes_len"] // 10)
+
+    def test_run_v2_job_resolves_shared_provider_for_pilot_checkpoints_and_fit(self) -> None:
+        from abacus_core.tuning import v2_launch
+
+        sentinel_provider = object()
+        placeholder = v2_launch._SHARED_PROVIDER
+        walkforward._worker_shared = sentinel_provider
+
+        with mock.patch.object(v2_launch, "_pilot_seconds", return_value=1.25) as pilot:
+            self.assertEqual(_run_v2_job(("pilot", placeholder, "cpu", "reg", 20)), 1.25)
+        self.assertIs(pilot.call_args.args[0], sentinel_provider)
+
+        runner_instance = mock.MagicMock()
+        runner_instance.run_checkpoints.return_value = ("ckpt",)
+        runner_instance.run_spec.return_value = "fit-rec"
+        with mock.patch.object(v2_launch, "ProviderStagedRunner", return_value=runner_instance) as runner_cls:
+            self.assertEqual(
+                _run_v2_job(("checkpoints", placeholder, "cpu", "cell", "base", 0, 0, "h", "n", 0.0, 30, (20,))),
+                ("ckpt",),
+            )
+            self.assertIs(runner_cls.call_args.kwargs["provider"], sentinel_provider)
+            self.assertEqual(
+                _run_v2_job(("fit", placeholder, "cpu", "cell", "cfg", 0, 0, "h", "n", 0.0, 30)),
+                "fit-rec",
+            )
+            self.assertIs(runner_cls.call_args.kwargs["provider"], sentinel_provider)
+
+
+class WorkerGpuPinningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._previous = (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.get_num_threads(),
+        )
+        torch.use_deterministic_algorithms(True)
+        torch.set_num_threads(1)
+
+    def tearDown(self) -> None:
+        walkforward._init_error = None
+        if hasattr(walkforward, "_worker_shared") and hasattr(walkforward, "_NO_SHARED"):
+            walkforward._worker_shared = walkforward._NO_SHARED
+        torch.use_deterministic_algorithms(self._previous[0])
+        torch.set_num_threads(self._previous[1])
+
+    def test_unset_env_preserves_existing_environment_and_logs_no_uuid(self) -> None:
+        done = _run_pool_script(
+            """
+rows = list(walkforward._map_spawned(probe.gpu_env, [0.0, 0.0], 2))
+print(json.dumps(rows))
+""",
+            env={"CUDA_VISIBLE_DEVICES": "7"},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual([(r[1], r[2]) for r in rows], [("7", None), ("7", None)])
+        self.assertNotIn("uuid", done.stderr)
+
+    def test_worker_gpus_assigns_ids_round_robin_and_sets_mps_pipe(self) -> None:
+        done = _run_pool_script(
+            """
+rows = list(walkforward._map_spawned(probe.gpu_env, [0.4, 0.4, 0.4, 0.4], 4))
+print(json.dumps(rows))
+""",
+            env={"ABACUS_WORKER_GPUS": "2,5", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(len({row[0] for row in rows}), 4)
+        self.assertEqual(sorted(row[1] for row in rows), ["2", "2", "5", "5"])
+        for _pid, gpu_id, pipe_dir in rows:
+            self.assertEqual(pipe_dir, f"/tmp/nvidia-mps-{gpu_id}")
+
+    def test_worker_gpus_without_mps_prefix_leaves_pipe_unset(self) -> None:
+        done = _run_pool_script(
+            """
+rows = list(walkforward._map_spawned(probe.gpu_env, [0.4, 0.4, 0.4], 3))
+print(json.dumps(rows))
+""",
+            env={"ABACUS_WORKER_GPUS": "1,3"},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(len({row[0] for row in rows}), 3)
+        self.assertEqual(sorted(row[1] for row in rows), ["1", "1", "3"])
+        self.assertTrue(all(row[2] is None for row in rows))
+
+    def test_env_set_before_first_torch_cuda_call_and_uuid_logged_once(self) -> None:
+        events: list[tuple[str, str | None, str | None]] = []
+
+        def fake_is_available() -> bool:
+            events.append((
+                "is_available",
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+                os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+            ))
+            return True
+
+        def fake_get_device_properties(device: int) -> SimpleNamespace:
+            events.append((
+                f"get_device_properties({device})",
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+                os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+            ))
+            return SimpleNamespace(uuid="GPU-11111111-2222-3333-4444-555555555555")
+
+        gpu_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        gpu_queue.put("3")
+        settings = walkforward._worker_settings()
+        stderr_buf = io.StringIO()
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch.object(walkforward.threading, "Thread") as fake_thread, \
+                mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
+                mock.patch.object(torch.cuda, "is_available", side_effect=fake_is_available), \
+                mock.patch.object(torch.cuda, "get_device_properties", side_effect=fake_get_device_properties), \
+                redirect_stderr(stderr_buf):
+            fake_thread.return_value = mock.MagicMock()
+            walkforward._start_spawned_worker(
+                settings,
+                os.getpid(),
+                gpu_queue,  # type: ignore[arg-type]
+                "/tmp/nvidia-mps-",
+                None,
+            )
+            self.assertIsNone(walkforward._init_error)
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "3")
+            self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")
+            # Running multiple tasks on the initialised worker must not log the UUID again.
+            walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(1)))
+            walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(2)))
+
+        self.assertGreaterEqual(len(events), 2)
+        for name, visible, pipe in events:
+            with self.subTest(call=name):
+                self.assertEqual(visible, "3")
+                self.assertEqual(pipe, "/tmp/nvidia-mps-3")
+        self.assertEqual([e[0] for e in events].count("get_device_properties(0)"), 1)
+        expected_line = f"worker {os.getpid()} gpu 3 uuid GPU-11111111-2222-3333-4444-555555555555"
+        self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
+
+    def test_already_initialised_cuda_is_refused(self) -> None:
+        gpu_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        gpu_queue.put("0")
+        settings = walkforward._worker_settings()
+        with mock.patch.object(walkforward.threading, "Thread") as fake_thread, \
+                mock.patch.object(torch.cuda, "is_initialized", return_value=True):
+            fake_thread.return_value = mock.MagicMock()
+            walkforward._start_spawned_worker(
+                settings,
+                os.getpid(),
+                gpu_queue,  # type: ignore[arg-type]
+                None,
+                None,
+            )
+        self.assertIsNotNone(walkforward._init_error)
+        self.assertIn("initialis", (walkforward._init_error or "").lower())
+        with self.assertRaisesRegex(walkforward.WorkerSetupError, "initialis"):
+            walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(1)))
+
+    def test_mismatched_pipe_dir_refuses_to_start(self) -> None:
+        cases = (
+            (
+                "preset_pipe_disagrees_with_prefix",
+                {
+                    "ABACUS_WORKER_GPUS": "0",
+                    "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",
+                },
+                1,
+                [0.0],
+            ),
+            (
+                "preset_pipe_disagrees_without_prefix",
+                {
+                    "ABACUS_WORKER_GPUS": "0",
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",
+                },
+                1,
+                [0.0],
+            ),
+            (
+                "prefix_ending_in_digit_produces_wrong_id",
+                {
+                    "ABACUS_WORKER_GPUS": "0",
+                    "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-1",
+                },
+                1,
+                [0.0],
+            ),
+            (
+                "preset_pipe_without_numeric_suffix",
+                {
+                    "ABACUS_WORKER_GPUS": "0",
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps",
+                },
+                1,
+                [0.0],
+            ),
+            (
+                "second_worker_mismatches_single_preset_pipe",
+                {
+                    "ABACUS_WORKER_GPUS": "0,1",
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-0",
+                },
+                2,
+                [0.3, 0.3],
+            ),
+        )
+        for label, env, workers, items in cases:
+            with self.subTest(case=label):
+                done = _run_pool_script(
+                    f"""
+try:
+    list(walkforward._map_spawned(probe.gpu_env, {items!r}, {workers}))
+except Exception as error:
+    print("raised", type(error).__name__, error)
+""",
+                    env=env,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+                self.assertRegex(done.stdout, r"raised WorkerSetupError .*")
+
+    def test_invalid_gpu_env_is_refused_before_spawning(self) -> None:
+        for label, env in (
+            ("non_digit", {"ABACUS_WORKER_GPUS": "0,abc"}),
+            ("empty_entry", {"ABACUS_WORKER_GPUS": "0,,1"}),
+            ("mps_prefix_without_gpus", {"ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}),
+        ):
+            with self.subTest(case=label):
+                done = _run_pool_script(
+                    """
+try:
+    list(walkforward._map_spawned(probe.gpu_env, [0.0], 1))
+except ValueError as error:
+    print("raised ValueError", error)
+""",
+                    env=env,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+                self.assertIn("raised ValueError", done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
