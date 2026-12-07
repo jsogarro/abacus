@@ -6,24 +6,25 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_CEILING
 import fcntl
 import functools
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Sequence
-
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import ROUND_CEILING, Decimal
+from pathlib import Path
+from typing import Any
 
 PINNED_CLI_VERSION = "1.11.0"
 DEFAULT_CONFIG = Path("infra/vast/instance.json")
@@ -47,6 +48,11 @@ MAX_RUNTIME_HOURS_CEILING = 72
 MAX_TOTAL_USD_CEILING = 100.0
 SHOW_INSTANCE_ATTEMPTS = 3
 DEFAULT_LOCK_PATH = DEFAULT_STATE.with_name("vast-account.lock")
+DEFAULT_OUTPUTS_DIR = Path("vast-outputs")
+ENV_MAX_HOURLY_USD = "ABACUS_VAST_MAX_HOURLY_USD"
+ENV_MAX_TOTAL_USD = "ABACUS_VAST_MAX_TOTAL_USD"
+ENV_OUTPUTS_DIR = "ABACUS_VAST_OUTPUTS"
+SHA256_MANIFEST_LINE = re.compile(r"^[0-9a-fA-F]{64} [ *]\S.*$")
 OPENSSH_FINGERPRINT = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 KNOWN_INSTANCE_STATUSES = {
@@ -69,6 +75,95 @@ STATE_STATUSES = {
 
 class PlanError(ValueError):
     """Raised when config or CLI evidence is invalid or incomplete."""
+
+
+@dataclass(frozen=True)
+class PriceCaps:
+    """Resolved per-run price cap overrides and ceilings."""
+
+    max_hourly_usd: float | None = MAX_HOURLY_USD_CEILING
+    max_total_usd: float | None = MAX_TOTAL_USD_CEILING
+    hourly_override: bool = False
+    total_override: bool = False
+    no_price_ceiling: bool = False
+
+
+def _parse_cap_value(
+    raw: str,
+    *,
+    flag_name: str,
+    no_price_ceiling: bool,
+) -> float | None:
+    cleaned = raw.strip()
+    if cleaned.lower() == "none":
+        if not no_price_ceiling:
+            raise PlanError(
+                f"{flag_name} 'none' is only accepted together with --no-price-ceiling"
+            )
+        return None
+    try:
+        parsed = float(cleaned)
+    except ValueError as error:
+        raise PlanError(f"{flag_name} must be a positive finite number or 'none'") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise PlanError(f"{flag_name} must be a positive finite number or 'none'")
+    return parsed
+
+
+def resolve_price_caps(
+    *,
+    max_hourly_usd: str | None = None,
+    max_total_usd: str | None = None,
+    no_price_ceiling: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> PriceCaps:
+    """Resolve price caps with precedence: flag > environment > default ceiling."""
+    env = os.environ if environ is None else environ
+    raw_hourly = max_hourly_usd
+    if raw_hourly is None:
+        env_hourly = env.get(ENV_MAX_HOURLY_USD)
+        if env_hourly is not None and env_hourly.strip():
+            raw_hourly = env_hourly
+    raw_total = max_total_usd
+    if raw_total is None:
+        env_total = env.get(ENV_MAX_TOTAL_USD)
+        if env_total is not None and env_total.strip():
+            raw_total = env_total
+
+    hourly_override = raw_hourly is not None
+    total_override = raw_total is not None
+    resolved_hourly = (
+        _parse_cap_value(raw_hourly, flag_name="--max-hourly-usd", no_price_ceiling=no_price_ceiling)
+        if raw_hourly is not None else MAX_HOURLY_USD_CEILING
+    )
+    resolved_total = (
+        _parse_cap_value(raw_total, flag_name="--max-total-usd", no_price_ceiling=no_price_ceiling)
+        if raw_total is not None else MAX_TOTAL_USD_CEILING
+    )
+    return PriceCaps(
+        max_hourly_usd=resolved_hourly,
+        max_total_usd=resolved_total,
+        hourly_override=hourly_override,
+        total_override=total_override,
+        no_price_ceiling=no_price_ceiling,
+    )
+
+
+def resolve_state_file(
+    *,
+    state_file: Path | None = None,
+    box: str | None = None,
+) -> tuple[Path, bool]:
+    """Return (state_path, is_custom) from --state-file, --box, or DEFAULT_STATE."""
+    if state_file is not None and box is not None:
+        raise PlanError("use either --state-file or --box, not both")
+    if box is not None:
+        if not SAFE_LABEL.fullmatch(box):
+            raise PlanError("--box must contain 1-63 safe letters, digits, dots, underscores, or hyphens")
+        return DEFAULT_STATE.parent / f"{box}.json", True
+    if state_file is not None:
+        return state_file, True
+    return DEFAULT_STATE, False
 
 
 def _is_number(value: object) -> bool:
@@ -128,7 +223,12 @@ def _find_forbidden_keys(value: object, path: str = "config") -> list[str]:
     return found
 
 
-def validate_config(config: object) -> dict[str, Any]:
+def validate_config(
+    config: object,
+    *,
+    max_hourly_usd_ceiling: float | None = MAX_HOURLY_USD_CEILING,
+    max_total_usd_ceiling: float | None = MAX_TOTAL_USD_CEILING,
+) -> dict[str, Any]:
     """Validate the complete instance contract; never fill missing values."""
     errors: list[str] = []
     if not isinstance(config, dict):
@@ -194,14 +294,24 @@ def validate_config(config: object) -> dict[str, Any]:
     if isinstance(rental, dict):
         if rental.get("type") != "on-demand":
             errors.append("rental.type must be on-demand")
-        _positive_number(rental.get("max_hourly_usd"), "rental.max_hourly_usd", errors)
-        _positive_number(rental.get("max_total_usd"), "rental.max_total_usd", errors)
+        if max_hourly_usd_ceiling is None:
+            if rental.get("max_hourly_usd") is not None:
+                _positive_number(rental.get("max_hourly_usd"), "rental.max_hourly_usd", errors)
+        else:
+            _positive_number(rental.get("max_hourly_usd"), "rental.max_hourly_usd", errors)
+        if max_total_usd_ceiling is None:
+            if rental.get("max_total_usd") is not None:
+                _positive_number(rental.get("max_total_usd"), "rental.max_total_usd", errors)
+        else:
+            _positive_number(rental.get("max_total_usd"), "rental.max_total_usd", errors)
         _positive_number(rental.get("max_runtime_hours"), "rental.max_runtime_hours", errors)
         for field, ceiling in (
-            ("max_hourly_usd", MAX_HOURLY_USD_CEILING),
+            ("max_hourly_usd", max_hourly_usd_ceiling),
             ("max_runtime_hours", MAX_RUNTIME_HOURS_CEILING),
-            ("max_total_usd", MAX_TOTAL_USD_CEILING),
+            ("max_total_usd", max_total_usd_ceiling),
         ):
+            if ceiling is None:
+                continue
             value = rental.get(field)
             if _is_number(value) and value > ceiling:
                 errors.append(f"rental.{field} must not exceed {ceiling}")
@@ -256,7 +366,7 @@ def _strict_json(text: str, what: str, *, unique_keys: bool = True) -> Any:
     return json.loads(text, parse_constant=nonfinite, object_pairs_hook=unique if unique_keys else None)
 
 
-def load_config(path: Path) -> dict[str, Any]:
+def load_config(path: Path, *, price_caps: PriceCaps | None = None) -> dict[str, Any]:
     try:
         content = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
@@ -267,7 +377,18 @@ def load_config(path: Path) -> dict[str, Any]:
         raise
     except (ValueError, RecursionError) as error:
         raise PlanError(f"config is not valid finite JSON: {path}") from error
-    return validate_config(parsed)
+    if price_caps is None:
+        return validate_config(parsed)
+    if isinstance(parsed, dict) and isinstance(parsed.get("rental"), dict):
+        if price_caps.hourly_override:
+            parsed["rental"]["max_hourly_usd"] = price_caps.max_hourly_usd
+        if price_caps.total_override:
+            parsed["rental"]["max_total_usd"] = price_caps.max_total_usd
+    return validate_config(
+        parsed,
+        max_hourly_usd_ceiling=price_caps.max_hourly_usd,
+        max_total_usd_ceiling=price_caps.max_total_usd,
+    )
 
 
 def _run_cli(
@@ -361,27 +482,25 @@ def _offer_query(config: dict[str, Any]) -> str:
     duration_scaled = seconds * DURATION_FILTER_SCALE // 86400
     duration_whole, duration_fraction = divmod(duration_scaled, DURATION_FILTER_SCALE)
     duration_days = f"{duration_whole}.{duration_fraction:012d}"
-    hourly_scaled = int(
-        (
-            Decimal(str(rental["max_hourly_usd"])) * Decimal(HOURLY_FILTER_SCALE)
-        ).to_integral_value(rounding=ROUND_CEILING)
-    )
-    hourly_whole, hourly_fraction = divmod(hourly_scaled, HOURLY_FILTER_SCALE)
-    hourly_limit = f"{hourly_whole}.{hourly_fraction:08d}"
-    return " ".join(
-        (
-            f"gpu_name={req['gpu_name']}",
-            f"num_gpus={req['num_gpus']}",
-            f"gpu_ram>={req['gpu_ram_mb'] / 1000:.3f}",
-            f"cpu_ram>={req['cpu_ram_mb'] / 1000:.3f}",
-            f"cpu_cores_effective>={req['cpu_cores_effective']}",
-            f"duration>={duration_days}",
-            f"dph_total<={hourly_limit}",
-            "vms_enabled=true",
-            "verified=true",
-            "rentable=true",
+    terms = [
+        f"gpu_name={req['gpu_name']}",
+        f"num_gpus={req['num_gpus']}",
+        f"gpu_ram>={req['gpu_ram_mb'] / 1000:.3f}",
+        f"cpu_ram>={req['cpu_ram_mb'] / 1000:.3f}",
+        f"cpu_cores_effective>={req['cpu_cores_effective']}",
+        f"duration>={duration_days}",
+    ]
+    if rental["max_hourly_usd"] is not None:
+        hourly_scaled = int(
+            (
+                Decimal(str(rental["max_hourly_usd"])) * Decimal(HOURLY_FILTER_SCALE)
+            ).to_integral_value(rounding=ROUND_CEILING)
         )
-    )
+        hourly_whole, hourly_fraction = divmod(hourly_scaled, HOURLY_FILTER_SCALE)
+        hourly_limit = f"{hourly_whole}.{hourly_fraction:08d}"
+        terms.append(f"dph_total<={hourly_limit}")
+    terms.extend(("vms_enabled=true", "verified=true", "rentable=true"))
+    return " ".join(terms)
 
 
 def _parse_offers(output: str) -> list[dict[str, Any]]:
@@ -430,7 +549,9 @@ def _offer_matches(offer: dict[str, Any], config: dict[str, Any]) -> bool:
     if any((_num(offer, field) is None or _num(offer, field) < minimum) for field, minimum in checks):
         return False
     hourly = _num(offer, "dph_total")
-    if hourly is None or hourly < 0 or hourly > float(rental["max_hourly_usd"]):
+    if hourly is None or hourly < 0:
+        return False
+    if rental["max_hourly_usd"] is not None and hourly > float(rental["max_hourly_usd"]):
         return False
     for rate_field in ("storage_cost", "inet_up_cost", "inet_down_cost"):
         rate = _num(offer, rate_field)
@@ -468,10 +589,13 @@ def build_plan(config: dict[str, Any], offers: list[dict[str, Any]]) -> dict[str
         # The CLI search uses --storage for the requested allocation, and
         # dph_total is the resulting total hourly offer price. Bandwidth is
         # usage-based; storage also continues while stopped until destruction.
-        active_period_estimate_within_caps = (
-            hourly <= float(rental["max_hourly_usd"])
-            and active_period_estimate <= float(rental["max_total_usd"])
+        within_hourly = (
+            rental["max_hourly_usd"] is None or hourly <= float(rental["max_hourly_usd"])
         )
+        within_total = (
+            rental["max_total_usd"] is None or active_period_estimate <= float(rental["max_total_usd"])
+        )
+        active_period_estimate_within_caps = within_hourly and within_total
         planned.append(
             {
                 "offer_id": offer["id"],
@@ -496,8 +620,8 @@ def build_plan(config: dict[str, Any], offers: list[dict[str, Any]]) -> dict[str
                 "cost_projection": {
                     "runtime_hours": runtime_hours,
                     "active_period_total_usd_at_max_runtime": round(active_period_estimate, 2),
-                    "active_period_within_hourly_cap": hourly <= float(rental["max_hourly_usd"]),
-                    "active_period_within_total_cap": active_period_estimate <= float(rental["max_total_usd"]),
+                    "active_period_within_hourly_cap": within_hourly,
+                    "active_period_within_total_cap": within_total,
                     "transfer_cost_included": False,
                     "post_stop_storage_bounded": False,
                     "all_in_total_cap_status": "unknown_until_transfer_and_storage_retention_are_bounded",
@@ -946,15 +1070,120 @@ def _offer_for_create(
     try:
         hourly = Decimal(str(offer["dph_total"]))
         runtime = Decimal(str(config["rental"]["max_runtime_hours"]))
-        total_cap = Decimal(str(config["rental"]["max_total_usd"]))
         active_total = hourly * runtime
+        raw_total_cap = config["rental"]["max_total_usd"]
+        total_cap = Decimal(str(raw_total_cap)) if raw_total_cap is not None else None
     except (KeyError, ArithmeticError, ValueError) as error:
         raise PlanError("selected offer cannot be checked against the configured total cap") from error
-    if not all(value.is_finite() for value in (hourly, runtime, total_cap, active_total)):
+    check_values = (hourly, runtime, active_total) + (() if total_cap is None else (total_cap,))
+    if not all(value.is_finite() for value in check_values):
         raise PlanError("selected offer has non-finite spend evidence")
-    if active_total > total_cap:
+    if total_cap is not None and active_total > total_cap:
         raise PlanError("selected offer exceeds the configured active-runtime total cap")
     return offer
+
+
+def _parse_user_credit(output: str) -> Decimal:
+    try:
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
+    except (json.JSONDecodeError, PlanError, ValueError, RecursionError) as error:
+        raise PlanError("Vast CLI returned malformed JSON for account credit") from error
+    if not isinstance(payload, dict) or not _is_number(payload.get("credit")):
+        raise PlanError("Vast CLI user info did not include a numeric credit field")
+    try:
+        credit = Decimal(str(payload["credit"]))
+    except (ArithmeticError, ValueError) as error:
+        raise PlanError("Vast CLI account credit is not a valid number") from error
+    if not credit.is_finite():
+        raise PlanError("Vast CLI account credit is not finite")
+    return credit
+
+
+def _validate_credit_gate_args(
+    *,
+    check_credit: bool,
+    planned_hours: float | None,
+    planned_boxes: int | None,
+    pilot_usd: float | None,
+) -> tuple[bool, Decimal, int, Decimal]:
+    enabled = check_credit or planned_hours is not None or planned_boxes is not None or pilot_usd is not None
+    if not enabled:
+        return False, Decimal(0), 1, Decimal(0)
+    if planned_hours is None:
+        raise PlanError("credit gate requires --planned-hours")
+    if not _is_number(planned_hours) or not math.isfinite(float(planned_hours)) or float(planned_hours) <= 0:
+        raise PlanError("--planned-hours must be a finite number greater than zero")
+    boxes = 1 if planned_boxes is None else planned_boxes
+    if not isinstance(boxes, int) or isinstance(boxes, bool) or boxes < 1:
+        raise PlanError("--planned-boxes must be an integer >= 1")
+    pilot = 0.0 if pilot_usd is None else pilot_usd
+    if not _is_number(pilot) or not math.isfinite(float(pilot)) or float(pilot) < 0:
+        raise PlanError("--pilot-usd must be a finite number >= 0")
+    return True, Decimal(str(planned_hours)), boxes, Decimal(str(pilot))
+
+
+def _check_credit_gate(
+    offer: dict[str, Any],
+    *,
+    planned_hours: Decimal,
+    planned_boxes: int,
+    pilot_usd: Decimal,
+    binary: str,
+    runner: Any,
+) -> dict[str, Any]:
+    credit = _parse_user_credit(_run_cli(binary, ["show", "user", "--raw"], runner=runner))
+    hourly = Decimal(str(offer["dph_total"]))
+    projected_spend = hourly * planned_hours * Decimal(planned_boxes) + pilot_usd
+    required_credit = Decimal("2") * projected_spend
+    passed = credit >= required_credit
+    status = "PASS" if passed else "FAIL"
+    print(
+        f"Credit gate {status}: credit=${credit:.2f}, projected_spend=${projected_spend:.2f}, "
+        f"required=${required_credit:.2f}",
+        file=sys.stderr,
+    )
+    if not passed:
+        raise PlanError(
+            f"credit gate FAIL: account credit ${credit:.2f} is below 2x projected spend "
+            f"${projected_spend:.2f} (required ${required_credit:.2f}); no rental was attempted"
+        )
+    return {
+        "status": "PASS",
+        "credit_usd": float(round(credit, 2)),
+        "projected_spend_usd": float(round(projected_spend, 2)),
+        "required_credit_usd": float(round(required_credit, 2)),
+    }
+
+
+def _is_valid_verified_file(marker: Path) -> bool:
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        content = marker.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    lines = [line for line in content.splitlines() if line.strip()]
+    return bool(lines) and all(SHA256_MANIFEST_LINE.fullmatch(line) for line in lines)
+
+
+def _has_verified_outputs(output_dir: Path, *, exact_dir: bool) -> bool:
+    if _is_valid_verified_file(output_dir / "VERIFIED"):
+        return True
+    if exact_dir or output_dir.is_symlink() or not output_dir.is_dir():
+        return False
+    try:
+        children = sorted(output_dir.iterdir())
+    except OSError:
+        return False
+    return any(
+        not child.is_symlink() and child.is_dir() and _is_valid_verified_file(child / "VERIFIED")
+        for child in children
+    )
+
+
+def _default_box_output_dir(box: str | None) -> Path:
+    root = Path(os.environ.get(ENV_OUTPUTS_DIR, str(DEFAULT_OUTPUTS_DIR)))
+    return root / box if box is not None else root
 
 
 def _state_for_create(
@@ -963,6 +1192,7 @@ def _state_for_create(
     *,
     status: str = "creating",
     instance: dict[str, Any] | None = None,
+    no_price_ceiling: bool = False,
 ) -> dict[str, Any]:
     rental = config["rental"]
     selected_offer = None
@@ -980,7 +1210,7 @@ def _state_for_create(
             "configured_max_runtime_hours": rental["max_runtime_hours"],
             "configured_max_total_usd": rental["max_total_usd"],
         }
-    return {
+    state: dict[str, Any] = {
         "schema_version": 1,
         "status": status,
         "label": config["label"],
@@ -1004,6 +1234,9 @@ def _state_for_create(
         ),
         "last_actual_status": _status(instance) if instance is not None else None,
     }
+    if no_price_ceiling:
+        state["no_price_ceiling"] = True
+    return state
 
 
 def _status(instance: dict[str, Any]) -> str | None:
@@ -1232,7 +1465,13 @@ def run_create(
     offer_id: int,
     *,
     acknowledge_manual_runtime: bool = False,
-    state_file: Path = DEFAULT_STATE,
+    state_file: Path | None = None,
+    allow_custom_state_file: bool = False,
+    no_price_ceiling: bool = False,
+    check_credit: bool = False,
+    planned_hours: float | None = None,
+    planned_boxes: int | None = None,
+    pilot_usd: float | None = None,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     readiness_timeout_seconds: int = 1200,
@@ -1251,19 +1490,30 @@ def run_create(
     if _positive_id(offer_id) is None:
         raise PlanError("offer ID must be a positive integer")
     _check_polling(readiness_timeout_seconds, poll_interval_seconds)
-    requested_state = state_file.expanduser().resolve(strict=False)
+    credit_enabled, hours_dec, boxes_int, pilot_dec = _validate_credit_gate_args(
+        check_credit=check_credit,
+        planned_hours=planned_hours,
+        planned_boxes=planned_boxes,
+        pilot_usd=pilot_usd,
+    )
+    effective_state = DEFAULT_STATE if state_file is None else state_file
+    requested_state = effective_state.expanduser().resolve(strict=False)
     account_state = DEFAULT_STATE.expanduser().resolve(strict=False)
-    if requested_state != account_state:
+    if not allow_custom_state_file and requested_state != account_state:
         raise PlanError(
             "create must use the account-wide default state file; custom state paths can lose "
             "unresolved create requests and allow duplicate rentals"
         )
-    path = _validated_state_path(DEFAULT_STATE)
+    path = _validated_state_path(effective_state)
     with _state_lock(path):
         return _run_create_locked(
             config,
             offer_id,
             state_path=path,
+            no_price_ceiling=no_price_ceiling,
+            credit_gate=(
+                (hours_dec, boxes_int, pilot_dec) if credit_enabled else None
+            ),
             binary=binary,
             runner=runner,
             readiness_timeout_seconds=readiness_timeout_seconds,
@@ -1300,6 +1550,8 @@ def _run_create_locked(
     offer_id: int,
     *,
     state_path: Path,
+    no_price_ceiling: bool = False,
+    credit_gate: tuple[Decimal, int, Decimal] | None = None,
     binary: str,
     runner: Any,
     readiness_timeout_seconds: int,
@@ -1427,12 +1679,23 @@ def _run_create_locked(
         raise PlanError("private lifecycle state is unresolved; create is blocked until a separate reconcile command resolves it")
     _verify_operator_ssh_key(config, binary=binary, runner=runner)
     offer = _offer_for_create(config, offer_id, binary=binary, runner=runner)
+    credit_result: dict[str, Any] | None = None
+    if credit_gate is not None:
+        hours_dec, boxes_int, pilot_dec = credit_gate
+        credit_result = _check_credit_gate(
+            offer,
+            planned_hours=hours_dec,
+            planned_boxes=boxes_int,
+            pilot_usd=pilot_dec,
+            binary=binary,
+            runner=runner,
+        )
     if state is None or state.get("status") == "destroyed":
-        state = _state_for_create(config, offer)
+        state = _state_for_create(config, offer, no_price_ceiling=no_price_ceiling)
     elif state.get("status") == "resolved_absent":
         prior_resolution = state.get("reconciliation")
         prior_attempt = state.get("prior_unresolved_attempt")
-        state = _state_for_create(config, offer)
+        state = _state_for_create(config, offer, no_price_ceiling=no_price_ceiling)
         if prior_resolution is not None:
             state["prior_resolution"] = prior_resolution
         if prior_attempt is not None:
@@ -1508,7 +1771,10 @@ def _run_create_locked(
             f"be written; record this ID; {_billing_warning(created_id)}"
         ) from error
     wait(state)
-    return _state_result(state, action="created", created=True)
+    result = _state_result(state, action="created", created=True)
+    if credit_result is not None:
+        result["credit_gate"] = credit_result
+    return result
 
 
 def _resolve_state_instance(
@@ -1549,13 +1815,13 @@ def _manual_runtime_note() -> str:
 def run_status(
     config: dict[str, Any],
     *,
-    state_file: Path = DEFAULT_STATE,
+    state_file: Path | None = None,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Report live status and rate for only the recorded instance."""
-    path = _validated_state_path(state_file)
+    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state, instance = _resolve_state_instance(
@@ -1578,7 +1844,7 @@ def run_start(
     *,
     acknowledge_manual_runtime: bool = False,
     confirm_remaining_budget_reviewed: bool = False,
-    state_file: Path = DEFAULT_STATE,
+    state_file: Path | None = None,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     readiness_timeout_seconds: int = 1200,
@@ -1600,7 +1866,7 @@ def run_start(
             "against an estimate, not your Vast bill; review remaining spend before each restart"
         )
     _check_polling(readiness_timeout_seconds, poll_interval_seconds)
-    path = _validated_state_path(state_file)
+    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state, instance = _resolve_state_instance(
@@ -1633,32 +1899,40 @@ def run_start(
             raise PlanError("current hourly price is missing or invalid; start was not attempted")
         try:
             hourly_decimal = Decimal(str(instance["dph_total"]))
-            max_hourly = Decimal(str(config["rental"]["max_hourly_usd"]))
-            max_total = Decimal(str(config["rental"]["max_total_usd"]))
+            raw_max_hourly = config["rental"]["max_hourly_usd"]
+            raw_max_total = config["rental"]["max_total_usd"]
+            max_hourly = Decimal(str(raw_max_hourly)) if raw_max_hourly is not None else None
+            max_total = Decimal(str(raw_max_total)) if raw_max_total is not None else None
             max_runtime = Decimal(str(config["rental"]["max_runtime_hours"]))
             active_total = hourly_decimal * max_runtime
         except (ArithmeticError, KeyError, ValueError) as error:
             raise PlanError("current price cannot be checked against configured spend limits") from error
-        if not all(value.is_finite() for value in (hourly_decimal, max_hourly, max_total, max_runtime, active_total)):
+        limit_values = [hourly_decimal, max_runtime, active_total]
+        if max_hourly is not None:
+            limit_values.append(max_hourly)
+        if max_total is not None:
+            limit_values.append(max_total)
+        if not all(value.is_finite() for value in limit_values):
             raise PlanError("current price or configured spend limit is not finite")
-        if hourly_decimal > max_hourly:
+        if max_hourly is not None and hourly_decimal > max_hourly:
             raise PlanError("current instance hourly price exceeds the configured hourly cap; start was not attempted")
-        if active_total > max_total:
+        if max_total is not None and active_total > max_total:
             raise PlanError("current instance active-runtime estimate exceeds the configured total cap; start was not attempted")
         # The estimate counts every hour since create (stopped time too), so it errs high.
-        prior_spend = _cost_visibility(state, clock())["estimated_spend_usd"]
-        if prior_spend is None:
-            raise PlanError(
-                "prior spend is unknown (the recorded state has no usable create time or rate), so the "
-                "cumulative cap cannot be checked; start was not attempted"
-            )
-        if Decimal(str(prior_spend)) + active_total > max_total:
-            raise PlanError(
-                f"cumulative spend estimate ${prior_spend:.2f} plus this start's worst case "
-                f"${active_total:.2f} exceeds the configured total cap ${max_total}; start was not attempted. "
-                "Outputs on the stopped disk stay out of reach until it starts: raise max_total_usd (never "
-                "above 100) once your Vast bill shows the real spend, or destroy the instance and lose the outputs"
-            )
+        if max_total is not None:
+            prior_spend = _cost_visibility(state, clock())["estimated_spend_usd"]
+            if prior_spend is None:
+                raise PlanError(
+                    "prior spend is unknown (the recorded state has no usable create time or rate), so the "
+                    "cumulative cap cannot be checked; start was not attempted"
+                )
+            if Decimal(str(prior_spend)) + active_total > max_total:
+                raise PlanError(
+                    f"cumulative spend estimate ${prior_spend:.2f} plus this start's worst case "
+                    f"${active_total:.2f} exceeds the configured total cap ${max_total}; start was not attempted. "
+                    "Outputs on the stopped disk stay out of reach until it starts: raise max_total_usd "
+                    "once your Vast bill shows the real spend, or destroy the instance and lose the outputs"
+                )
 
         _stamp_runtime(state, config, clock(), created=False)
         state["status"] = "start_requested"
@@ -1716,13 +1990,13 @@ def run_start(
 def run_stop(
     config: dict[str, Any],
     *,
-    state_file: Path = DEFAULT_STATE,
+    state_file: Path | None = None,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Stop only the privately recorded resource and explain continuing storage charges."""
-    path = _validated_state_path(state_file)
+    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state, instance = _resolve_state_instance(
@@ -1810,7 +2084,10 @@ def run_destroy(
     instance_id: int,
     *,
     acknowledge_data_loss: bool,
-    state_file: Path = DEFAULT_STATE,
+    force_unverified: bool = False,
+    output_dir: Path | None = None,
+    box: str | None = None,
+    state_file: Path | None = None,
     binary: str = "vastai",
     runner: Any = subprocess.run,
 ) -> dict[str, Any]:
@@ -1819,7 +2096,7 @@ def run_destroy(
         raise PlanError("instance ID must be a positive integer")
     if acknowledge_data_loss is not True:
         raise PlanError("destroy requires explicit --ack-data-loss acknowledgement")
-    path = _validated_state_path(state_file)
+    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state, instance = _resolve_state_instance(
@@ -1831,6 +2108,13 @@ def run_destroy(
             )
         if state["instance_id"] != instance_id or _instance_id(instance) != instance_id:
             raise PlanError("destroy target must exactly match the recorded instance ID")
+        if not force_unverified:
+            target_dir = output_dir if output_dir is not None else _default_box_output_dir(box)
+            if not _has_verified_outputs(target_dir, exact_dir=output_dir is not None):
+                raise PlanError(
+                    f"destroy refused: no valid VERIFIED manifest found in {target_dir}; "
+                    "fetch and verify outputs first, or pass --force-unverified in addition to --ack-data-loss"
+                )
         state["status"] = "destroy_requested"
         _write_state(path, state)
         try:
@@ -1899,13 +2183,13 @@ def run_reconcile(
     *,
     confirm_no_instance_and_no_pending_create_after_review: str | None = None,
     confirm_instance_absent_after_review: int | None = None,
-    state_file: Path = DEFAULT_STATE,
+    state_file: Path | None = None,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Review unresolved lifecycle identity without issuing create or destroy."""
-    path = _validated_state_path(state_file)
+    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state = _load_state(path)
@@ -2105,6 +2389,20 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     common = parent(
         (("--config",), {"type": Path, "default": DEFAULT_CONFIG}),
         (("--vastai-bin",), {"default": os.environ.get("VASTAI_BIN", "vastai")}),
+        (("--state-file",), {"type": Path, "default": None, "help": "per-box private lifecycle state file"}),
+        (("--box",), {"default": None, "help": "box label mapped to <default state dir>/<label>.json"}),
+        (("--max-hourly-usd",), {
+            "default": None,
+            "help": "per-run hourly USD cap (or 'none' with --no-price-ceiling); overrides env and default",
+        }),
+        (("--max-total-usd",), {
+            "default": None,
+            "help": "per-run total USD cap (or 'none' with --no-price-ceiling); overrides env and default",
+        }),
+        (("--no-price-ceiling",), {
+            "action": "store_true",
+            "help": "explicitly allow 'none' (no price ceiling) for --max-hourly-usd or --max-total-usd",
+        }),
     )
     polling = parent(
         (("--readiness-timeout-seconds",), {
@@ -2126,6 +2424,10 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         commands.add_parser(name, parents=[common], allow_abbrev=False)
     create = commands.add_parser("create", parents=[common, polling, acknowledged], allow_abbrev=False)
     create.add_argument("--offer-id", type=_positive_id_argument, required=True)
+    create.add_argument("--check-credit", action="store_true", help="require Vast account credit >= 2x projected spend")
+    create.add_argument("--planned-hours", type=float, default=None, help="planned hours for the pre-launch credit gate")
+    create.add_argument("--planned-boxes", type=int, default=None, help="number of boxes for the credit gate (default 1)")
+    create.add_argument("--pilot-usd", type=float, default=None, help="pilot spend USD for the credit gate (default 0)")
     start = commands.add_parser("start", parents=[common, polling, acknowledged], allow_abbrev=False)
     start.add_argument(
         "--confirm-remaining-budget-reviewed",
@@ -2138,6 +2440,17 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     destroy = commands.add_parser("destroy", parents=[common], allow_abbrev=False)
     destroy.add_argument("--instance-id", type=_positive_id_argument, required=True)
     destroy.add_argument("--ack-data-loss", action="store_true")
+    destroy.add_argument(
+        "--force-unverified",
+        action="store_true",
+        help="allow destroy without a local VERIFIED output manifest (still requires --ack-data-loss)",
+    )
+    destroy.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="local output directory to check for VERIFIED before destroy",
+    )
     reconcile = commands.add_parser("reconcile", parents=[common], allow_abbrev=False)
     reconcile.add_argument(
         "--confirm-no-instance-and-no-pending-create-after-review",
@@ -2158,7 +2471,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     binary = args.vastai_bin
     try:
-        config = load_config(args.config)
+        state_file, is_custom_state = resolve_state_file(state_file=args.state_file, box=args.box)
+        price_caps = resolve_price_caps(
+            max_hourly_usd=args.max_hourly_usd,
+            max_total_usd=args.max_total_usd,
+            no_price_ceiling=args.no_price_ceiling,
+        )
+        uncapped = price_caps.no_price_ceiling and (
+            price_caps.max_hourly_usd is None or price_caps.max_total_usd is None
+        )
+        config = load_config(args.config, price_caps=price_caps)
+        if args.box is not None:
+            config["label"] = args.box
+        if uncapped:
+            hourly_text = "none" if config["rental"]["max_hourly_usd"] is None else f"${config['rental']['max_hourly_usd']}"
+            total_text = "none" if config["rental"]["max_total_usd"] is None else f"${config['rental']['max_total_usd']}"
+            print(
+                f"WARNING: --no-price-ceiling active (max_hourly_usd={hourly_text}, max_total_usd={total_text})",
+                file=sys.stderr,
+            )
         if args.command == "validate":
             print(f"Configuration is complete and valid: {args.config}")
             return 0
@@ -2169,26 +2500,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config,
                 args.offer_id,
                 acknowledge_manual_runtime=args.acknowledge_manual_runtime,
+                state_file=state_file,
+                allow_custom_state_file=is_custom_state,
+                no_price_ceiling=uncapped,
+                check_credit=args.check_credit,
+                planned_hours=args.planned_hours,
+                planned_boxes=args.planned_boxes,
+                pilot_usd=args.pilot_usd,
                 binary=binary,
                 readiness_timeout_seconds=args.readiness_timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
             )
         elif args.command == "status":
-            plan = run_status(config, binary=binary)
+            plan = run_status(config, state_file=state_file, binary=binary)
         elif args.command == "start":
             plan = run_start(
                 config,
                 acknowledge_manual_runtime=args.acknowledge_manual_runtime,
                 confirm_remaining_budget_reviewed=args.confirm_remaining_budget_reviewed,
+                state_file=state_file,
                 binary=binary,
                 readiness_timeout_seconds=args.readiness_timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
             )
         elif args.command == "stop":
-            plan = run_stop(config, binary=binary)
+            plan = run_stop(config, state_file=state_file, binary=binary)
         elif args.command == "destroy":
             plan = run_destroy(
-                config, args.instance_id, acknowledge_data_loss=args.ack_data_loss, binary=binary
+                config,
+                args.instance_id,
+                acknowledge_data_loss=args.ack_data_loss,
+                force_unverified=args.force_unverified,
+                output_dir=args.output_dir,
+                box=args.box,
+                state_file=state_file,
+                binary=binary,
             )
         else:
             plan = run_reconcile(
@@ -2197,6 +2543,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.confirm_no_instance_and_no_pending_create_after_review
                 ),
                 confirm_instance_absent_after_review=args.confirm_instance_absent_after_review,
+                state_file=state_file,
                 binary=binary,
             )
     except PlanError as error:

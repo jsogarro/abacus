@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from _vast_helpers import stub
-
 
 ROOT = Path(__file__).resolve().parents[2]
 SESSION = ROOT / "scripts/vast/session.sh"
@@ -57,13 +56,19 @@ class SessionInstallTests(unittest.TestCase):
         self.pip_log = self.tmp / "pip.log"
 
     def run_install(self, version: str) -> subprocess.CompletedProcess[str]:
+        fake_home = self.tmp / "home"
+        fake_home.mkdir(exist_ok=True)
         env = {
             **os.environ,
+            "HOME": str(fake_home),
+            "VASTAI_BIN": str(self.tmp / "nonexistent-vastai"),
             "ABACUS_VAST_PYTHON": str(self.python),
             "ABACUS_VAST_VENV": str(self.venv),
             "FAKE_PIP_LOG": str(self.pip_log),
             "FAKE_VASTAI_VERSION": version,
         }
+        self.assertTrue(Path(env["HOME"]).is_relative_to(self.tmp))
+        self.assertTrue(Path(env["VASTAI_BIN"]).is_relative_to(self.tmp))
         return subprocess.run(
             ["bash", str(SESSION), "install"], capture_output=True, text=True, env=env, check=False
         )
@@ -92,7 +97,8 @@ class SessionInstallTests(unittest.TestCase):
         self.assertNotIn("export VASTAI_BIN", result.stdout)
 
     def test_unknown_command_prints_usage(self) -> None:
-        result = subprocess.run(["bash", str(SESSION), "bogus"], capture_output=True, text=True, check=False)
+        env = {**os.environ, "HOME": str(self.tmp / "home"), "VASTAI_BIN": str(self.tmp / "nonexistent-vastai")}
+        result = subprocess.run(["bash", str(SESSION), "bogus"], capture_output=True, text=True, env=env, check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("Usage:", result.stderr)
 
@@ -159,9 +165,23 @@ case "$1" in
   *) echo '{{"action": "'"$1"'"}}' ;;
 esac""")
         stub(self.bin, "vastai", log + "\necho ssh://root@203.0.113.7:2222")
+        (fake / "fake_head_sha").write_text(SHA + "\n", encoding="utf-8")
+        (fake / "fake_head_tree").write_text("2" * 40 + "\n", encoding="utf-8")
         stub(self.bin, "git", log + """
-[[ "$*" == *"cat-file -e"* && -f "%s/no_commit" ]] && exit 1
-exit 0""" % fake)
+if [[ "$*" == *"merge-base --is-ancestor"* ]]; then
+  [[ -f "%(f)s/not_on_main" ]] && exit 1
+  exit 0
+fi
+if [[ "$*" == *"rev-parse HEAD^{tree}"* ]]; then
+  cat "%(f)s/fake_head_tree"
+  exit 0
+fi
+if [[ "$*" == *"rev-parse HEAD"* ]]; then
+  cat "%(f)s/fake_head_sha"
+  exit 0
+fi
+[[ "$*" == *"cat-file -e"* && -f "%(f)s/no_commit" ]] && exit 1
+exit 0""" % {"f": fake})
         stub(self.bin, "sleep", "exit 0")
         summary = (
             "import os,sys\n"
@@ -172,12 +192,28 @@ exit 0""" % fake)
             "print(n,b)\n"
         )
         (fake / "summary.py").write_text(summary, encoding="utf-8")
+        (fake / "remote_home").mkdir(parents=True, exist_ok=True)
         stub(self.bin, "ssh", log + r"""
 inp="%(f)s/stdin.$$.$RANDOM"; cat > "$inp" 2>/dev/null || true
+if [[ "$*" == *"sha256sum"* ]]; then
+  rm -f "$inp"
+  name="$(echo "${@: -1}" | sed -n 's#.*abacus/outputs/\([^"'"'"' /]*\).*#\1#p')"
+  (cd "%(f)s/remote/$name" && find . -type f ! -name VERIFIED -exec sha256sum {} + | LC_ALL=C sort -k 2)
+  exit $?
+fi
 if [[ "$*" == *"python3 -"* ]]; then
   rm -f "$inp"
   name="$(basename "$(echo "${@: -1}" | tr -d '"')")"
   exec python3 "%(f)s/summary.py" "%(f)s/remote/$name"
+fi
+if [[ "$*" == *"bash -s --"* ]] && grep -q "merge-base --is-ancestor" "$inp" 2>/dev/null; then
+  args=()
+  seen=0
+  for tok in "$@"; do
+    if (( seen )); then args+=("$tok"); elif [[ "$tok" == "--" ]]; then seen=1; fi
+  done
+  HOME="%(f)s/remote_home" bash "$inp" "${args[@]}"
+  exit $?
 fi
 if [[ "$*" == *" true" && -f "%(f)s/ssh_hang" ]]; then /bin/sleep 30; fi
 if [[ "$*" == *" true" && -s "%(f)s/ssh_fail" ]]; then
@@ -190,6 +226,17 @@ if [[ "$*" == *"abacus/outputs/"* ]]; then
   name="$(echo "$*" | sed 's/.*abacus.outputs.\([^ ]*\) .*/\1/')"
   cp -R "%(f)s/remote/$name" "$dest/"
   [[ -f "%(f)s/scp_drop" ]] && find "$dest/$name" -type f | head -1 | xargs rm -f
+  if [[ -f "%(f)s/scp_corrupt" ]]; then
+    target="$(find "$dest/$name" -type f | LC_ALL=C sort | head -1)"
+    python3 -c 'import sys; p=sys.argv[1]; d=bytearray(open(p,"rb").read()); d[0]^=1; open(p,"wb").write(d)' "$target"
+  fi
+else
+  for tok in "$@"; do
+    case "$tok" in
+      *abacus-instance.json) cp "$tok" "%(f)s/remote_home/abacus-instance.json" 2>/dev/null || true ;;
+      *abacus-src.bundle) cp "$tok" "%(f)s/remote_home/abacus-src.bundle" 2>/dev/null || true ;;
+    esac
+  done
 fi
 exit 0""" % {"f": fake})
 
@@ -222,6 +269,9 @@ exit 0""" % {"f": fake})
             "ABACUS_VAST_SSH_ATTEMPTS": "3",
             "VASTAI_BIN": str(self.bin / "vastai"),
         }
+        # Guard: never allow a test to reach the operator's real ~/.abacus state or real vastai CLI.
+        for key in ("HOME", "ABACUS_VAST_MANAGE", "ABACUS_VAST_CONFIG", "ABACUS_VAST_OUTPUTS", "VASTAI_BIN"):
+            self.assertTrue(Path(env[key]).is_relative_to(self.tmp), f"{key}={env[key]} escaped tmpdir")
         return subprocess.run(
             ["bash", str(SESSION), *arguments], input=stdin, capture_output=True, text=True, env=env, check=False
         )
@@ -395,7 +445,8 @@ class SessionUpTests(SessionLifecycleHarness):
         self.assertIn("Instance 123 may still be billing", result.stderr)
 
     def test_signals_after_the_rent_still_name_the_billing_box(self) -> None:
-        import signal, time
+        import signal
+        import time
         (self.fake / "ssh_hang").touch()
         for sig, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
             with self.subTest(signal=sig.name):
@@ -570,6 +621,155 @@ class SessionCostsTests(SessionLifecycleHarness):
         result = self.session("costs")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no reconciled private instance", result.stderr)
+
+
+class SessionPerBoxCapsAndSha256Tests(SessionLifecycleHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
+
+    def write_box_state(self, box: str, status: str, instance_id: int) -> None:
+        (self.home / f".abacus/vast/{box}.json").write_text(
+            json.dumps({"status": status, "instance_id": instance_id}), encoding="utf-8"
+        )
+
+    def test_fetch_writes_verified_marker_with_sha256_manifest(self) -> None:
+        self.write_state("ready")
+        result = self.session("fetch", "--run", "run-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verified = self.outputs / "run-1/VERIFIED"
+        self.assertTrue(verified.is_file())
+        text = verified.read_text(encoding="utf-8")
+        self.assertIn("./timing.json", text)
+        self.assertIn("./nb/out.ipynb", text)
+        self.assertRegex(text, r"(?m)^[0-9a-f]{64}  \./timing\.json$")
+
+    def test_fetch_sha256_mismatch_with_same_byte_size_fails_and_writes_no_verified(self) -> None:
+        self.write_state("ready")
+        (self.fake / "scp_corrupt").touch()
+        result = self.session("fetch", "--run", "run-1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.outputs / "run-1/VERIFIED").exists())
+        self.assertFalse((self.outputs / "run-1").exists())
+
+    def test_down_destroy_blocks_on_sha256_mismatch_and_writes_no_verified(self) -> None:
+        self.write_state("ready")
+        (self.fake / "scp_corrupt").touch()
+        result = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.outputs / "run-1/VERIFIED").exists())
+        self.assertEqual(self.called("manage destroy"), [])
+        self.assertEqual(self.called("manage stop"), [])
+
+    def test_box_forwards_flag_and_isolates_state_and_outputs(self) -> None:
+        self.write_box_state("head", "ready", 101)
+        self.write_box_state("spare", "stopped", 202)
+        result = self.session("fetch", "--box", "head", "--run", "run-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.outputs / "head/run-1/VERIFIED").is_file())
+        self.assertFalse((self.outputs / "spare/run-1").exists())
+        self.assertTrue(any("--box head" in c for c in self.called("manage status")))
+        self.assertTrue(any("ssh-url 101" in c for c in self.called("vastai")))
+
+        self.log.write_text("", encoding="utf-8")
+        down_res = self.session("down", "--box", "head", "--destroy", "--run", "run-2", "--yes")
+        # run-2 doesn't exist remotely so let's seed it and re-test
+        self.assertNotEqual(down_res.returncode, 0)
+        self.remote_run("run-2", {"timing.json": "{}"})
+        self.log.write_text("", encoding="utf-8")
+        down_ok = self.session("down", "--box", "head", "--destroy", "--run", "run-2", "--yes")
+        self.assertEqual(down_ok.returncode, 0, down_ok.stderr)
+        destroy = self.called("manage destroy")[0]
+        self.assertIn("--box head", destroy)
+        self.assertIn("--instance-id 101", destroy)
+        self.assertIn("--ack-data-loss", destroy)
+        self.assertIn(f"--output-dir {self.outputs}/head/run-2", destroy)
+
+    def test_state_file_forwarded_and_caps_flags_forwarded(self) -> None:
+        custom_state = self.tmp / "custom-box.json"
+        result = self.session(
+            "up", "--yes", "--state-file", str(custom_state),
+            "--max-hourly-usd", "12", "--max-total-usd", "300",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan_call = self.called("manage plan")[0]
+        create_call = self.called("manage create")[0]
+        for call in (plan_call, create_call):
+            self.assertIn(f"--state-file {custom_state}", call)
+            self.assertIn("--max-hourly-usd 12", call)
+            self.assertIn("--max-total-usd 300", call)
+
+    def test_session_none_cap_requires_no_price_ceiling_and_logs_when_set(self) -> None:
+        refused = self.session("up", "--yes", "--max-hourly-usd", "none")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--no-price-ceiling", refused.stderr)
+        self.assertEqual(self.called("manage create"), [])
+
+        allowed = self.session(
+            "up", "--yes", "--max-hourly-usd", "none", "--max-total-usd", "none", "--no-price-ceiling",
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("--no-price-ceiling", allowed.stdout + allowed.stderr)
+        self.assertIn("--no-price-ceiling", self.called("manage create")[0])
+
+    def test_down_destroy_no_outputs_passes_force_unverified(self) -> None:
+        self.write_state("ready")
+        result = self.session("down", "--destroy", "--no-outputs", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        destroy = self.called("manage destroy")[0]
+        self.assertIn("--ack-data-loss", destroy)
+        self.assertIn("--force-unverified", destroy)
+
+
+class SessionSourceVerificationTests(SessionLifecycleHarness):
+    EXPECTED_TREE = "2" * 40
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_state("ready")
+
+    def test_happy_path_verifies_sha_and_main_ancestry_exports_env_and_writes_provenance(self) -> None:
+        result = self.session("up", "--yes", "--run", "v21-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        git_calls = self.called("git")
+        self.assertTrue(any("rev-parse HEAD" in c for c in git_calls), git_calls)
+        self.assertTrue(any(f"merge-base --is-ancestor {SHA} origin/main" in c for c in git_calls), git_calls)
+        self.assertTrue(any("rev-parse HEAD^{tree}" in c for c in git_calls), git_calls)
+
+        remote_scripts = "\n".join(p.read_text(encoding="utf-8") for p in self.fake.glob("stdin.*"))
+        self.assertIn("ABACUS_SOURCE_SHA", remote_scripts)
+        self.assertIn("ABACUS_SOURCE_TREE", remote_scripts)
+        self.assertTrue(any(
+            SHA in c and self.EXPECTED_TREE in c for c in self.called("ssh")
+        ))
+
+        prov_path = self.fake / "remote_home/abacus/outputs/v21-run/provenance.json"
+        self.assertTrue(prov_path.is_file(), f"missing {prov_path}")
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+        self.assertEqual(prov["ABACUS_SOURCE_SHA"], SHA)
+        self.assertEqual(prov["ABACUS_SOURCE_TREE"], self.EXPECTED_TREE)
+
+    def test_wrong_head_sha_aborts_before_container_starts(self) -> None:
+        (self.fake / "fake_head_sha").write_text("9" * 40 + "\n", encoding="utf-8")
+        result = self.session("up", "--yes", "--run", "v21-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HEAD SHA mismatch", result.stderr)
+        self.assertFalse(any(
+            'bash scripts/vast/setup.sh --root "$HOME/abacus"' in p.read_text(encoding="utf-8")
+            for p in self.fake.glob("stdin.*")
+        ))
+        self.assertFalse((self.fake / "remote_home/abacus/outputs/v21-run/provenance.json").exists())
+
+    def test_commit_not_on_main_aborts_before_container_starts(self) -> None:
+        (self.fake / "not_on_main").touch()
+        result = self.session("up", "--yes", "--run", "v21-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("origin/main", result.stderr)
+        self.assertFalse(any(
+            'bash scripts/vast/setup.sh --root "$HOME/abacus"' in p.read_text(encoding="utf-8")
+            for p in self.fake.glob("stdin.*")
+        ))
+        self.assertFalse((self.fake / "remote_home/abacus/outputs/v21-run/provenance.json").exists())
 
 
 if __name__ == "__main__":

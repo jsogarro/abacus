@@ -1,20 +1,20 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timedelta, timezone
 import io
 import json
-from pathlib import Path
+import os
+import stat
 import subprocess
 import sys
-import stat
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 from _vast_helpers import load_script
-
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "scripts/vast/manage.py"
@@ -119,6 +119,7 @@ class FakeVastCli:
         start_detail_statuses: list[str | None] | None = None,
         ssh_keys: list[dict[str, object]] | None = None,
         stop_verification_fails: bool = False,
+        credit: float | None = None,
     ) -> None:
         self.inventories = list(inventories or [[]])
         self.last_inventory: list[dict[str, object]] = []
@@ -133,9 +134,11 @@ class FakeVastCli:
             {"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}
         ]
         self.stop_verification_fails = stop_verification_fails
+        self.credit = credit
         self.stop_was_called = False
         self.stopped_instances: set[int] = set()
         self.started_instances: set[int] = set()
+        self.created_labels: dict[int, str] = {}
         self.calls: list[list[str]] = []
 
     def __call__(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -152,6 +155,9 @@ class FakeVastCli:
             return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
         if args == ["show", "ssh-keys", "--raw"]:
             return subprocess.CompletedProcess(command, 0, json.dumps(self.ssh_keys), "")
+        if args == ["show", "user", "--raw"]:
+            payload: dict[str, object] = {} if self.credit is None else {"credit": self.credit}
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         if args == ["show", "instances", "--raw"]:
             if self.inventories:
                 self.last_inventory = self.inventories.pop(0)
@@ -162,7 +168,10 @@ class FakeVastCli:
             instance_id = int(args[2])
             instance = next(
                 (dict(item) for item in self.last_inventory if item.get("id") == instance_id),
-                valid_instance(instance_id),
+                valid_instance(
+                    instance_id,
+                    **({"label": self.created_labels[instance_id]} if instance_id in self.created_labels else {}),
+                ),
             )
             statuses = self.detail_statuses.get(instance_id, [])
             if statuses:
@@ -181,6 +190,10 @@ class FakeVastCli:
             if self.create_failures:
                 self.create_failures -= 1
                 raise subprocess.TimeoutExpired(command, vast_manage.COMMAND_TIMEOUT_SECONDS)
+            if "--label" in args:
+                new_id = self.create_output.get("new_contract")
+                if isinstance(new_id, int):
+                    self.created_labels[new_id] = args[args.index("--label") + 1]
             return subprocess.CompletedProcess(command, 0, json.dumps(self.create_output), "")
         if args[:2] == ["stop", "instance"]:
             self.stop_was_called = True
@@ -575,6 +588,22 @@ class LifecycleTests(unittest.TestCase):
         original_lock_path = vast_manage.DEFAULT_LOCK_PATH
         vast_manage.DEFAULT_LOCK_PATH = Path(self.temporary_directory.name) / "private" / "vast-account.lock"
         self.addCleanup(setattr, vast_manage, "DEFAULT_LOCK_PATH", original_lock_path)
+        outputs_dir = Path(self.temporary_directory.name) / "vast-outputs" / "verified-run"
+        outputs_dir.mkdir(parents=True)
+        (outputs_dir / "VERIFIED").write_text("a" * 64 + "  ./timing.json\n", encoding="utf-8")
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "VASTAI_BIN": str(Path(self.temporary_directory.name) / "nonexistent-vastai"),
+                "ABACUS_VAST_OUTPUTS": str(outputs_dir.parent),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        self.assertTrue(vast_manage.DEFAULT_STATE.is_relative_to(Path(self.temporary_directory.name)))
+        self.assertTrue(vast_manage.DEFAULT_LOCK_PATH.is_relative_to(Path(self.temporary_directory.name)))
+        self.assertTrue(Path(os.environ["VASTAI_BIN"]).is_relative_to(Path(self.temporary_directory.name)))
         self.config = vast_manage.validate_config(valid_config())
 
     def create(self, config: dict[str, object], offer_id: int, **kwargs: object) -> dict[str, object]:
@@ -1584,6 +1613,19 @@ class MainCommandLineTests(unittest.TestCase):
             patcher = mock.patch.object(vast_manage, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.config.parent / "home"),
+                "VASTAI_BIN": str(self.config.parent / "nonexistent-vastai"),
+                "ABACUS_VAST_OUTPUTS": str(self.config.parent / "vast-outputs"),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in ("ABACUS_VAST_MAX_HOURLY_USD", "ABACUS_VAST_MAX_TOTAL_USD"):
+            os.environ.pop(key, None)
         self.calls: dict[str, dict[str, object]] = {}
         for name in ("plan", "create", "status", "start", "stop", "destroy", "reconcile"):
             patcher = mock.patch.object(vast_manage, f"run_{name}", side_effect=self._record(name))
@@ -1763,6 +1805,416 @@ class MainCommandLineTests(unittest.TestCase):
         with mock.patch.object(vast_manage, "run_status", side_effect=vast_manage.PlanError("no instance recorded")):
             code, out, err = self.cmd("status")
         self.assertEqual((code, out, err), (2, "", "no instance recorded\n"))
+
+
+class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
+    """Per-box state files, per-run price caps, VERIFIED destroy guard, and pre-launch credit gate."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        self.state_dir = self.tmp / "private"
+        self.default_state = self.state_dir / "vast-instance.json"
+        self.lock_path = self.state_dir / "vast-account.lock"
+        self.outputs_dir = self.tmp / "vast-outputs"
+        self.config_path = self.tmp / "instance.json"
+        self.config_path.write_text(json.dumps(valid_config()), encoding="utf-8")
+        for attr, value in (
+            ("DEFAULT_STATE", self.default_state),
+            ("DEFAULT_LOCK_PATH", self.lock_path),
+        ):
+            patcher = mock.patch.object(vast_manage, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.tmp / "home"),
+                "VASTAI_BIN": str(self.tmp / "nonexistent-vastai"),
+                "ABACUS_VAST_OUTPUTS": str(self.outputs_dir),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in ("ABACUS_VAST_MAX_HOURLY_USD", "ABACUS_VAST_MAX_TOTAL_USD"):
+            os.environ.pop(key, None)
+        # Guard: never touch the operator's real ~/.abacus state or real vastai binary.
+        self.assertTrue(vast_manage.DEFAULT_STATE.is_relative_to(self.tmp))
+        self.assertTrue(vast_manage.DEFAULT_LOCK_PATH.is_relative_to(self.tmp))
+        self.assertTrue(Path(os.environ["HOME"]).is_relative_to(self.tmp))
+        self.assertTrue(Path(os.environ["VASTAI_BIN"]).is_relative_to(self.tmp))
+
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = vast_manage.main(list(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+        return code, out.getvalue(), err.getvalue()
+
+    def patch_cli(self, cli: object) -> mock._patch[object]:
+        orig_run_cli = vast_manage._run_cli
+        return mock.patch.object(
+            vast_manage,
+            "_run_cli",
+            side_effect=lambda binary, args, *, runner=None: orig_run_cli(binary, args, runner=cli),
+        )
+
+    def write_verified(self, directory: Path) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        marker = directory / "VERIFIED"
+        marker.write_text("a" * 64 + "  ./timing.json\n", encoding="utf-8")
+        return marker
+
+    # --- 1. Per-box state files ---
+
+    def test_box_and_state_file_accepted_by_every_subcommand(self) -> None:
+        calls: dict[str, dict[str, object]] = {}
+
+        def recorder(name: str):
+            def run(*args: object, **kwargs: object) -> dict[str, object]:
+                calls[name] = {"args": args, **kwargs}
+                return {"action": name}
+            return run
+
+        patches = [
+            mock.patch.object(vast_manage, f"run_{name}", side_effect=recorder(name))
+            for name in ("plan", "create", "status", "start", "stop", "destroy", "reconcile")
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        subcommands = (
+            ("validate", ()),
+            ("plan", ()),
+            ("status", ()),
+            ("stop", ()),
+            ("reconcile", ()),
+            ("create", ("--offer-id", "5", "--acknowledge-manual-runtime")),
+            ("start", ("--acknowledge-manual-runtime", "--confirm-remaining-budget-reviewed")),
+            ("destroy", ("--instance-id", "7", "--ack-data-loss")),
+        )
+        for cmd, flags in subcommands:
+            with self.subTest(mode="box", command=cmd):
+                calls.clear()
+                code, _, err = self.run_cli(cmd, "--config", str(self.config_path), "--box", "head", *flags)
+                self.assertEqual(code, 0, err)
+                if cmd in ("create", "status", "start", "stop", "destroy", "reconcile"):
+                    self.assertEqual(calls[cmd]["state_file"], self.state_dir / "head.json")
+            custom = self.tmp / "custom" / f"{cmd}.json"
+            with self.subTest(mode="state-file", command=cmd):
+                calls.clear()
+                code, _, err = self.run_cli(cmd, "--config", str(self.config_path), "--state-file", str(custom), *flags)
+                self.assertEqual(code, 0, err)
+                if cmd in ("create", "status", "start", "stop", "destroy", "reconcile"):
+                    self.assertEqual(calls[cmd]["state_file"], custom)
+
+    def test_box_and_state_file_together_or_unsafe_box_label_refused(self) -> None:
+        code, _, _ = self.run_cli(
+            "status", "--config", str(self.config_path),
+            "--box", "head", "--state-file", str(self.tmp / "x.json"),
+        )
+        self.assertEqual(code, 2)
+        code, _, _ = self.run_cli("status", "--config", str(self.config_path), "--box", "../escape")
+        self.assertEqual(code, 2)
+
+    def test_two_box_labels_write_two_files_and_never_mix(self) -> None:
+        live_inventory: list[dict[str, object]] = []
+        next_ids = iter((101, 202))
+        base_offer = valid_offer()
+
+        def fake_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            args = command[1:]
+            if args == ["--version"]:
+                return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
+            if args == ["show", "ssh-keys", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps([{"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}]), "")
+            if args == ["show", "instances", "--raw"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps(live_inventory), "")
+            if args[:2] == ["search", "offers"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps([base_offer]), "")
+            if args[:2] == ["create", "instance"]:
+                label = args[args.index("--label") + 1]
+                new_id = next(next_ids)
+                live_inventory.append(valid_instance(new_id, label=label, actual_status="running"))
+                return subprocess.CompletedProcess(command, 0, json.dumps({"success": True, "new_contract": new_id}), "")
+            if len(args) == 4 and args[:2] == ["show", "instance"] and args[3] == "--raw":
+                inst_id = int(args[2])
+                inst = next(item for item in live_inventory if item["id"] == inst_id)
+                return subprocess.CompletedProcess(command, 0, json.dumps(inst), "")
+            if args[:2] == ["stop", "instance"]:
+                inst_id = int(args[2])
+                for item in live_inventory:
+                    if item["id"] == inst_id:
+                        item["actual_status"] = "stopped"
+                return subprocess.CompletedProcess(command, 0, '{"success": true}', "")
+            if args[:2] == ["destroy", "instance"]:
+                inst_id = int(args[2])
+                live_inventory[:] = [item for item in live_inventory if item["id"] != inst_id]
+                return subprocess.CompletedProcess(command, 0, '{"success": true}', "")
+            raise AssertionError(f"unexpected command: {command}")
+
+        with self.patch_cli(fake_runner):
+            c1, out1, err1 = self.run_cli(
+                "create", "--config", str(self.config_path), "--box", "head",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c1, 0, err1)
+            self.assertEqual(json.loads(out1)["instance_id"], 101)
+
+            c2, out2, err2 = self.run_cli(
+                "create", "--config", str(self.config_path), "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c2, 0, err2)
+            self.assertEqual(json.loads(out2)["instance_id"], 202)
+
+            head_state_path = self.state_dir / "head.json"
+            spare_state_path = self.state_dir / "spare.json"
+            self.assertTrue(head_state_path.is_file())
+            self.assertTrue(spare_state_path.is_file())
+            self.assertFalse(self.default_state.exists())
+            self.assertEqual(json.loads(head_state_path.read_text())["instance_id"], 101)
+            self.assertEqual(json.loads(spare_state_path.read_text())["instance_id"], 202)
+
+            # Stop head; spare must remain running and untouched.
+            cs, _, errs = self.run_cli("stop", "--config", str(self.config_path), "--box", "head")
+            self.assertEqual(cs, 0, errs)
+            self.assertEqual(json.loads(head_state_path.read_text())["status"], "stopped")
+            self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
+
+            # Verified marker on head authorizes destroying head only, never spare.
+            self.write_verified(self.outputs_dir / "head" / "run-1")
+            cd_spare, _, err_spare = self.run_cli(
+                "destroy", "--config", str(self.config_path), "--box", "spare",
+                "--instance-id", "202", "--ack-data-loss",
+            )
+            self.assertEqual(cd_spare, 2)
+            self.assertIn("VERIFIED", err_spare)
+            self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
+
+            cd_head, _, err_head = self.run_cli(
+                "destroy", "--config", str(self.config_path), "--box", "head",
+                "--instance-id", "101", "--ack-data-loss",
+            )
+            self.assertEqual(cd_head, 0, err_head)
+            self.assertEqual(json.loads(head_state_path.read_text())["status"], "destroyed")
+            self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
+
+    # --- 2. Per-run price caps ---
+
+    def test_price_cap_defaults_unchanged(self) -> None:
+        cfg = valid_config()
+        cfg["rental"]["max_hourly_usd"] = 5.01  # type: ignore[index]
+        over = self.tmp / "over.json"
+        over.write_text(json.dumps(cfg), encoding="utf-8")
+        code, _, err = self.run_cli("validate", "--config", str(over))
+        self.assertEqual(code, 2)
+        self.assertIn("max_hourly_usd must not exceed", err)
+
+    def test_price_cap_flag_beats_env_beats_default(self) -> None:
+        expensive = valid_offer(id=555, dph_total=11.0)
+        cli = FakeVastCli(offers=[expensive])
+
+        # Default ($2/h in config, $5/h ceiling): $11/h offer is excluded.
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli("plan", "--config", str(self.config_path))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["offers"], [])
+
+        # Env beats default: $12/h and $200 total admits the $11/h offer (11 * 12 = $132 <= $200).
+        with mock.patch.dict(os.environ, {"ABACUS_VAST_MAX_HOURLY_USD": "12", "ABACUS_VAST_MAX_TOTAL_USD": "200"}), \
+                self.patch_cli(cli):
+            code, out, err = self.run_cli("plan", "--config", str(self.config_path))
+            self.assertEqual(code, 0, err)
+            plan = json.loads(out)
+            self.assertEqual([o["offer_id"] for o in plan["offers"]], [555])
+            self.assertTrue(plan["offers"][0]["active_period_estimate_within_caps"])
+            self.assertEqual(plan["caps"]["max_hourly_usd"], 12.0)
+            self.assertEqual(plan["caps"]["max_total_usd"], 200.0)
+
+        # Flag beats env (tighter): env=12, flag=10 rejects the $11/h offer.
+        with mock.patch.dict(os.environ, {"ABACUS_VAST_MAX_HOURLY_USD": "12", "ABACUS_VAST_MAX_TOTAL_USD": "200"}), \
+                self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "plan", "--config", str(self.config_path),
+                "--max-hourly-usd", "10", "--max-total-usd", "200",
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["offers"], [])
+
+        # Flag beats env (higher): env=8, flag=15 admits the $11/h offer.
+        with mock.patch.dict(os.environ, {"ABACUS_VAST_MAX_HOURLY_USD": "8", "ABACUS_VAST_MAX_TOTAL_USD": "90"}), \
+                self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "plan", "--config", str(self.config_path),
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+            )
+            self.assertEqual(code, 0, err)
+            plan = json.loads(out)
+            self.assertEqual([o["offer_id"] for o in plan["offers"]], [555])
+            self.assertTrue(plan["offers"][0]["active_period_estimate_within_caps"])
+
+    def test_price_cap_none_without_no_price_ceiling_is_refused(self) -> None:
+        for flags, env in (
+            (("--max-hourly-usd", "none"), {}),
+            (("--max-total-usd", "none"), {}),
+            ((), {"ABACUS_VAST_MAX_HOURLY_USD": "none"}),
+            ((), {"ABACUS_VAST_MAX_TOTAL_USD": "none"}),
+        ):
+            with self.subTest(flags=flags, env=env), mock.patch.dict(os.environ, env, clear=False):
+                code, out, err = self.run_cli("validate", "--config", str(self.config_path), *flags)
+                self.assertEqual(code, 2, (flags, env, out, err))
+                self.assertIn("--no-price-ceiling", err)
+
+    def test_price_cap_none_with_no_price_ceiling_succeeds_and_is_logged(self) -> None:
+        expensive = valid_offer(id=888, dph_total=25.0)
+        cli = FakeVastCli(offers=[expensive])
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "uncapped",
+                "--offer-id", "888", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "none", "--max-total-usd", "none",
+                "--no-price-ceiling",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("--no-price-ceiling", err)
+        search_call = next(c for c in cli.calls if c[1:3] == ["search", "offers"])
+        self.assertNotIn("dph_total<=", search_call[3])
+        state = json.loads((self.state_dir / "uncapped.json").read_text(encoding="utf-8"))
+        self.assertTrue(state.get("no_price_ceiling"))
+
+    # --- 3. Guarded destroy ---
+
+    def test_destroy_without_verified_refused(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("VERIFIED", err)
+        self.assertIn("--force-unverified", err)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # An empty VERIFIED file does not satisfy the guard.
+        (self.outputs_dir / "run-1").mkdir(parents=True, exist_ok=True)
+        (self.outputs_dir / "run-1" / "VERIFIED").write_text("", encoding="utf-8")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss",
+            )
+        self.assertEqual(code, 2)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+    def test_destroy_allows_force_unverified_only_with_ack_data_loss(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        # --force-unverified alone (without --ack-data-loss) is refused.
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--force-unverified",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("--ack-data-loss", err)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # Both --ack-data-loss and --force-unverified succeeds.
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--force-unverified",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["destroyed"])
+
+    # --- 4. Pre-launch credit gate ---
+
+    def test_credit_gate_requires_planned_hours_when_enabled(self) -> None:
+        cli = FakeVastCli(credit=500.0)
+        for flags in (
+            ("--check-credit",),
+            ("--planned-boxes", "2"),
+            ("--pilot-usd", "10"),
+        ):
+            with self.subTest(flags=flags), self.patch_cli(cli):
+                code, _, err = self.run_cli(
+                    "create", "--config", str(self.config_path),
+                    "--offer-id", "912345", "--acknowledge-manual-runtime", *flags,
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("--planned-hours", err)
+        self.assertEqual(cli.calls, [])
+
+    def test_credit_gate_refuses_below_2x_projected_spend_and_prints_fail(self) -> None:
+        # Offer $10/h * 4h * 2 boxes + $20 pilot = $100 projected -> requires >= $200 credit.
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli = FakeVastCli(offers=[offer], credit=199.99)
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "20",
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("199.99", err)
+        self.assertIn("100.00", err)
+        self.assertIn("FAIL", err)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli.calls))
+        self.assertFalse(self.default_state.exists())
+
+    def test_credit_gate_passes_at_exact_2x_and_above_and_prints_pass(self) -> None:
+        offer = valid_offer(id=912345, dph_total=10.0)
+        # Exact 2x: 10 * 4 * 2 + 20 = 100 -> credit=200.00 PASS.
+        cli = FakeVastCli(offers=[offer], credit=200.00)
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "box-exact",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "20",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("200.00", err)
+        self.assertIn("100.00", err)
+        self.assertIn("PASS", err)
+        self.assertTrue(json.loads(out)["created"])
+
+        # Above 2x with defaults (--planned-boxes 1, --pilot-usd 0): 10 * 5 * 1 + 0 = 50 -> credit=120 PASS.
+        cli2 = FakeVastCli(offers=[offer], credit=120.00)
+        with self.patch_cli(cli2):
+            code2, out2, err2 = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "box-above",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code2, 0, err2)
+        self.assertIn("120.00", err2)
+        self.assertIn("50.00", err2)
+        self.assertIn("PASS", err2)
+        self.assertTrue(json.loads(out2)["created"])
 
 
 if __name__ == "__main__":
