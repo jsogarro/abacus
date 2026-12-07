@@ -36,7 +36,7 @@ from .protocol import SearchPlan, compute_fit_count, plan_readiness
 
 if TYPE_CHECKING:
     from .bundle import LoadedBundle
-    from .freeze import BenchmarkFreeze, ExpectedContext, FreezeVariant, MaseReference
+    from .freeze import BenchmarkFreeze, ExpectedContext, FreezeRecord, FreezeVariant, MaseReference
 
 __all__: tuple[str, ...] = ("main", "build_parser")
 
@@ -896,16 +896,28 @@ def _resolve_benchmark_root(raw: str | None) -> Path | None:
     return Path(env)
 
 
-def _benchmarks_for_validation(raw_root: str | None, bundle: LoadedBundle) -> tuple[BenchmarkFreeze, ...]:
+def _benchmarks_for_validation(
+    raw_root: str | None, bundle: LoadedBundle, v1_freeze: FreezeRecord,
+) -> tuple[BenchmarkFreeze, ...]:
     bench_root = _resolve_benchmark_root(raw_root)
     if bench_root is None:
         return ()
-    from ..recorded_benchmarks import load_recorded_benchmark_freeze, validation_target_digest
+    from ..recorded_benchmarks import (
+        RecordedBenchmarkError,
+        load_recorded_benchmark_freeze,
+        validation_target_digest,
+    )
 
-    return load_recorded_benchmark_freeze(
+    benchmarks = load_recorded_benchmark_freeze(
         bench_root,
         target_digest=validation_target_digest(bundle),
+        tuning_freeze=v1_freeze,
     )
+    if benchmarks != tuple(v1_freeze.benchmarks):
+        raise RecordedBenchmarkError(
+            f"recorded benchmark freeze at {bench_root} does not match the v1 freeze's benchmark rows"
+        )
+    return benchmarks
 
 
 def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
@@ -927,7 +939,6 @@ def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
         print(f"FAIL: the input bundle is unusable: {error}")
         return 1
     try:
-        benchmarks = _benchmarks_for_validation(arguments.benchmark_root, bundle)
         mase = _load_mase(arguments.mase_reference)
         v1 = load_frozen(arguments.v1_freeze)
         settings = cell_settings_from_v1_cells(v1.cells)
@@ -942,6 +953,7 @@ def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
             },
             v1_freeze_path=arguments.v1_freeze,
         )
+        benchmarks = _benchmarks_for_validation(arguments.benchmark_root, bundle, v1)
         print(f"bundle: {arguments.inputs}")
         print("screen: power")
         print(f"device: {arguments.device}")
@@ -998,7 +1010,6 @@ def _run_v2_validation_command(arguments: argparse.Namespace) -> int:
         print(f"FAIL: the input bundle is unusable: {error}")
         return 1
     try:
-        benchmarks = _benchmarks_for_validation(arguments.benchmark_root, bundle)
         mase = _load_mase(arguments.mase_reference)
         v1 = load_frozen(arguments.v1_freeze)
         registry = build_v2_registry(cell_settings_from_v1_cells(v1.cells))
@@ -1007,6 +1018,7 @@ def _run_v2_validation_command(arguments: argparse.Namespace) -> int:
             variant={"network": "v2", "network_policy": dict(NETWORK_POLICY)},
             v1_freeze_path=arguments.v1_freeze,
         )
+        benchmarks = _benchmarks_for_validation(arguments.benchmark_root, bundle, v1)
         print(f"bundle: {arguments.inputs}")
         print(f"v1 freeze: {arguments.v1_freeze}")
         print(f"device: {arguments.device}")

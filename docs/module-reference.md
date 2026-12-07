@@ -4290,12 +4290,14 @@ with no fallback to fitting.
   CPI targets directly from `bundle.inputs.levels` and `bundle.inputs.folds`
   using `abacus_core.model.artefacts._canonical_csv`, never from recorded
   manifests.
-- `load_recorded_benchmark_freeze(root: Path, *, target_digest: str, freeze_digest: str | None = None, periods: tuple[str, ...] = ("validation", "test")) -> tuple[BenchmarkFreeze, ...]`:
+- `load_recorded_benchmark_freeze(root: Path, *, target_digest: str, freeze_digest: str | None = None, periods: tuple[str, ...] = ("validation", "test"), tuning_freeze: _TuningFreeze | None = None) -> tuple[BenchmarkFreeze, ...]`:
   reads `root/benchmarks/freeze.json`, converts its entries through
   `benchmark_status_from_harness`, and verifies the root via
   `load_recorded_benchmarks` with `target_digests={"validation": target_digest}`
-  before returning the `BenchmarkFreeze` rows to carry into a tuning freeze;
-  any mismatch raises `RecordedBenchmarkError` with no fallback to fitting.
+  (and `tuning_freeze` when supplied, requiring exact equality with
+  `tuning_freeze.benchmarks`) before returning the `BenchmarkFreeze` rows to
+  carry into a tuning freeze; any mismatch raises `RecordedBenchmarkError` with
+  no fallback to fitting.
 
 ### Invariants
 
@@ -6135,9 +6137,10 @@ keeps the lighter import surface. The v2 test period is not a command here.
   --device {cpu,cuda} [--workers N] [--allow-unregistered-device]
   [--benchmark-root PATH] [--record-dir PATH]` (`--benchmark-root` defaults to
   `ABACUS_BENCH_ROOT` if set, else none; when set, verifies the recorded
-  benchmark root with `load_recorded_benchmark_freeze` and
-  `validation_target_digest(bundle)` before fitting and passes its rows as
-  `benchmarks=`), and
+  benchmark root with `load_recorded_benchmark_freeze`,
+  `validation_target_digest(bundle)`, and the `--v1-freeze` benchmark rows
+  before fitting, refusing any mismatch with no fallback, and passes the
+  verified rows as `benchmarks=`), and
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
   bundle. `run-validation` compares the bundle's recorded `code_digest` with the
   running tree, records the pre-registration hash and start time in its selection,

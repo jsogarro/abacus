@@ -487,12 +487,15 @@ def load_recorded_benchmark_freeze(
     target_digest: str,
     freeze_digest: str | None = None,
     periods: tuple[str, ...] = ("validation", "test"),
+    tuning_freeze: _TuningFreeze | None = None,
 ) -> tuple[BenchmarkFreeze, ...]:
     """Load and verify recorded benchmark freeze rows for replay, never refitting.
 
     Verifies ``root/benchmarks/freeze.json`` and the recorded panels via ``load_recorded_benchmarks``,
     pinning ``target_digest`` (computed from current data) on the validation period and the benchmark
-    freeze digest on the test period. Any mismatch raises ``RecordedBenchmarkError`` with no fallback.
+    freeze digest on the test period. When ``tuning_freeze`` is supplied, requires the recorded
+    benchmark freeze rows to equal ``tuning_freeze.benchmarks`` exactly before reading any panel.
+    Any mismatch raises ``RecordedBenchmarkError`` with no fallback.
     """
     bench_root = Path(root)
     if not isinstance(target_digest, str) or not target_digest.strip():
@@ -513,11 +516,16 @@ def load_recorded_benchmark_freeze(
         benchmarks = tuple(BenchmarkFreeze.from_dict(as_json_value(row)) for row in raw_rows)
     except (FreezeBuildError, FreezeViolation, ValueError, TypeError, AttributeError) as error:
         raise RecordedBenchmarkError(f"benchmark freeze at {bench_root} does not verify: {error}") from error
+    authority: _TuningFreeze = _FrozenBenchmarks(benchmarks) if tuning_freeze is None else tuning_freeze
     load_recorded_benchmarks(
         bench_root,
         freeze_digest=expected_freeze,
         periods=periods,
         target_digests={"validation": target_digest},
-        tuning_freeze=_FrozenBenchmarks(benchmarks),
+        tuning_freeze=authority,
     )
+    if tuning_freeze is not None and benchmarks != tuple(tuning_freeze.benchmarks):
+        raise RecordedBenchmarkError(
+            f"recorded benchmark freeze at {bench_root} does not match the v1 tuning freeze's benchmark rows"
+        )
     return benchmarks

@@ -1622,6 +1622,127 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                 self.assertRegex(buf.getvalue(), pattern)
                 self.assertFalse((out_dir / "freeze.json").exists())
 
+    def test_consistently_resealed_different_benchmark_root_refuses_with_no_fit(self) -> None:
+        import contextlib
+        import io
+        import os
+
+        import pandas as pd
+        from abacus_core.benchmarks.tuning import FrozenConfig
+        from abacus_core.model.ar_skip import ANNUALISATION
+        from abacus_core.model.artefacts import (
+            PANEL_COLUMNS,
+            read_benchmark_freeze,
+            read_panel,
+            write_benchmark_freeze,
+            write_panel,
+        )
+        from abacus_core.timing import scoreable_validation_origins
+        from abacus_core.tuning import cli
+
+        fx = self._fixture()
+        root = Path(str(fx["root"]))
+        bundle = fx["bundle"]
+        clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+
+        # Build a valid, consistently resealed benchmark root with a different ("sarima", 6) winner.
+        resealed = root / "resealed_bench_root"
+        resealed.mkdir()
+        real_configs = read_benchmark_freeze(self.RECORDED_ROOT).configs
+        swapped = [
+            FrozenConfig("sarima", 6, "S99", "f" * 64, 1.23) if (fam, h) == ("sarima", 6) else cfg
+            for (fam, h), cfg in real_configs.items()
+        ]
+        write_benchmark_freeze(resealed, swapped)
+        resealed_freeze = read_benchmark_freeze(resealed)
+
+        val_rows = []
+        val_scales = []
+        cpi_levels = bundle.inputs.levels[bundle.inputs.cpi_node]  # type: ignore[attr-defined]
+        for h in HORIZONS:
+            trim = scoreable_validation_origins(
+                bundle.inputs.folds[h], h, label_bound=bundle.inputs.label_bound,  # type: ignore[attr-defined]
+            )
+            fold_by_pos = {
+                pos: fold.fold_id
+                for fold in bundle.inputs.folds[h]  # type: ignore[attr-defined]
+                for pos in fold.test_positions
+            }
+            for pos, origin in zip(trim.positions, trim.origins, strict=True):
+                target_val = (ANNUALISATION / h) * (float(cpi_levels.iloc[pos + h]) - float(cpi_levels.iloc[pos]))
+                val_rows.append({
+                    "model_id": "matched_rw", "case": "cpi_only", "arm": "arm1", "config_id": "matched_rw",
+                    "fold_id": fold_by_pos[pos], "h": h, "origin": pd.Timestamp(origin).normalize(),
+                    "target_value": target_val, "forecast": target_val + 0.1, "scored": True,
+                })
+            for fid in trim.fold_ids:
+                val_scales.append({"fold_id": fid, "h": h, "scale": 1.0})
+        write_panel(
+            pd.DataFrame(val_rows, columns=PANEL_COLUMNS),
+            pd.DataFrame(val_scales),
+            resealed,
+            name="benchmarks-validation",
+            period="validation",
+            code_commit=COMMIT,
+            freeze_digest=None,
+        )
+        test_rows = [
+            {
+                "model_id": model_id, "case": "cpi_only", "arm": "arm1", "config_id": model_id,
+                "fold_id": 40, "h": h, "origin": pd.Timestamp("2012-01-31"),
+                "target_value": 2.0, "forecast": 2.1, "scored": True,
+            }
+            for h in HORIZONS
+            for model_id in ("matched_rw", "bridge_regression", "sarima_univariate", "xgboost_full_pool")
+        ]
+        write_panel(
+            pd.DataFrame(test_rows, columns=PANEL_COLUMNS),
+            pd.DataFrame([{"fold_id": 40, "h": h, "scale": 1.0} for h in HORIZONS]),
+            resealed,
+            name="benchmarks-test",
+            period="test",
+            code_commit=COMMIT,
+            freeze_digest=resealed_freeze.digest,
+        )
+        # Confirm the resealed root is internally consistent on its own.
+        read_panel(resealed / "panels" / "benchmarks-validation", freeze_digest=None)
+        read_panel(resealed / "panels" / "benchmarks-test", freeze_digest=resealed_freeze.digest)
+
+        for screen, extra_args, launcher in (
+            ("power", ["--seconds-per-fit", "1.0"], "abacus_core.tuning.power_launch.run_v21_validation"),
+            ("original", [], "abacus_core.tuning.v2_launch.run_v2_validation"),
+        ):
+            with self.subTest(screen=screen):
+                out_dir = root / f"out_resealed_{screen}"
+                out_dir.mkdir()
+                argv = [
+                    "run-v2-validation",
+                    "--screen", screen,
+                    "--inputs", str(fx["bundle_dir"]),
+                    "--v1-freeze", str(V1_FREEZE),
+                    "--expect", str(fx["expect"]),
+                    "--mase-reference", str(fx["mase_path"]),
+                    "--selection", str(out_dir / "selection.json"),
+                    "--freeze-out", str(out_dir / "freeze.json"),
+                    "--freeze-id", "registered-validation-2026-12-v2.1",
+                    "--device", "cpu",
+                    "--workers", "1",
+                    "--allow-unregistered-device",
+                    "--benchmark-root", str(resealed),
+                    *extra_args,
+                ]
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, clean_env, clear=True), \
+                        mock.patch(launcher, side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.bridge_baseline.bridge_benchmark", side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.sarima_baseline.SARIMABenchmark.fit", side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark.fit", side_effect=AssertionError("fitted")), \
+                        contextlib.redirect_stdout(buf):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 1, buf.getvalue())
+                self.assertRegex(buf.getvalue(), r"S99|does not match")
+                self.assertFalse((out_dir / "freeze.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
