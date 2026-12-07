@@ -223,6 +223,156 @@ print(json.dumps({
             )
             self.assertIs(runner_cls.call_args.kwargs["provider"], sentinel_provider)
 
+    def test_run_v2_job_with_losses_resolves_shared_provider(self) -> None:
+        import numpy as np
+        from abacus_core.tuning import v2_launch
+
+        sentinel_provider = object()
+        placeholder = v2_launch._SHARED_PROVIDER
+        walkforward._worker_shared = sentinel_provider
+        losses = np.array([1.0, 0.5], dtype=np.float64)
+
+        runner_instance = mock.MagicMock()
+        runner_instance.run_checkpoints.return_value = (("ckpt",), losses)
+        runner_instance.run_spec.return_value = ("fit-rec", losses)
+        with mock.patch.object(v2_launch, "ProviderStagedRunner", return_value=runner_instance) as runner_cls:
+            res_ckpt, loss_ckpt = v2_launch._run_v2_job_with_losses(
+                ("checkpoints", placeholder, "cpu", "cell", "base", 0, 0, "h", "n", 0.0, 30, (20,)),
+            )
+            self.assertEqual(res_ckpt, ("ckpt",))
+            self.assertEqual(loss_ckpt.tobytes(), losses.tobytes())
+            self.assertIs(runner_cls.call_args.kwargs["provider"], sentinel_provider)
+
+            res_fit, loss_fit = v2_launch._run_v2_job_with_losses(
+                ("fit", placeholder, "cpu", "cell", "cfg", 0, 0, "h", "n", 0.0, 30),
+            )
+            self.assertEqual(res_fit, "fit-rec")
+            self.assertEqual(loss_fit.tobytes(), losses.tobytes())
+            self.assertIs(runner_cls.call_args.kwargs["provider"], sentinel_provider)
+
+    def test_recorded_dispatch_pickles_provider_once_and_matches_serial_records(self) -> None:
+        done = _run_pool_script("""
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from abacus_core.model.fold_fit import HeadSpec, NeuralSpec
+from abacus_core.tuning.job_records import (
+    JobRecordStore,
+    device_class_string,
+    read_job_record,
+)
+from abacus_core.tuning.protocol import Cell
+from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.search import ResultRecord
+from abacus_core.tuning.v2_launch import _dispatch
+
+provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+provider_bytes = pickle.dumps(provider)
+head = HeadSpec(3, 12)
+neural = NeuralSpec(0.003, 8, 0.0, 20, network="v2", lags=6, weight_decay=0.1, rgat_layers=1)
+cell = Cell(horizon=1, supervision="cpi_only")
+jobs = [
+    ("checkpoints", provider, "cpu", cell, "V2A-D1-R003-W01", 0, 0, head, neural, 0.0, 30, (20,)),
+    ("checkpoints", provider, "cpu", cell, "V2A-D1-R003-W01", 1, 0, head, neural, 0.0, 30, (20,)),
+    ("fit", provider, "cpu", cell, "V2-D1-L6-W8-DR0-LM0-G30", 0, 1, head, neural, 0.0, 30),
+    ("fit", provider, "cpu", cell, "V2-D1-L6-W8-DR0-LM0-G30", 1, 1, head, neural, 0.0, 30),
+]
+
+def encode(results):
+    flat = []
+    for item in results:
+        rows = (item,) if isinstance(item, ResultRecord) else item
+        for rec in rows:
+            flat.append([
+                rec.cell.horizon,
+                rec.cell.supervision,
+                rec.config_id,
+                rec.seed,
+                list(rec.folds),
+                rec.complete,
+                rec.predictions.tobytes().hex(),
+                rec.labels.tobytes().hex(),
+                rec.mask.tobytes().hex(),
+            ])
+    return flat
+
+dcls = device_class_string("cpu")
+with tempfile.TemporaryDirectory() as serial_tmp, tempfile.TemporaryDirectory() as spawned_tmp:
+    serial_store = JobRecordStore(serial_tmp, bundle_digest="a" * 64, code_digest="b" * 64, device_class=dcls)
+    spawned_store = JobRecordStore(spawned_tmp, bundle_digest="a" * 64, code_digest="b" * 64, device_class=dcls)
+
+    serial_results = _dispatch(jobs, workers=1, record_store=serial_store)
+
+    submitted = []
+    shared_seen = []
+    provider_pickles = [0]
+    real_submit = ProcessPoolExecutor.submit
+    real_map = walkforward._map_spawned
+    real_dumps = walkforward.pickle.dumps
+
+    def spy_submit(pool, fn, *args):
+        submitted.append(args[-1])
+        return real_submit(pool, fn, *args)
+
+    def spy_map(fn, items, workers, **kwargs):
+        shared_seen.append(kwargs.get("shared") is provider)
+        return real_map(fn, items, workers, **kwargs)
+
+    def spy_dumps(obj, *args, **kwargs):
+        if obj is provider:
+            provider_pickles[0] += 1
+        return real_dumps(obj, *args, **kwargs)
+
+    ProcessPoolExecutor.submit = spy_submit
+    walkforward._map_spawned = spy_map
+    walkforward.pickle.dumps = spy_dumps
+    try:
+        spawned_results = _dispatch(jobs, workers=2, record_store=spawned_store)
+    finally:
+        ProcessPoolExecutor.submit = real_submit
+        walkforward._map_spawned = real_map
+        walkforward.pickle.dumps = real_dumps
+
+    serial_keys = sorted(p.stem for p in Path(serial_tmp).glob("*.pkl"))
+    spawned_keys = sorted(p.stem for p in Path(spawned_tmp).glob("*.pkl"))
+    serial_records = {
+        k: (r.identity, encode([r.result]), r.train_loss.tobytes().hex())
+        for k in serial_keys
+        for r in (read_job_record(Path(serial_tmp) / f"{k}.pkl", expected_key=k),)
+    }
+    spawned_records = {
+        k: (r.identity, encode([r.result]), r.train_loss.tobytes().hex())
+        for k in spawned_keys
+        for r in (read_job_record(Path(spawned_tmp) / f"{k}.pkl", expected_key=k),)
+    }
+
+print(json.dumps({
+    "shared_seen": shared_seen,
+    "provider_pickles": provider_pickles[0],
+    "payload_count": len(submitted),
+    "all_bytes": all(isinstance(p, bytes) for p in submitted),
+    "any_provider_name": any(b"SyntheticProvider" in p or b"RealDataProvider" in p for p in submitted),
+    "any_slot1_provider": any(isinstance(pickle.loads(p)[1], SyntheticProvider) for p in submitted),
+    "max_payload_len": max(len(p) for p in submitted),
+    "provider_bytes_len": len(provider_bytes),
+    "results_equal": encode(spawned_results) == encode(serial_results),
+    "keys_equal": spawned_keys == serial_keys and len(spawned_keys) == 4,
+    "records_equal": spawned_records == serial_records,
+}))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["shared_seen"], [True])
+        self.assertEqual(out["provider_pickles"], 1)
+        self.assertEqual(out["payload_count"], 4)
+        self.assertTrue(out["all_bytes"])
+        self.assertFalse(out["any_provider_name"])
+        self.assertFalse(out["any_slot1_provider"])
+        self.assertLess(out["max_payload_len"], out["provider_bytes_len"] // 10)
+        self.assertTrue(out["results_equal"])
+        self.assertTrue(out["keys_equal"])
+        self.assertTrue(out["records_equal"])
+
 
 class WorkerGpuPinningTests(unittest.TestCase):
     def setUp(self) -> None:
