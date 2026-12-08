@@ -1014,6 +1014,32 @@ class JobRecordPersistenceTests(unittest.TestCase):
         self.assertTrue(read_job_record(direct_path).mps)
         self.assertFalse(read_job_record(plain_path).mps)
 
+    def test_write_job_record_and_job_identity_accept_huge_ints(self) -> None:
+        huge = 10**4300
+        job = _sample_fit_job()
+        identity = job_identity(
+            job, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
+        )
+        key = job_key(identity)
+        path = write_job_record(
+            self.record_dir,
+            key,
+            identity,
+            _sample_record(),
+            np.array([0.5], dtype=np.float64),
+            worker_pid=huge,
+            gpu_index=huge,
+        )
+        loaded = read_job_record(path, expected_key=key, expected_identity=identity)
+        self.assertEqual(loaded.worker_pid, huge)
+        self.assertEqual(loaded.gpu_index, huge)
+
+        ckpt_job = _sample_checkpoints_job(checkpoints=(huge,))
+        ckpt_identity = job_identity(
+            ckpt_job, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
+        )
+        self.assertEqual(ckpt_identity["checkpoints"], [huge])
+
 
 class RunnerTrainLossTests(unittest.TestCase):
     def test_run_spec_and_run_checkpoints_train_loss_matches_fold_fit_exactly(self) -> None:

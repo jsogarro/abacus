@@ -245,9 +245,9 @@ def _require_nonempty(value: object, name: str) -> str:
     return value
 
 
-def _require_exact_int(value: object, message: str) -> int:
+def _require_exact_int(value: object, message: str, *, append_value: bool = False) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
-        raise ContractViolation(message)
+        raise ContractViolation(f"{message}, got {value!r}" if append_value else message)
     return value
 
 
@@ -264,7 +264,7 @@ def _unpack_job_tuple(
         if not isinstance(checkpoints_raw, Sequence) or isinstance(checkpoints_raw, (str, bytes)):
             raise ContractViolation("checkpoints must be a sequence of integers")
         checkpoints_list = [
-            _require_exact_int(entry, f"checkpoint must be an int, got {entry!r}")
+            _require_exact_int(entry, "checkpoint must be an int", append_value=True)
             for entry in checkpoints_raw
         ]
         return "checkpoints", tuple(job[3:11]), checkpoints_list
@@ -377,11 +377,13 @@ def _validate_optional_int(
     min_value: int,
     message: str,
     exc_type: type[Exception],
+    *,
+    append_value: bool = False,
 ) -> int | None:
     if value is None:
         return None
     if type(value) is not int or value < min_value:
-        raise exc_type(message)
+        raise exc_type(f"{message}, got {value!r}" if append_value else message)
     return value
 
 
@@ -389,11 +391,13 @@ def _clean_optional_str(
     value: object,
     message: str,
     exc_type: type[Exception],
+    *,
+    append_value: bool = False,
 ) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise exc_type(message)
+        raise exc_type(f"{message}, got {value!r}" if append_value else message)
     return value.strip()
 
 
@@ -432,16 +436,16 @@ def write_job_record(  # noqa: PLR0913  # public durable-record writer API with 
     if type(mps) is not bool:
         raise ContractViolation(f"mps must be a bool, got {mps!r}")
     gpu_index = _validate_optional_int(
-        gpu_index, 0, f"gpu_index must be None or a non-negative int, got {gpu_index!r}", ContractViolation,
+        gpu_index, 0, "gpu_index must be None or a non-negative int", ContractViolation, append_value=True,
     )
     clean_uuid = _clean_optional_str(
-        gpu_uuid, f"gpu_uuid must be None or a non-empty string, got {gpu_uuid!r}", ContractViolation,
+        gpu_uuid, "gpu_uuid must be None or a non-empty string", ContractViolation, append_value=True,
     )
     worker_pid = _validate_optional_int(
-        worker_pid, 1, f"worker_pid must be None or a positive int, got {worker_pid!r}", ContractViolation,
+        worker_pid, 1, "worker_pid must be None or a positive int", ContractViolation, append_value=True,
     )
     clean_pipe = _clean_optional_str(
-        mps_pipe, f"mps_pipe must be None or a non-empty string, got {mps_pipe!r}", ContractViolation,
+        mps_pipe, "mps_pipe must be None or a non-empty string", ContractViolation, append_value=True,
     )
     if type(mps_pipe_live) is not bool:
         raise ContractViolation(f"mps_pipe_live must be a bool, got {mps_pipe_live!r}")
@@ -1037,9 +1041,10 @@ def _validate_control_dirs(
 def _load_side_manifest(
     manifest_path: Path,
     side_label: str,
+    present: bool,
     mismatches: list[tuple[str, str]],
 ) -> set[str] | None:
-    if not manifest_path.is_file():
+    if not present:
         return None
     try:
         return set(_load_expected_keys(manifest_path))
@@ -1070,8 +1075,8 @@ def _resolve_expected_keys(
         return None, [], None
 
     mismatches: list[tuple[str, str]] = []
-    keys_from_a = _load_side_manifest(manifest_a, "dir_a", mismatches)
-    keys_from_b = _load_side_manifest(manifest_b, "dir_b", mismatches)
+    keys_from_a = _load_side_manifest(manifest_a, "dir_a", has_a, mismatches)
+    keys_from_b = _load_side_manifest(manifest_b, "dir_b", has_b, mismatches)
     if has_a != has_b:
         mismatches.append(("<expect>", f"{SENTINEL_MANIFEST_FILENAME} present on only one side (A={has_a}, B={has_b})"))
     if keys_from_a is not None and keys_from_b is not None and keys_from_a != keys_from_b:

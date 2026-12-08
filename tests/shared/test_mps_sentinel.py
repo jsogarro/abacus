@@ -1,6 +1,8 @@
 """Tests for M3: ABACUS_6A_SENTINEL mode, v2_launch.sentinel_jobs/run_v2_sentinel, and job_records compare."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -2530,6 +2532,78 @@ class JobRecordCompareTests(unittest.TestCase):
                     require_mps_differ=True,
                 )
                 self.assertTrue(rep_alias_ok.ok, rep_alias_ok.mismatches)
+
+            # 4. Same st_ino on different st_dev must be treated as distinct directories.
+            c2_same_ino = os.stat_result((
+                c1_stat.st_mode, c1_stat.st_ino, c1_stat.st_dev + 1,
+                c1_stat.st_nlink, c1_stat.st_uid, c1_stat.st_gid,
+                c1_stat.st_size, c1_stat.st_atime, c1_stat.st_mtime, c1_stat.st_ctime,
+            ))
+            c3_same_ino = os.stat_result((
+                c1_stat.st_mode, c1_stat.st_ino, c1_stat.st_dev + 2,
+                c1_stat.st_nlink, c1_stat.st_uid, c1_stat.st_gid,
+                c1_stat.st_size, c1_stat.st_atime, c1_stat.st_mtime, c1_stat.st_ctime,
+            ))
+
+            def fake_stat_diff_dev(self_path: Path, *args: object, **kwargs: object) -> os.stat_result:
+                if self_path == c2:
+                    return c2_same_ino
+                if self_path == c3:
+                    return c3_same_ino
+                return orig_stat(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(Path, "stat", fake_stat_diff_dev):
+                rep_diff_dev_exact = job_records.compare_record_dirs(c1, c2)
+                self.assertTrue(rep_diff_dev_exact.ok, rep_diff_dev_exact.mismatches)
+                rep_diff_dev_tri = job_records.compare_record_dirs(
+                    c1, mps_dir,
+                    tolerance_from=((c1, c2), (c1, c3), (c2, c3)),
+                    require_mps_differ=True,
+                )
+                self.assertTrue(rep_diff_dev_tri.ok, rep_diff_dev_tri.mismatches)
+
+    def test_compare_fails_when_side_a_manifest_vanishes_after_existence_check(self) -> None:
+        key, identity, rec_obj, loss = _sample_record_pair()[1]
+        orig_is_file = Path.is_file
+        for mode in ("exact", "tolerance"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dir_a, dir_b, ctrl_c = root / "a", root / "b", root / "c"
+                for d in (dir_a, dir_b, ctrl_c):
+                    write_job_record(d, key, identity, rec_obj, loss, mps=False, gpu_uuid="uuid-0")
+                manifest_a = dir_a / job_records.SENTINEL_MANIFEST_FILENAME
+                manifest_b = dir_b / job_records.SENTINEL_MANIFEST_FILENAME
+                manifest_body = json.dumps({"schema": "sentinel_manifest_v1", "expected_keys": [key]})
+                manifest_a.write_text(manifest_body, encoding="utf-8")
+                manifest_b.write_text(manifest_body, encoding="utf-8")
+
+                unlinked = [False]
+
+                def racing_is_file(
+                    self_path: Path,
+                    _target: Path = manifest_a,
+                    _unlinked: list[bool] = unlinked,
+                ) -> bool:
+                    exists = bool(orig_is_file(self_path))
+                    if self_path == _target and exists and not _unlinked[0]:
+                        _unlinked[0] = True
+                        self_path.unlink()
+                        return True
+                    return exists
+
+                argv = ["compare", str(dir_a), str(dir_b)]
+                if mode == "tolerance":
+                    argv.extend(["--tolerance-from", str(dir_a), str(ctrl_c)])
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(Path, "is_file", racing_is_file),
+                    contextlib.redirect_stdout(out_buf),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = job_records.main(argv)
+                self.assertEqual(rc, 1, f"expected exit 1, stdout={out_buf.getvalue()!r} stderr={err_buf.getvalue()!r}")
+                self.assertIn("<expect>", err_buf.getvalue())
+                self.assertIn("dir_a", err_buf.getvalue())
 
     def test_compare_tolerance_from_accepts_identical_non_native_endian_float64_and_float32(self) -> None:
         key, identity, rec_obj, loss = _sample_record_pair()[1]
