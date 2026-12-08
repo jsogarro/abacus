@@ -4281,25 +4281,27 @@ with no fallback to fitting.
   `src/abacus_core/recorded_benchmarks.py:96-142`,
   `src/abacus_core/recorded_benchmarks.py:243-274`,
   `src/abacus_core/recorded_benchmarks.py:277-308`).
-- `load_recorded_benchmarks(root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"), target_digest: str | None = None, target_digests: Mapping[str, str] | None = None, tuning_freeze: _TuningFreeze | None = None) -> RecordedBenchmarks`:
+- `load_recorded_benchmarks(root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"), target_digest: str | None = None, validation_target_digest: str | None = None, tuning_freeze: _TuningFreeze | None = None) -> RecordedBenchmarks`:
   verifies and concatenates `root/panels/benchmarks-<period>` for each period
   in `periods`, returning `RecordedBenchmarks(panel, digests,
   mase_references)`. When `tuning_freeze` is supplied, verifies
   `root/benchmarks/freeze.json` against `freeze_digest` and
   `tuning_freeze.benchmarks` before reading any panel, and re-checks each
   verified `"test"` panel with `panel=stored.panel` so scored tuned test rows
-  must have a `"selected"` winner. `target_digests` pins named periods directly
-  and may not be combined with `target_digest`.
+  must have a `"selected"` winner. `validation_target_digest` pins the
+  `"validation"` period's `target_digest` directly (requires `"validation"` in
+  `periods` and cannot be combined with `target_digest` when `"validation"` is
+  the pinned period).
 - `validation_target_digest(bundle: LoadedBundle) -> str`: computes the
   canonical SHA-256 `target_digest` of the bundle's PR-3.14-trimmed validation
   CPI targets directly from `bundle.inputs.levels` and `bundle.inputs.folds`
   using `abacus_core.model.artefacts._canonical_csv`, never from recorded
   manifests.
-- `load_recorded_benchmark_freeze(root: Path, *, target_digest: str, freeze_digest: str | None = None, periods: tuple[str, ...] = ("validation", "test"), tuning_freeze: _TuningFreeze | None = None) -> tuple[BenchmarkFreeze, ...]`:
+- `load_recorded_benchmark_freeze(root: Path, *, target_digest: str, tuning_freeze: _TuningFreeze, freeze_digest: str | None = None, periods: tuple[str, ...] = ("validation", "test")) -> tuple[BenchmarkFreeze, ...]`:
   reads `root/benchmarks/freeze.json`, converts its entries through
   `benchmark_status_from_harness`, and verifies the root via
-  `load_recorded_benchmarks` with `target_digests={"validation": target_digest}`
-  (and `tuning_freeze` when supplied, requiring exact equality with
+  `load_recorded_benchmarks` with `validation_target_digest=target_digest` and
+  the required `tuning_freeze` (requiring exact equality with
   `tuning_freeze.benchmarks`) before returning the `BenchmarkFreeze` rows to
   carry into a tuning freeze; any mismatch raises `RecordedBenchmarkError` with
   no fallback to fitting.

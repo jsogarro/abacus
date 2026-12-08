@@ -371,7 +371,7 @@ def load_recorded_benchmarks(
     freeze_digest: str,
     periods: tuple[str, ...] = ("validation", "test"),
     target_digest: str | None = None,
-    target_digests: Mapping[str, str] | None = None,
+    validation_target_digest: str | None = None,
     tuning_freeze: _TuningFreeze | None = None,
 ) -> RecordedBenchmarks:
     """Verify and combine ``root/panels/benchmarks-<period>`` for each period.
@@ -380,26 +380,20 @@ def load_recorded_benchmarks(
     name, and every test panel's, must be ``freeze_digest``. When ``tuning_freeze`` is supplied, the root's
     ``benchmarks/freeze.json`` is verified against ``freeze_digest`` and ``tuning_freeze.benchmarks`` before
     accepting any panel. Each period has its own targets, so ``target_digest`` pins the test period's (the last
-    requested period when test is not requested), and ``target_digests`` pins named periods directly.
+    requested period when test is not requested), and ``validation_target_digest`` pins the validation period's.
     """
     if not periods:
         raise RecordedBenchmarkError("periods must name at least one period")
-    if target_digest is not None and target_digests is not None:
-        raise RecordedBenchmarkError("pass either target_digest or target_digests, not both")
-    pinned_targets: dict[str, str] = {}
-    if target_digests is not None:
-        if not isinstance(target_digests, Mapping) or not target_digests:
-            raise RecordedBenchmarkError("target_digests must be a non-empty mapping of period to digest")
-        unknown_periods = sorted(set(target_digests) - set(periods))
-        if unknown_periods:
-            raise RecordedBenchmarkError(f"target_digests names period(s) not in periods: {unknown_periods}")
-        for period_name, digest in target_digests.items():
-            if not isinstance(digest, str) or not digest.strip():
-                raise RecordedBenchmarkError(f"target_digests[{period_name!r}] must be a non-empty string")
-            pinned_targets[period_name] = digest
-    elif target_digest is not None:
-        pinned = "test" if "test" in periods else periods[-1]
-        pinned_targets[pinned] = target_digest
+    pinned = "test" if "test" in periods else periods[-1]
+    if validation_target_digest is not None:
+        if not isinstance(validation_target_digest, str) or not validation_target_digest.strip():
+            raise RecordedBenchmarkError("validation_target_digest must be a non-empty string")
+        if "validation" not in periods:
+            raise RecordedBenchmarkError("validation_target_digest requires 'validation' in periods")
+        if pinned == "validation" and target_digest is not None:
+            raise RecordedBenchmarkError(
+                "pass either target_digest or validation_target_digest when pinning validation alone, not both"
+            )
     stored_freeze: StoredFreeze | None = None
     if tuning_freeze is not None:
         try:
@@ -416,6 +410,11 @@ def load_recorded_benchmarks(
     mase_references: dict[str, pd.DataFrame] = {}
     for period in periods:
         path = root / "panels" / f"benchmarks-{period}"
+        period_target = (
+            validation_target_digest
+            if period == "validation" and validation_target_digest is not None
+            else (target_digest if period == pinned else None)
+        )
         try:
             stored = _read_verified_panel(path, period=period, freeze_digest=freeze_digest)
             _validate_stored_manifest(
@@ -423,7 +422,7 @@ def load_recorded_benchmarks(
                 stored.manifest,
                 period=period,
                 freeze_digest=freeze_digest,
-                target_digest=pinned_targets.get(period),
+                target_digest=period_target,
             )
         except (OSError, ValueError, KeyError) as error:
             if isinstance(error, RecordedBenchmarkError):
@@ -436,10 +435,6 @@ def load_recorded_benchmarks(
         mase_references[period] = stored.mase_reference
     panel = pd.concat(panels, ignore_index=True)
     return RecordedBenchmarks(panel, digests, mase_references)
-
-
-class _FrozenBenchmarks(NamedTuple):
-    benchmarks: tuple[BenchmarkFreeze, ...]
 
 
 def validation_target_digest(bundle: LoadedBundle) -> str:
@@ -485,19 +480,20 @@ def load_recorded_benchmark_freeze(
     root: Path,
     *,
     target_digest: str,
+    tuning_freeze: _TuningFreeze,
     freeze_digest: str | None = None,
     periods: tuple[str, ...] = ("validation", "test"),
-    tuning_freeze: _TuningFreeze | None = None,
 ) -> tuple[BenchmarkFreeze, ...]:
     """Load and verify recorded benchmark freeze rows for replay, never refitting.
 
     Verifies ``root/benchmarks/freeze.json`` and the recorded panels via ``load_recorded_benchmarks``,
-    pinning ``target_digest`` (computed from current data) on the validation period and the benchmark
-    freeze digest on the test period. When ``tuning_freeze`` is supplied, requires the recorded
-    benchmark freeze rows to equal ``tuning_freeze.benchmarks`` exactly before reading any panel.
+    pinning ``target_digest`` (computed from current data) on the validation period, the benchmark
+    freeze digest on the test period, and exact equality against ``tuning_freeze.benchmarks``.
     Any mismatch raises ``RecordedBenchmarkError`` with no fallback.
     """
     bench_root = Path(root)
+    if tuning_freeze is None:
+        raise RecordedBenchmarkError("tuning_freeze is required to verify recorded benchmark freeze rows")
     if not isinstance(target_digest, str) or not target_digest.strip():
         raise RecordedBenchmarkError("target_digest must be a non-empty digest computed from current data")
     if "validation" not in periods:
@@ -516,15 +512,14 @@ def load_recorded_benchmark_freeze(
         benchmarks = tuple(BenchmarkFreeze.from_dict(as_json_value(row)) for row in raw_rows)
     except (FreezeBuildError, FreezeViolation, ValueError, TypeError, AttributeError) as error:
         raise RecordedBenchmarkError(f"benchmark freeze at {bench_root} does not verify: {error}") from error
-    authority: _TuningFreeze = _FrozenBenchmarks(benchmarks) if tuning_freeze is None else tuning_freeze
     load_recorded_benchmarks(
         bench_root,
         freeze_digest=expected_freeze,
         periods=periods,
-        target_digests={"validation": target_digest},
-        tuning_freeze=authority,
+        validation_target_digest=target_digest,
+        tuning_freeze=tuning_freeze,
     )
-    if tuning_freeze is not None and benchmarks != tuple(tuning_freeze.benchmarks):
+    if benchmarks != tuple(tuning_freeze.benchmarks):
         raise RecordedBenchmarkError(
             f"recorded benchmark freeze at {bench_root} does not match the v1 tuning freeze's benchmark rows"
         )
