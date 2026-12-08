@@ -109,7 +109,22 @@ class LaunchAndArgumentTests(unittest.TestCase):
 
     def test_only_forwarded_settings_are_accepted(self) -> None:
         self.assertEqual(watch.parse_env(["ABACUS_6A_FULL=1"]), {"ABACUS_6A_FULL": "1"})
-        for bad in ("PATH=/x", "ABACUS_6A_FULL", "LD_PRELOAD=x", "ABACUS_6A_X;touch /tmp/p=1", "ABACUS_6A_ =1"):
+        self.assertEqual(
+            watch.parse_env([
+                "ABACUS_6A_FULL=1",
+                "ABACUS_WORKER_GPUS=0,1,2,3",
+                "ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-",
+            ]),
+            {
+                "ABACUS_6A_FULL": "1",
+                "ABACUS_WORKER_GPUS": "0,1,2,3",
+                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+            },
+        )
+        for bad in (
+            "PATH=/x", "ABACUS_6A_FULL", "LD_PRELOAD=x", "ABACUS_6A_X;touch /tmp/p=1", "ABACUS_6A_ =1",
+            "ABACUS_OTHER=1", "ABACUS_WORKER_GPUS", "ABACUS_MPS_PIPE_PREFIX",
+        ):
             with self.assertRaises(Exception):
                 watch.parse_env([bad])
 
@@ -557,6 +572,23 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(self.make(box).loop(), "success")
         self.assertEqual([run for run, _ in box.launched], ["run-1", "run-1-retry1"])
         self.assertIn("`run-1` ended: infra, exit None", self.log())
+
+    def test_relaunch_forwards_worker_gpus_and_mps_pipe_prefix(self) -> None:
+        env = watch.parse_env([
+            "ABACUS_6A_WORKERS=8",
+            "ABACUS_WORKER_GPUS=0,1,2,3",
+            "ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-",
+        ])
+        box = FakeBox([[done({"exit_code": 1}, "CUDA out of memory")], [done(OK)]])
+        self.assertEqual(self.make(box, env=env).loop(), "success")
+        self.assertEqual([run for run, _ in box.launched], ["run-1", "run-1-retry1"])
+        for _, launched_env in box.launched:
+            self.assertEqual(launched_env["ABACUS_WORKER_GPUS"], "0,1,2,3")
+            self.assertEqual(launched_env["ABACUS_MPS_PIPE_PREFIX"], "/tmp/nvidia-mps-")
+        self.assertEqual(box.launched[1][1]["ABACUS_6A_WORKERS"], "4")
+        script = watch.launch_script("run-1-retry1", box.launched[1][1], 5.0)
+        self.assertIn("ABACUS_WORKER_GPUS=0,1,2,3", script)
+        self.assertIn("ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-", script)
 
     def test_unreachable_while_running_halts_without_a_second_run(self) -> None:
         box = FakeBox([[running(1)] + [None] * 6])

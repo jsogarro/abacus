@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve the staged Abacus notebook on VM localhost, or run it headless and time it."""
+"""Serve or run the staged Abacus notebook, launch hardened GPU containers, run H4/canary checks, and manage per-GPU MPS daemons."""
 
 from __future__ import annotations
 
@@ -64,11 +64,15 @@ FORWARDED_PREFIX = "ABACUS_6A_"
 FORWARDED_VARS = (
     "ABACUS_BENCH_ROOT",
     "ABACUS_PHASE3_BUNDLE",
+    "ABACUS_WORKER_GPUS",
+    "ABACUS_MPS_PIPE_PREFIX",
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
 )
 DEFAULT_OMP_NUM_THREADS = "1"
+MPS_PIPE_PREFIX = "/tmp/nvidia-mps-"
+MPS_LOG_PREFIX = "/tmp/nvidia-mps-log-"
 DEV_DIR = Path("/dev")
 NVIDIA_DEVICE = re.compile(r"^nvidia(?:\d+|ctl|-uvm|-uvm-tools|-modeset)$")
 CANARY_INTERVAL_SECONDS = 300
@@ -113,13 +117,20 @@ def forwarded_settings() -> dict[str, str]:
     }
 
 
-def _runtime_env_args(*, include_6a: bool = False) -> list[str]:
+def _runtime_env_args(*, include_6a: bool = False, mps: bool = False) -> list[str]:
     env: dict[str, str] = {}
     for key in FORWARDED_VARS:
         value = os.environ.get(key, "")
         if value:
             env[key] = value
     env.setdefault("OMP_NUM_THREADS", DEFAULT_OMP_NUM_THREADS)
+    if mps:
+        caller_prefix = env.get("ABACUS_MPS_PIPE_PREFIX")
+        if caller_prefix is not None and caller_prefix != MPS_PIPE_PREFIX:
+            raise NotebookError(
+                f"ABACUS_MPS_PIPE_PREFIX={caller_prefix!r} does not match MPS daemon pipe prefix {MPS_PIPE_PREFIX!r}"
+            )
+        env["ABACUS_MPS_PIPE_PREFIX"] = MPS_PIPE_PREFIX
     if include_6a:
         for key, value in sorted(os.environ.items()):
             if key.startswith(FORWARDED_PREFIX):
@@ -133,6 +144,7 @@ def _container_prefix(
     container_name: str,
     detach: bool = True,
     include_6a: bool = False,
+    mps: bool = False,
     dev_dir: Path | None = None,
 ) -> tuple[list[str], str]:
     _validate_container_name(container_name)
@@ -149,7 +161,7 @@ def _container_prefix(
     detach_args = ["--detach"] if detach else []
     # Explicit --device nodes survive a systemd daemon-reload cgroup device reset on cgroup v2.
     device_args = [arg for path in nvidia_devices(dev_dir) for arg in ("--device", path)]
-    runtime_env = _runtime_env_args(include_6a=include_6a)
+    runtime_env = _runtime_env_args(include_6a=include_6a, mps=mps)
     prefix = [
         "docker", "run", *detach_args, "--name", container_name,
         "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
@@ -186,11 +198,13 @@ def docker_command(root: Path, port: int, *, detach: bool = False, dev_dir: Path
     ]
 
 
-def execute_command(root: Path, run_name: str, *, detach: bool = True, dev_dir: Path | None = None) -> list[str]:
+def execute_command(
+    root: Path, run_name: str, *, detach: bool = True, mps: bool = False, dev_dir: Path | None = None,
+) -> list[str]:
     if not RUN_NAME.fullmatch(run_name):
         raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
     prefix, image = _container_prefix(
-        root, container_name=f"abacus-run-{run_name}", detach=detach, include_6a=True, dev_dir=dev_dir,
+        root, container_name=f"abacus-run-{run_name}", detach=detach, include_6a=True, mps=mps, dev_dir=dev_dir,
     )
     # The notebook reads only the staged source, so the headless run gets no network. Jupyter keeps
     # the default bridge: its port is published through it. The name lets a deadline `docker stop` it.
@@ -206,16 +220,15 @@ def detached_command(
     container_name: str,
     command: list[str] | None = None,
     *,
-    network: str = "none",
+    mps: bool = False,
     dev_dir: Path | None = None,
 ) -> list[str]:
     """Build a detached, named, non---rm container command with explicit /dev/nvidia* mounts."""
     prefix, image = _container_prefix(
-        root, container_name=container_name, detach=True, include_6a=True, dev_dir=dev_dir,
+        root, container_name=container_name, detach=True, include_6a=True, mps=mps, dev_dir=dev_dir,
     )
-    net_args = ["--network", network] if network else []
     body = command if command else ["sleep", "infinity"]
-    return [*prefix, *net_args, image, *body]
+    return [*prefix, "--network", "none", image, *body]
 
 
 def h4_proof_commands(container_name: str, gpu_count: int) -> list[list[str]]:
@@ -294,15 +307,15 @@ def run_canary(
 
 
 def mps_start_commands(container_name: str, gpu_count: int, *, mps: bool = False) -> list[list[str]]:
-    """Per-GPU MPS daemon start commands inside `container_name`; empty unless `mps` is True."""
+    """Per-GPU MPS daemon start commands inside `container_name`; refuses unless `mps` is True."""
     _validate_container_name(container_name)
     _validate_gpu_count(gpu_count)
     if not mps:
-        return []
+        raise NotebookError("MPS is off by default; pass --mps to start per-GPU MPS daemons")
     commands: list[list[str]] = []
     for i in range(gpu_count):
-        pipe_dir = f"/tmp/nvidia-mps-{i}"
-        log_dir = f"/tmp/nvidia-mps-log-{i}"
+        pipe_dir = f"{MPS_PIPE_PREFIX}{i}"
+        log_dir = f"{MPS_LOG_PREFIX}{i}"
         commands.append([
             "docker", "exec",
             "--env", f"CUDA_VISIBLE_DEVICES={i}",
@@ -323,8 +336,8 @@ def mps_stop_commands(container_name: str, gpu_count: int) -> list[list[str]]:
         commands.append([
             "docker", "exec",
             "--env", f"CUDA_VISIBLE_DEVICES={i}",
-            "--env", f"CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-{i}",
-            "--env", f"CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-mps-log-{i}",
+            "--env", f"CUDA_MPS_PIPE_DIRECTORY={MPS_PIPE_PREFIX}{i}",
+            "--env", f"CUDA_MPS_LOG_DIRECTORY={MPS_LOG_PREFIX}{i}",
             container_name,
             "sh", "-c", "printf 'quit\\n' | nvidia-cuda-mps-control",
         ])
@@ -535,7 +548,7 @@ def _run_subcommand(argv: list[str]) -> int:
         if args.gpus is None:
             raise NotebookError("--mps requires --gpus N")
         _validate_gpu_count(args.gpus)
-    cmd = detached_command(args.root.expanduser().resolve(), args.name, body or None)
+    cmd = detached_command(args.root.expanduser().resolve(), args.name, body or None, mps=args.mps)
     code = subprocess.run(cmd, check=False).returncode
     if code != 0:
         return code
