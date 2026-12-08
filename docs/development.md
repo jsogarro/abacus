@@ -102,17 +102,20 @@ fails after it rented or resumed a box, the last thing it prints is the
 instance ID and the commands that stop or destroy it, because the box bills
 until one of them runs.
 
-`down --run <name>` copies `~/abacus/outputs/<name>/` from the VM to
-`vast-outputs/<name>/` (git-ignored), checks the file count and total size
-against the VM, and only then stops the box. Without `--run` it just stops.
-Run `down` at the end of the day, not between runs: stopping releases the GPU
-to other renters, and `start` waits until it is free again, which can take
-hours or never happen. A stopped box still bills for its disk; `down --destroy --run <name>` (or
-`--destroy --no-outputs` when there is nothing to keep) deletes it after a
-confirmation prompt and ends all charges. `--yes` skips only prompts, never
-the output check. `costs` shows hours, estimated spend, your caps and what is
-left under `max_total_usd`. The steps below are what these commands run, kept
-as the reference and as the fallback when one fails midway.
+`down --run <name>` copies `~/abacus/outputs/<name>/` (plus
+`~/abacus/provenance/<source_sha>.json` as `provenance.json`) into a temporary
+sibling directory, checks file count, total bytes, and per-file SHA-256 against
+the VM, writes a `VERIFIED` manifest, renames it into `vast-outputs/<name>/`
+(git-ignored), and only then stops the box (re-issuing `stop` and polling until
+`stopped`). Without `--run` it just stops. Run `down` at the end of the day,
+not between runs: stopping releases the GPU to other renters, and `start` waits
+until it is free again, which can take hours or never happen. A stopped box
+still bills for its disk; `down --destroy --run <name>` (or `--destroy
+--no-outputs` when there is nothing to keep) deletes it after a confirmation
+prompt and ends all charges. `--yes` skips only prompts, never the output
+check. `costs` shows hours, estimated spend, your caps and what is left under
+`max_total_usd`. The steps below are what these commands run, kept as the
+reference and as the fallback when one fails midway.
 
 ### Provision an instance
 
@@ -168,10 +171,12 @@ Running time is banked when `stop` or `reconcile` confirms the box stopped; if
 that was never confirmed, the open interval keeps counting at the GPU rate, which
 errs high. A box that ran an hour and then sat stopped for two days therefore
 costs about an hour of GPU plus its disk in the estimate and can still start to
-hand back its outputs. When the budget is genuinely used up, `start` says so:
-raise `max_total_usd` (never above $100) only after checking the Vast bill, or
-destroy the box and lose what is on it. Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
-and `max_total_usd` above $100 for a single run.
+hand back its outputs. When the budget is genuinely used up, `start` says so: raise `max_total_usd`
+(default ceiling $100, overridable per run with `--max-total-usd` /
+`ABACUS_VAST_MAX_TOTAL_USD`, or `none` with `--no-price-ceiling`) only after
+checking the Vast bill, or destroy the box and lose what is on it. Default
+validation ceilings are $5/h (`max_hourly_usd`), 72 h (`max_runtime_hours`),
+and $100 total (`max_total_usd`).
 
 A fresh VM logs you in as root. Prepare the host once from your local checkout
 before anything else:
@@ -298,10 +303,16 @@ because its port is published through it, and has a writable `/outputs`. There
 is no memory or process limit, so an out-of-memory kernel can still take the
 VM's memory.
 
-Only `ABACUS_6A_*` variables set in that shell reach the container (plus
-`ABACUS_CODE_COMMIT`, taken from the staged commit marker when it is a 40-hex
-SHA), so a full-matrix run is, for example,
+Only `ABACUS_6A_*` variables and `serve_notebook.FORWARDED_VARS`
+(`ABACUS_BENCH_ROOT`, `ABACUS_PHASE3_BUNDLE`, `ABACUS_WORKER_GPUS`,
+`ABACUS_MPS_PIPE_PREFIX`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`,
+`OPENBLAS_NUM_THREADS`, with `OMP_NUM_THREADS` defaulting to `1`) set in that
+shell reach the container (plus `ABACUS_CODE_COMMIT`, taken from the staged
+commit marker when it is a 40-hex SHA), so a full-matrix run is, for example,
 `ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
+Passing `--mps` starts one per-GPU CUDA MPS daemon inside the container and
+stops them on exit (`serve_notebook.py mps-check --container abacus-run-<run>`
+verifies every GPU has an `nvidia-cuda-mps-server`).
 The test period also needs `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`, a verified
 freeze and its expected context as paths the container can read, and refuses to
 start without them (D-087).
@@ -345,33 +356,44 @@ caffeinate -i python3.12 scripts/vast/watch_run.py --run "run-$(date -u +%Y%m%dT
     --max-hours 8 --env ABACUS_6A_FULL=1 --env ABACUS_6A_DEVICE=cuda --env ABACUS_6A_WORKERS=4
 ```
 
-`--env` takes only `ABACUS_6A_*` settings, as the container does. Every five minutes it
-re-resolves the VM's SSH address, reads `outputs/<run>/` on the VM and checks the spend
-with `manage.py status`. When the attempt writes `timing.json` it copies the run back with
-`session.sh fetch` and decides:
+`--env` accepts `ABACUS_6A_*` settings plus every variable in
+`serve_notebook.FORWARDED_VARS` (`ABACUS_BENCH_ROOT`, `ABACUS_PHASE3_BUNDLE`,
+`ABACUS_WORKER_GPUS`, `ABACUS_MPS_PIPE_PREFIX`, `OMP_NUM_THREADS`,
+`MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`), matching what the container
+receives. Every two minutes (`--interval`, default `120` s) it re-resolves the
+VM's SSH address, reads `outputs/<run>/` on the VM, syncs outputs off-box via
+rsync + `sha256sum` (`--sync-dir` / `--no-sync`), checks heartbeat freshness
+and grace (`--heartbeat-file`, `--heartbeat-max-age-minutes` 10,
+`--heartbeat-grace-minutes` 20), checks Vast credit against live burn (`< 3 h`
+and `< 1 h` alarms), and checks spend with `manage.py status`. Under `--mps`,
+it also runs `serve_notebook.py mps-check` 5 minutes after launch. When the
+attempt writes `timing.json` it copies the run back with `session.sh fetch`
+(retried with backoff) and decides:
 
 | Outcome | Action |
 |---|---|
-| exit 0 | done; macOS notification; the box stays up |
-| CUDA out of memory, a dead kernel, `Killed`, a full disk, a CUDA launch or NCCL error, a launcher that died, or 45 minutes with neither a new `notebook.log` line nor a minute of container CPU time (the watcher stops that container; the CPU check keeps a long cell from looking stalled) | relaunch on the same commit as `<run>-retryN`, at most twice; out of memory halves `ABACUS_6A_WORKERS` |
+| exit 0 | done; macOS notification (and `hc send` when `--hc-target` is set); the box stays up |
+| CUDA out of memory, NVML/CUDA/MPS init loss, `BrokenProcessPool`, a dead kernel, `Killed`, a full disk, a CUDA launch or NCCL error, a launcher that died, or 45 minutes with neither a new `notebook.log` line nor a minute of container CPU time (the watcher stops that container; the CPU check keeps a long cell from looking stalled) | relaunch on the same commit as `<run>-retryN`, at most three times (`--infra-retries`, default `3`); out of memory halves `ABACUS_6A_WORKERS`; an MPS infra error under `--mps` disables MPS, drops `ABACUS_MPS_PIPE_PREFIX`, alerts, and relaunches without MPS unless `--no-mps-fallback` is set |
 | the box stopped | `session.sh up --yes --budget-reviewed` (restart, restage, preflight), then relaunch; counts as a retry |
 | SSH gone for six polls while the box reports running | halt: restaging would start a second run beside the first |
-| a traceback or any other non-zero exit | one autofix: `claude -p` fixes it test-first in a new worktree on `autofix/<run>-1` and commits; the watcher pushes that branch through the pre-push gate; the operator config's `source_sha` moves to the fix (the original is kept as `instance.json.pre-autofix-<attempt>`, and every later alert says so), the box is restaged and the run relaunched as `<run>-autofix1` |
+| a traceback or any other non-zero exit | one autofix (`--code-fixes`, default `1`): `claude -p` fixes it test-first in a new worktree on `autofix/<run>-1` and commits; the watcher pushes that branch through the pre-push gate; `set_source_sha` leaves `infra/vast/instance.json` untouched and writes a per-box (or per-run) config copy (`instance.<box-or-run>.json`, mode `600`, named in every later alert), restages the box with `session.sh up --provisional`, and relaunches as `<run>-autofix1` |
 | the run hit `--max-hours`, a cap is used up, the spend is unknown, or the watcher itself fails | halt: notification, the box stays up |
 
 The watcher never stops or destroys the box and never rents a new one. Before any relaunch it
 requires the spend so far plus one more attempt's worst case (listed rate × `--max-hours`) to fit
 under a ceiling fixed at the start: the spend then, one attempt's worst case, and `--extra-usd`
-(default $50), never above the config's `max_total_usd`. It checks again after an autofix session
-and after a restage, since both bill while the box idles.
+(default $50), capped at the effective `max_total_usd` (overridable via `--max-total-usd` /
+`ABACUS_VAST_MAX_TOTAL_USD`, or uncapped with `--no-price-ceiling`). It checks again after an
+autofix session and after a restage, since both bill while the box idles.
 
 A run that went through an autofix is **provisional**: the success notification says so, and its
 commit has had no human review. It is not the registered run. Because the fix changes the tree,
 `run-validation` refuses a bundle built before it, so the registered run repeats from the merged
 fix. The autofix session cannot push, run `ssh`, `scp`, `vastai`, `gh` or the `scripts/vast` tools,
 and its environment carries no Vast key, SSH agent or GitHub token; it still runs with your
-account's file access. Events are appended to `vast-outputs/<run>.watch.md` (`--log` moves it); the autofix session's
-transcript and any diagnosis it wrote sit beside the run in `vast-outputs/`.
+account's file access. Events are appended to `vast-outputs[/<box>]/<run>.watch.md` (`--log` moves
+it); the autofix session's transcript and any diagnosis it wrote sit beside the run in
+`vast-outputs[/<box>]/`.
 
 The helper is operated by the VM account that built the Docker image. It is
 not a per-teammate launcher: sharing one Jupyter token would share one server

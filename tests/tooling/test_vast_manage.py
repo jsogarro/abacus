@@ -2557,6 +2557,138 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertIn("90.00", err_ok)
         self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 40.0)
 
+    def test_credit_gate_clamps_past_runtime_deadline_to_zero(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        head_cfg = valid_config()
+        head_cfg["label"] = "expired"
+        head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        head_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        head_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated = vast_manage.validate_config(
+            head_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        expired_state = vast_manage._state_for_create(
+            validated, valid_offer(dph_total=10.0), status="ready"
+        )
+        expired_state["instance_id"] = 105
+        expired_state["runtime_deadline"] = (t0 - timedelta(hours=10)).isoformat()
+        vast_manage._write_state(self.state_dir / "expired.json", expired_state)
+
+        # New box spend = $10/h * 8.6h = $86.00 > $85.00 usable ($100 credit).
+        # If past deadline weren't clamped to 0, -10h * $10 = -$100 would subtract from projected spend and wrongly pass.
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli_low = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli_low), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, _, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "8.6",
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("FAIL", err)
+        self.assertIn("86.00", err)
+
+        # With $102 credit ($86.70 usable), create passes and records 0.0 other-box burn.
+        cli_ok = FakeVastCli(offers=[offer], credit=102.00)
+        with self.patch_cli(cli_ok), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "8.6",
+            )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 0.0)
+
+    def test_credit_gate_uses_running_since_fallback_when_deadline_missing(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        legacy_cfg = valid_config()
+        legacy_cfg["label"] = "legacy"
+        legacy_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        legacy_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        legacy_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated = vast_manage.validate_config(
+            legacy_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        legacy_state = vast_manage._state_for_create(
+            validated, valid_offer(dph_total=10.0), status="ready"
+        )
+        legacy_state["instance_id"] = 106
+        legacy_state.pop("runtime_deadline", None)
+        # Ran 4h out of 6h max -> 2h remaining -> $20 remaining burn (falling back to full 6h would be $60).
+        legacy_state["running_since"] = (t0 - timedelta(hours=4)).isoformat()
+        vast_manage._write_state(self.state_dir / "legacy.json", legacy_state)
+
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "6",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["credit_gate"]["other_running_boxes_burn_usd"], 20.0)
+
+        # Remove spare so next check isolates legacy; when running_since exceeds max_hours, clamp to 0 (not negative).
+        (self.state_dir / "spare.json").unlink()
+        legacy_state["running_since"] = (t0 - timedelta(hours=10)).isoformat()
+        vast_manage._write_state(self.state_dir / "legacy.json", legacy_state)
+        cli2 = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli2), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code2, _, err2 = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare2",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "8.6",
+            )
+        self.assertEqual(code2, 2, err2)
+        self.assertIn("FAIL", err2)
+
+    def test_credit_gate_scans_default_state_dir_when_creating_with_custom_state_file(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        # Running box lives in DEFAULT_STATE.parent (~/.abacus/vast/head.json): 4h * $10/h = $40 remaining burn.
+        head_cfg = valid_config()
+        head_cfg["label"] = "head"
+        head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        head_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        head_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated = vast_manage.validate_config(
+            head_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        head_state = vast_manage._state_for_create(
+            validated, valid_offer(dph_total=10.0), status="ready"
+        )
+        head_state["instance_id"] = 107
+        head_state["runtime_deadline"] = (t0 + timedelta(hours=4)).isoformat()
+        vast_manage._write_state(self.state_dir / "head.json", head_state)
+
+        # Create uses a custom --state-file in a separate directory; DEFAULT_STATE.parent must still be scanned.
+        custom_dir = self.tmp / "separate-state-dir"
+        custom_dir.mkdir(mode=0o700)
+        custom_state = custom_dir / "worker.json"
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, _, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--state-file", str(custom_state),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("FAIL", err)
+        self.assertIn("90.00", err)
+        self.assertIn("other_running_burn=$40.00", err)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli.calls))
+
     def test_credit_gate_refuses_above_85_percent_and_prints_fail_and_reserve(self) -> None:
         # Offer $10/h * 4h * 2 boxes + $6 pilot = $86.00 projected = 0.86 * $100 credit -> FAIL (reserve $15.00).
         offer = valid_offer(id=912345, dph_total=10.0)
