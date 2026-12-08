@@ -30,13 +30,27 @@ Docker with GPU access.
 Vast charges against prepaid credit on the account. Our tooling also keeps its
 own estimate and refuses to rent or start a box that would break the caps in
 `infra/vast/instance.json` (`max_hourly_usd`, `max_runtime_hours`,
-`max_total_usd`, never above $100 per run). Starting a stopped box counts the
-estimated spend so far against `max_total_usd`, not just that start, and
-restarting or reusing a box past its limits asks you to confirm the budget
-review (`--yes` does not answer it). The caps are still checks before an
-action, not an automatic shutdown, so watch `session.sh costs` during long
-runs. A headless run stops itself after `max_runtime_hours` (or `--max-hours`);
-JupyterLab has no limit, and nothing else ends a hung notebook.
+`max_total_usd`). The default ceilings are $5/h and $100 total (and 72 hours
+max runtime). To override the price caps for a run, pass `--max-hourly-usd` /
+`--max-total-usd` or set `ABACUS_VAST_MAX_HOURLY_USD` /
+`ABACUS_VAST_MAX_TOTAL_USD` (flag beats environment beats default). Passing
+`none` removes a price ceiling only when paired with `--no-price-ceiling`,
+which is logged and recorded in state.
+
+Before renting, `manage.py create` (and `session.sh up`) always runs a
+pre-launch credit gate against `vastai show user --raw`: projected spend
+(the new box's hourly rate × `--planned-hours` × `--planned-boxes` +
+`--pilot-usd`, plus the remaining worst-case burn of every other running box
+tracked in `~/.abacus/vast/*.json`) must stay at or below 85% of the account's
+prepaid credit (leaving a 15% reserve), and unreadable credit fails closed.
+
+Starting a stopped box counts the estimated spend so far against
+`max_total_usd`, not just that start, and restarting or reusing a box past its
+limits asks you to confirm the budget review (`--yes` does not answer it). The
+caps are still checks before an action, not an automatic shutdown, so watch
+`session.sh costs` during long runs. A headless run stops itself after
+`max_runtime_hours` (or `--max-hours`); JupyterLab has no limit, and nothing
+else ends a hung notebook.
 
 ## Stopping gives the GPU away
 
@@ -74,11 +88,21 @@ flowchart LR
   D -->|"outputs copied back, sizes checked"| A
 ```
 
-1. **Rent.** `bash scripts/vast/session.sh up` shows the offer, its price and
-   your caps, and asks before renting.
+1. **Rent.** `bash scripts/vast/session.sh up` verifies on your computer that
+   `source_sha` is an ancestor of `origin/main` (pass `--provisional` only for
+   non-`main` autofix runs, which logs `PROVISIONAL` and records
+   `"provisional": true` in `provenance.json`), checks the offer against your
+   caps and the always-on 15%-reserve credit gate, shows the offer and caps,
+   and asks before renting. To run multiple boxes concurrently without their
+   state or outputs colliding, pass `--box LABEL` (uses
+   `~/.abacus/vast/<LABEL>.json` and `vast-outputs/<LABEL>/`) or
+   `--state-file PATH` (derives the Vast label from the filename stem) to any
+   `manage.py` or `session.sh` subcommand.
 2. **Prepare.** It installs what the VM image lacks (`host_prep.sh`), creates
-   the `abacus` user, and sends the exact commit in `source_sha` as a git
-   bundle, so no GitHub credentials reach the box.
+   the `abacus` user, sends the exact commit in `source_sha` as a git bundle so
+   no GitHub credentials reach the box, verifies `HEAD == source_sha` on the
+   VM, and writes `ABACUS_SOURCE_SHA` and `ABACUS_SOURCE_TREE` into
+   `outputs/<run>/provenance.json` and the container environment.
 3. **Check.** `setup.sh` builds the pinned GPU runtime and `preflight.sh` runs
    the GPU test tier. A failing preflight is fixed before any real run.
 4. **Run.** Either attach VS Code to the box's Jupyter server over an SSH
@@ -87,9 +111,15 @@ flowchart LR
    notebook after every cell and writes `notebook.log`, `run.log`,
    `nvidia-smi.csv` and `timing.json` to `~/abacus/outputs/<run-name>/`.
 5. **Copy back.** `session.sh down --run <run-name>` copies the outputs to
-   `vast-outputs/<run-name>/` and checks the file count and size before it
-   stops the box. Add `--destroy` at the end of the day if you will not reuse
-   the box.
+   `vast-outputs/<run-name>/` (or `vast-outputs/<box>/<run-name>/`), checks
+   file count, bytes, and per-file SHA-256 against the VM (`sha256sum`), and
+   writes a `VERIFIED` manifest stamped with the instance ID and run name
+   before stopping the box (polling until the box actually reaches `stopped`).
+   Add `--destroy` when you will not reuse the box: `destroy` refuses unless
+   the target `--run` / `--output-dir` has a matching `VERIFIED` manifest (if
+   already fetched and verified for that instance and run, `down --destroy
+   --run` skips the copy), or you explicitly pass `--force-unverified` (or
+   `--no-outputs` in `session.sh`) in addition to `--ack-data-loss`.
 
 Host prep also turns off automatic upgrades and holds the NVIDIA driver and
 kernel, because an unattended upgrade once broke the GPU mid-session. That
@@ -176,15 +206,21 @@ the 6a fit matrix on commit `<sha>`." Give it the commit and the run name.
   any real run.
 - Starts the notebook run, headless or interactive, and reports progress and
   the spend so far against your caps.
-- Copies the outputs back and checks the file count and size before it stops
-  or destroys anything.
+- Copies the outputs back and checks file count, bytes, and per-file SHA-256
+  (writing `VERIFIED`) before it stops or destroys anything.
 - Tells you the instance ID and how to stop it if a step fails after the box
   was rented, because the box bills until then.
 
 **What it will not do:**
 
-- Go over `max_hourly_usd`, `max_runtime_hours` or `max_total_usd` (never above
-  $100 per run). If an offer breaks a cap it stops and asks you.
+- Go over `max_hourly_usd`, `max_runtime_hours` or `max_total_usd` (default
+  ceilings $5/h, 72 h, $100 total; raised per run via `--max-hourly-usd` /
+  `--max-total-usd`, env vars, or `none` with `--no-price-ceiling`), or rent
+  when projected spend (including other running boxes) exceeds 85% of account
+  credit. If an offer breaks a cap or credit check it stops before renting.
+- Destroy a box without a matching local `VERIFIED` manifest unless you
+  explicitly pass `--force-unverified` (or `--no-outputs`) in addition to
+  `--ack-data-loss`.
 - Restart a stopped box, or reuse one past its limits, without first showing
   you the budget left and getting your agreement.
 - Stop or destroy the box between runs. It leaves the box up for the working
@@ -230,7 +266,10 @@ measurement over this page.
    six-hour session, which is too short for a 13-hour search. Raise
    `max_runtime_hours` to cover the longest case you accept, and check that
    `max_hourly_usd` times that many hours stays under `max_total_usd`. The
-   tool refuses a config above its $100 ceiling.
+   default ceilings are $5/h and $100 total; for larger multi-GPU runs pass
+   `--max-hourly-usd` / `--max-total-usd` (or set
+   `ABACUS_VAST_MAX_HOURLY_USD` / `ABACUS_VAST_MAX_TOTAL_USD`, or use `none`
+   with `--no-price-ceiling`).
 4. Pick a run name for each run, for example `arm1-bundle`. A name cannot be
    used twice.
 
@@ -261,8 +300,8 @@ measurement over this page.
    (see Known gaps). The current estimate is about 5 hours with 4 workers.
 4. **Copy the bundle and the freeze back, and keep the box up.**
    `bash scripts/vast/session.sh fetch --run <run>` copies the outputs to
-   `vast-outputs/<run>/` and checks the file count and size. Do this after
-   every run.
+   `vast-outputs/<run>/`, verifies per-file SHA-256 against the VM, and writes
+   `VERIFIED`. Do this after every run.
 5. **v2 test, Arm 1.** Same box, new run name. Set `ABACUS_6A_FULL=1`,
    `ABACUS_6A_PERIOD=test`, `ABACUS_6A_NETWORK=v2`, `ABACUS_6A_DEVICE=cuda`,
    `ABACUS_6A_WORKERS=4`, `ABACUS_6A_ARMS=arm1`, and point `ABACUS_6A_FREEZE`,

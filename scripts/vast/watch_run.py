@@ -2,22 +2,29 @@
 """Launch a headless run on the Vast VM and watch it unattended, from the operator's computer.
 
 Every poll re-resolves the VM's SSH address (Vast can change it mid-rental), reads the run's
-outputs on the VM, and checks the spend. When the run ends it copies the outputs back
-(`session.sh fetch`). A failure is classified and handled within fixed caps:
+outputs on the VM, syncs `outputs/<run>/` off-box via rsync + sha256sum (immutable files while
+live, full verification once `timing.json` exists), checks heartbeat staleness/grace, and checks
+Vast account credit against live instance burn (`< 3 h` and `< 1 h` alarms). When the run ends it
+copies the outputs back (`session.sh fetch`, retried with backoff). A failure is classified and
+handled within fixed caps:
 
-- infra (CUDA out of memory, a dead kernel, a stalled log, a stopped box): relaunch on the same
-  commit, halving ABACUS_6A_WORKERS after an out-of-memory error, restarting a stopped box first;
+- infra (CUDA out of memory, NVML/CUDA/MPS init loss, BrokenProcessPool, a dead kernel, a stalled
+  log, a stopped box): relaunch on the same commit, halving ABACUS_6A_WORKERS after an out-of-memory
+  error, restarting a stopped box first;
 - code (a traceback): a headless `claude -p` session fixes it test-first on an `autofix/` branch in
-  a new worktree and pushes that branch; the box is restaged at the new commit and the run relaunched
-  as `<run>-autofix<n>`. Such a run is provisional, never the registered run;
+  a new worktree and pushes that branch; a per-box config copy is written at mode 600, the box is
+  restaged with `session.sh up --provisional`, and the run is relaunched as `<run>-autofix<n>`.
+  Such a run is provisional, never the registered run;
 - otherwise, or once a cap or the spend ceiling is reached: halt, leaving the box up.
 
-Each event goes to a Markdown log and a macOS notification. The box is never stopped or destroyed.
+Each event goes to a Markdown log and timestamped stdout; alerts and alarms also go to macOS
+notifications and `hc send` when `--hc-target` is set. The box is never stopped or destroyed.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -37,10 +44,15 @@ from typing import Any
 
 VAST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = VAST_DIR.parents[1]
+if str(VAST_DIR) not in sys.path:
+    sys.path.insert(0, str(VAST_DIR))
+import manage as _vast_manage
+
 CONFIG = Path(os.environ.get("ABACUS_VAST_CONFIG", REPO_ROOT / "infra" / "vast" / "instance.json"))
 STATE_FILE = Path.home() / ".abacus" / "vast" / "vast-instance.json"
 OPERATOR = os.environ.get("ABACUS_VAST_OPERATOR", "abacus")
 ENV_KEY = re.compile(r"ABACUS_6A_[A-Z0-9_]+")
+EXTRA_ENV_KEYS = frozenset({"ABACUS_WORKER_GPUS", "ABACUS_MPS_PIPE_PREFIX"})
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}")  # serve_notebook allows 64; we add suffixes
 SAFE_BOX_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 FORWARDED_PREFIX = "ABACUS_6A_"
@@ -52,7 +64,7 @@ INFRA_PATTERNS = (
     "CUDA out of memory", "OutOfMemoryError", "CUDA error: out of memory",
     "DeadKernelError", "Kernel died", "kernel died", "Killed",
     "No space left on device", "unspecified launch failure", "NCCL error",
-    "Can't initialize NVML", "NVML",
+    "Can't initialize NVML",
     "CUDA driver initialization failed",
     "no CUDA-capable device",
     "CUDA unavailable", "CUDA is not available",
@@ -60,17 +72,56 @@ INFRA_PATTERNS = (
     "BrokenProcessPool",
     "cudaErrorDevicesUnavailable",
     "nvidia-cuda-mps",
+    "CUDA_ERROR_MPS",
+    "all CUDA-capable devices are busy",
 )
+# Exclude identifier-prefixed names like PYTORCH_NVML_BASED_CUDA_CHECK (same rule as walkforward.py).
+_NVML_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])NVML")
+MPS_PATTERNS = (
+    "nvidia-cuda-mps",
+    "CUDA_ERROR_MPS",
+    "all CUDA-capable devices are busy",
+)
+# Match standalone "MPS" so env var names like ABACUS_MPS_PIPE_PREFIX do not false-positive.
+_MPS_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])MPS(?![A-Za-z0-9_])")
 OOM_PATTERNS = INFRA_PATTERNS[:3]
 UNREACHABLE_LIMIT = 6  # consecutive polls without SSH while the box reports running
 CPU_PROGRESS_SECONDS = 60.0  # container CPU time that counts as progress while notebook.log is quiet
 HEARTBEAT_MAX_AGE_MINUTES = 10.0
 HEARTBEAT_GRACE_MINUTES = 20.0
+MPS_CHECK_DELAY_SECONDS = 300.0
 CREDIT_WARN_HOURS = 3.0
 CREDIT_CRIT_HOURS = 1.0
+HELPER_RETRY_BACKOFFS = (30.0, 60.0, 120.0)
 SYNC_EXCLUDES = (".*.tmp", "*.partial")
 LIVE_VERIFY_EXCLUDES = ("nvidia-smi.csv", "*.log", "heartbeat.json")
 _MANIFEST_LINE = re.compile(r"([0-9a-fA-F]{64}) [ \*](.+)")
+
+
+def ssh_opts() -> list[str]:
+    opts = list(SSH_OPTS)
+    key = os.environ.get("ABACUS_VAST_SSH_KEY", "").strip()
+    if key:
+        opts.extend(["-i", key])
+    return opts
+
+
+def default_outputs_root(environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    raw = env.get("ABACUS_VAST_OUTPUTS", "").strip()
+    return Path(raw) if raw else REPO_ROOT / "vast-outputs"
+
+
+def validate_workers_env(env: Mapping[str, str]) -> None:
+    if "ABACUS_6A_WORKERS" not in env:
+        return
+    raw = env["ABACUS_6A_WORKERS"]
+    try:
+        workers = int(raw)
+    except ValueError as error:
+        raise ValueError(f"ABACUS_6A_WORKERS must be a positive integer, got {raw!r}") from error
+    if workers < 1:
+        raise ValueError(f"ABACUS_6A_WORKERS must be a positive integer, got {raw!r}")
 
 
 def classify(timing: dict[str, Any], tail: str, *, stalled: bool = False) -> str:
@@ -87,9 +138,23 @@ def classify(timing: dict[str, Any], tail: str, *, stalled: bool = False) -> str
         return "success"
     if timing.get("timed_out"):
         return "halt"
-    if any(pattern in tail for pattern in INFRA_PATTERNS):
+    if (
+        any(pattern in tail for pattern in INFRA_PATTERNS)
+        or _NVML_TOKEN_RE.search(tail) is not None
+        or _MPS_TOKEN_RE.search(tail) is not None
+    ):
         return "infra"
     return "code"
+
+
+def mps_failure_cause(tail: str) -> str | None:
+    """Return the matched MPS failure signature in ``tail``, or None."""
+    for pattern in MPS_PATTERNS:
+        if pattern in tail:
+            return pattern
+    if _MPS_TOKEN_RE.search(tail) is not None:
+        return "MPS"
+    return None
 
 
 def is_oom(tail: str) -> bool:
@@ -147,14 +212,20 @@ def decide(category: str, used: Used, caps: Caps, budget: Budget, spend_usd: flo
     return "halt"
 
 
-def launch_script(run: str, env: dict[str, str], max_hours: float) -> str:
+def launch_script(run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> str:
     """The remote shell line that starts serve_notebook detached, so a dropped SSH session does not kill it."""
     settings = " ".join(f"{key}={shlex.quote(value)}" for key, value in sorted(env.items()))
+    mps_flag = " --mps" if mps else ""
     return (
         f'cd "$HOME/abacus-src" && {settings} nohup setsid python3 scripts/vast/serve_notebook.py '
-        f'--root "$HOME/abacus" --execute {shlex.quote(run)} --max-hours {max_hours} '
+        f'--root "$HOME/abacus" --execute {shlex.quote(run)} --max-hours {max_hours}{mps_flag} '
         f'> "$HOME/{run}.launch.log" 2>&1 < /dev/null &'
     )
+
+
+def mps_check_command(run: str) -> str:
+    container = f"abacus-run-{run}"
+    return f'cd "$HOME/abacus-src" && python3 scripts/vast/serve_notebook.py mps-check --container {shlex.quote(container)}'
 
 
 # Runs on the VM: one JSON line describing outputs/<run> and whether its processes are alive.
@@ -351,6 +422,7 @@ class Box:
         max_hourly_usd: str | None = None,
         max_total_usd: str | None = None,
         no_price_ceiling: bool = False,
+        config: Path | None = None,
     ) -> None:
         if box is not None and not SAFE_BOX_LABEL.fullmatch(box):
             raise ValueError("--box must contain 1-63 letters, digits, dots, underscores, or hyphens")
@@ -359,8 +431,17 @@ class Box:
         self.max_hourly_usd = max_hourly_usd
         self.max_total_usd = max_total_usd
         self.no_price_ceiling = no_price_ceiling
+        self.config = config
         self.host = ""
         self.port = ""
+
+    def _config(self) -> Path:
+        return self.config if self.config is not None else CONFIG
+
+    def _session_env(self) -> dict[str, str] | None:
+        if self.config is None:
+            return None
+        return {**os.environ, "ABACUS_VAST_CONFIG": str(self.config)}
 
     def _state_file(self) -> Path:
         return STATE_FILE.parent / f"{self.box}.json" if self.box else STATE_FILE
@@ -386,7 +467,7 @@ class Box:
 
     def status(self) -> dict[str, Any]:
         result = self._ok(
-            [sys.executable, str(VAST_DIR / "manage.py"), "status", "--config", str(CONFIG), *self._common_args()],
+            [sys.executable, str(VAST_DIR / "manage.py"), "status", "--config", str(self._config()), *self._common_args()],
             timeout=120,
         )
         try:
@@ -414,7 +495,7 @@ class Box:
         return True
 
     def ssh(self, remote: str, *, stdin: str | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-        command = ["ssh", *SSH_OPTS, "-p", self.port, f"{OPERATOR}@{self.host}", remote]
+        command = ["ssh", *ssh_opts(), "-p", self.port, f"{OPERATOR}@{self.host}", remote]
         return self._ok(command, input=stdin, timeout=timeout)
 
     def probe(self, run: str, heartbeat_file: str | None = None) -> Probe | None:
@@ -436,8 +517,11 @@ class Box:
     def sync(self, run: str, local_dir: Path, *, live: bool = False) -> SyncResult:
         if not self.resolve():
             return SyncResult(ok=False, files_checked=0, error="could not resolve SSH address")
-        local_dir.mkdir(parents=True, exist_ok=True)
-        ssh_cmd = " ".join(shlex.quote(arg) for arg in ["ssh", *SSH_OPTS, "-p", self.port])
+        try:
+            local_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            return SyncResult(ok=False, files_checked=0, error=str(error))
+        ssh_cmd = " ".join(shlex.quote(arg) for arg in ["ssh", *ssh_opts(), "-p", self.port])
         rsync_cmd = [os.environ.get("RSYNC_BIN", "rsync"), "-a"]
         for pattern in SYNC_EXCLUDES:
             rsync_cmd.extend(["--exclude", pattern])
@@ -475,25 +559,41 @@ class Box:
             return None
         return CreditStatus(credit_usd=credit, burn_per_hour_usd=burn)
 
-    def launch(self, run: str, env: dict[str, str], max_hours: float) -> bool:
-        return self.resolve() and self.ssh(launch_script(run, env, max_hours)).returncode == 0
+    def launch(self, run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> bool:
+        return self.resolve() and self.ssh(launch_script(run, env, max_hours, mps=mps)).returncode == 0
+
+    def mps_check(self, run: str) -> tuple[bool, str]:
+        if not self.resolve():
+            return False, "could not resolve SSH address"
+        result = self.ssh(mps_check_command(run), timeout=60)
+        detail = result.stdout.strip() or result.stderr.strip() or f"exit {result.returncode}"
+        return result.returncode == 0, detail
 
     def stop_container(self, run: str) -> None:
         self.ssh(f"docker stop --time 60 abacus-run-{shlex.quote(run)}", timeout=180)
 
     def fetch(self, run: str) -> bool:
+        kwargs: dict[str, Any] = {"timeout": 3600}
+        env = self._session_env()
+        if env is not None:
+            kwargs["env"] = env
         result = self._ok(
             ["bash", str(VAST_DIR / "session.sh"), "fetch", "--run", run, *self._common_args()],
-            timeout=3600,
+            **kwargs,
         )
         return result.returncode == 0
 
-    def restage(self) -> bool:
+    def restage(self, *, provisional: bool = False) -> bool:
         """Restart a stopped box if needed, stage source_sha, run setup and preflight (session.sh up)."""
-        result = self._ok(
-            ["bash", str(VAST_DIR / "session.sh"), "up", "--yes", "--budget-reviewed", *self._common_args()],
-            timeout=7200,
-        )
+        cmd = ["bash", str(VAST_DIR / "session.sh"), "up", "--yes", "--budget-reviewed"]
+        if provisional:
+            cmd.append("--provisional")
+        cmd.extend(self._common_args())
+        kwargs: dict[str, Any] = {"timeout": 7200}
+        env = self._session_env()
+        if env is not None:
+            kwargs["env"] = env
+        result = self._ok(cmd, **kwargs)
         return result.returncode == 0
 
 
@@ -565,31 +665,43 @@ def default_fixer(run: str, attempt: int, sha: str, outputs: Path, tail: str, mo
     return head
 
 
-def set_source_sha(sha: str, run: str) -> Path:
-    """Point the operator config at the fix commit; the original is kept beside it, per run."""
-    backup = CONFIG.with_name(f"{CONFIG.name}.pre-autofix-{run}")
-    shutil.copy2(CONFIG, backup)
-    value = json.loads(CONFIG.read_text(encoding="utf-8"))
+def set_source_sha(sha: str, run: str, *, box: str | None = None, config: Path | None = None) -> Path:
+    """Write a per-box (or per-run) config copy pointing at the fix commit with mode 600.
+
+    Leaves the shared config file untouched so concurrent boxes keep their own commit.
+    """
+    source = CONFIG if config is None else config
+    label = box or run
+    target = source.with_name(f"{source.stem}.{label}{source.suffix}")
+    value = json.loads(source.read_text(encoding="utf-8"))
     value["source_sha"] = sha
-    partial = CONFIG.with_name(CONFIG.name + ".partial")
-    partial.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    os.replace(partial, CONFIG)
-    return backup
+    partial = target.with_name(f".{target.name}.{os.getpid()}.partial")
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(value, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    os.chmod(partial, 0o600)
+    os.replace(partial, target)
+    return target
 
 
 def parse_cap_value(raw: str, *, flag_name: str, no_price_ceiling: bool) -> float | None:
-    cleaned = raw.strip()
-    if cleaned.lower() == "none":
-        if not no_price_ceiling:
-            raise ValueError(f"{flag_name} 'none' is only accepted together with --no-price-ceiling")
-        return None
     try:
-        parsed = float(cleaned)
-    except ValueError as error:
-        raise ValueError(f"{flag_name} must be a positive finite number or 'none'") from error
-    if not math.isfinite(parsed) or parsed <= 0:
-        raise ValueError(f"{flag_name} must be a positive finite number or 'none'")
-    return parsed
+        return _vast_manage._parse_cap_value(raw, flag_name=flag_name, no_price_ceiling=no_price_ceiling)
+    except _vast_manage.PlanError as error:
+        raise ValueError(str(error)) from error
+
+
+def configured_max_runtime_hours() -> float | None:
+    try:
+        return float(json.loads(CONFIG.read_text(encoding="utf-8"))["rental"]["max_runtime_hours"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def configured_total_cap(
@@ -616,10 +728,8 @@ def configured_total_cap(
 def notify(message: str) -> None:
     if shutil.which("osascript"):
         script = f"display notification {json.dumps(message)} with title \"Abacus run\""
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(["osascript", "-e", script], check=False, capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
 
 
 def send_hc_alert(
@@ -655,11 +765,15 @@ class Watcher:
     hc_target: str | None = None
     hc_sender: Callable[[str, str], Any] = send_hc_alert
     sync_dir: Path | None = None
-    outputs_dir: Path = REPO_ROOT / "vast-outputs"
+    outputs_dir: Path = field(default_factory=default_outputs_root)
     fix_model: str = "sonnet"
     fixer: Callable[..., str | None] = default_fixer
-    set_sha: Callable[[str, str], Path] = set_source_sha
+    set_sha: Callable[..., Path] = set_source_sha
     total_cap_usd: float | None = None
+    mps: bool = False
+    mps_fallback: bool = True
+    mps_check_delay_seconds: float = MPS_CHECK_DELAY_SECONDS
+    retry_backoffs: tuple[float, ...] = HELPER_RETRY_BACKOFFS
     notifier: Callable[[str], None] = notify
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
@@ -668,6 +782,11 @@ class Watcher:
     provisional: bool = False
     note: str = ""  # appended to the final alert, e.g. that the config now points at a fix
     _credit_alert_tier: int = field(default=0, init=False)
+    _sync_alarmed: bool = field(default=False, init=False)
+    _last_sync_ok: bool = field(default=True, init=False)
+
+    def __post_init__(self) -> None:
+        validate_workers_env(self.env)
 
     def _record(self, message: str) -> str:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
@@ -699,21 +818,17 @@ class Watcher:
         self.event(f"ALARM: {message}", alert=True)
 
     def _probe(self) -> Probe | None:
-        if self.heartbeat_file is not None:
-            hb = self.heartbeat_file.replace("{run}", self.attempt)
-            return self.box.probe(self.attempt, hb)
-        return self.box.probe(self.attempt)
+        hb = self.heartbeat_file.replace("{run}", self.attempt) if self.heartbeat_file is not None else None
+        return self.box.probe(self.attempt, hb)
 
-    def _sync_poll(self, *, live: bool) -> None:
+    def _sync_poll(self, *, live: bool) -> bool:
         if self.sync_dir is None:
-            return
-        sync_fn = getattr(self.box, "sync", None)
-        if sync_fn is None:
-            return
-        result: SyncResult = sync_fn(self.attempt, self.sync_dir / self.attempt, live=live)
+            return True
+        result: SyncResult = self.box.sync(self.attempt, self.sync_dir / self.attempt, live=live)
         if result.ok:
+            self._sync_alarmed = False
             self.event(f"sync `{self.attempt}` OK ({result.files_checked} files verified)")
-            return
+            return True
         parts: list[str] = []
         if result.error:
             parts.append(result.error)
@@ -722,13 +837,15 @@ class Watcher:
         if result.mismatched:
             parts.append(f"mismatched={','.join(result.mismatched[:5])}")
         detail = "; ".join(parts) or "verification failed"
-        self.alarm(f"sync `{self.attempt}` MISMATCH ({detail})")
+        if not live or not self._sync_alarmed:
+            self._sync_alarmed = True
+            self.alarm(f"sync `{self.attempt}` MISMATCH ({detail})")
+        else:
+            self.event(f"sync `{self.attempt}` MISMATCH ({detail})")
+        return False
 
     def _check_credit(self) -> None:
-        credit_fn = getattr(self.box, "credit_status", None)
-        if credit_fn is None:
-            return
-        status: CreditStatus | None = credit_fn()
+        status: CreditStatus | None = self.box.credit_status()
         if status is None or status.hours_left is None:
             return
         hours = status.hours_left
@@ -752,12 +869,27 @@ class Watcher:
 
     def spend(self) -> tuple[str | None, float | None, float | None]:
         status = self.box.status()
+        for delay in self.retry_backoffs:
+            if status:
+                break
+            self.sleep(delay)
+            status = self.box.status()
         return status.get("actual_status"), status.get("spend_usd"), status.get("hourly_usd")
+
+    def _fetch_attempt(self) -> bool:
+        if self.box.fetch(self.attempt):
+            return True
+        for delay in self.retry_backoffs:
+            self.sleep(delay)
+            if self.box.fetch(self.attempt):
+                return True
+        return False
 
     def start(self, run: str) -> bool:
         self.attempt = run
-        if self.box.launch(run, self.env, self.max_hours):
-            self.event(f"launched `{run}` with {self.env or 'no ABACUS_6A_ settings'}")
+        if self.box.launch(run, self.env, self.max_hours, mps=self.mps):
+            mps_tag = " (mps)" if self.mps else ""
+            self.event(f"launched `{run}`{mps_tag} with {self.env or 'no ABACUS_6A_ settings'}")
             return True
         self.event(f"could not launch `{run}`", alert=True)
         return False
@@ -772,6 +904,8 @@ class Watcher:
         last_size, last_cpu, last_change, stalled, misses = -1, -1.0, started, False, 0
         heartbeat_alarmed = False
         heartbeat_missing_alarmed = False
+        mps_checked = False
+        self._last_sync_ok = True
         while True:
             self.sleep(self.interval)
             self._check_credit()
@@ -784,11 +918,18 @@ class Watcher:
                     return actual or "unknown"
                 continue
             misses = 0
-            self._sync_poll(live=(probe.timing is None and probe.alive))
+            self._last_sync_ok = self._sync_poll(live=(probe.timing is None and probe.alive))
             if probe.timing is not None:
                 return probe.timing, probe.tail, stalled
             if not probe.alive:  # the launcher died, or the stop finished, without writing timing.json
                 return {"exit_code": None}, probe.tail, True
+            if self.mps and not mps_checked and self.clock() - started >= self.mps_check_delay_seconds:
+                mps_checked = True
+                ok, detail = self.box.mps_check(self.attempt)
+                if ok:
+                    self.event(f"`{self.attempt}` mps-check OK: {detail}")
+                else:
+                    self.alarm(f"`{self.attempt}` mps-check FAILED (not every GPU has MPS): {detail}")
             if probe.heartbeat_age_seconds is None:
                 heartbeat_alarmed = False
                 if not heartbeat_missing_alarmed and self.clock() - started > self.heartbeat_grace_minutes * 60:
@@ -842,11 +983,27 @@ class Watcher:
             self.event(f"spend or hourly rate unknown (box {actual}); not launching", alert=True)
             return "halt"
         budget = Budget.start(spend, hourly, self.max_hours, self.extra_usd, self.total_cap_usd)
+        if not budget.allows_another(spend):
+            if self.total_cap_usd is not None and hourly > 0:
+                allowed_hours = (self.total_cap_usd - spend) / hourly
+                self.event(
+                    f"--max-hours {self.max_hours:g} exceeds remaining cap ({allowed_hours:.2f} h left at "
+                    f"${hourly:.2f}/h under ${self.total_cap_usd:.2f} cap); not launching",
+                    alert=True,
+                )
+            else:
+                self.event(
+                    f"spend ${spend:.2f} plus worst-case ${budget.attempt_worst_usd:.2f} exceeds "
+                    f"ceiling ${budget.ceiling_usd:.2f}; not launching",
+                    alert=True,
+                )
+            return "halt"
         self.event(f"watching `{self.run}`: box {actual}, spend ${spend:.2f}, ceiling ${budget.ceiling_usd:.2f}")
         if not self.start(self.run):
             return "halt"
         while True:
             finished = self.wait()
+            fetched = True
             if isinstance(finished, str):
                 if finished == "running":  # running but unreachable: restaging would start a second run beside it
                     self.event(f"`{self.attempt}` unreachable on a running box; halted, box left up{self.note}", alert=True)
@@ -855,15 +1012,26 @@ class Watcher:
             else:
                 timing, tail, stalled = finished
                 category, restart = classify(timing, tail, stalled=stalled), False
-                copied = "outputs copied back" if self.box.fetch(self.attempt) else "outputs NOT copied back"
+                fetched = self._fetch_attempt()
+                copied = "outputs copied back" if fetched else "outputs NOT copied back"
                 self.event(
                     f"`{self.attempt}` ended: {category}, exit {timing.get('exit_code')}, {copied}",
                     alert=(category == "infra"),
                 )
             _, spend, _ = self.spend()
+            mps_cause = mps_failure_cause(tail) if (category == "infra" and self.mps and self.mps_fallback) else None
+            can_mps_fallback = mps_cause is not None and budget.allows_another(spend)
             action = decide(category, self.used, self.caps, budget, spend)
+            if action == "halt" and can_mps_fallback:
+                action = "relaunch"
             if action == "finish":
                 label = " (PROVISIONAL: includes an unreviewed autofix)" if self.provisional else ""
+                if not fetched:
+                    self.alarm(f"`{self.attempt}` succeeded{label}; {copied}; box left up{self.note}")
+                    return "halt"
+                if not self._last_sync_ok:
+                    self.alarm(f"`{self.attempt}` succeeded{label}, but final off-box sync failed; box left up{self.note}")
+                    return "halt"
                 self.event(f"`{self.attempt}` succeeded{label}; {copied}; box left up{self.note}", alert=True)
                 return "success"
             if action == "halt":
@@ -872,7 +1040,11 @@ class Watcher:
                 return "halt"
             if action == "relaunch":
                 self.used.infra += 1
-                if restart and not self.box.restage():
+                if can_mps_fallback:
+                    self.mps = False
+                    self.env = {key: value for key, value in self.env.items() if key != "ABACUS_MPS_PIPE_PREFIX"}
+                    self.alarm(f"MPS disabled after {mps_cause}; relaunching without MPS")
+                if restart and not self.box.restage(provisional=self.provisional):
                     self.event(f"restarting and restaging the box failed{self.note}", alert=True)
                     return "halt"
                 if restart and not self.affordable(budget):
@@ -884,17 +1056,22 @@ class Watcher:
                 continue
             self.used.fixes += 1
             self.event(f"`{self.attempt}` failed in code; starting autofix {self.used.fixes}", alert=True)
-            sha = json.loads(CONFIG.read_text(encoding="utf-8"))["source_sha"] if CONFIG.exists() else ""
+            active_config = self.box.config if self.box.config is not None else CONFIG
+            sha = json.loads(active_config.read_text(encoding="utf-8"))["source_sha"] if active_config.exists() else ""
             fix = self.fixer(self.run, self.used.fixes, sha, self.outputs_dir / self.attempt, tail, self.fix_model)
             if fix is None:
                 self.event("autofix produced no pushed fix; see the DIAGNOSIS and claude logs", alert=True)
                 return "halt"
-            backup = self.set_sha(fix, self.attempt)
+            if self.set_sha is set_source_sha:
+                fix_config = set_source_sha(fix, self.attempt, box=self.box.box, config=active_config)
+            else:
+                fix_config = self.set_sha(fix, self.attempt)
+            self.box.config = fix_config
             self.provisional = True
-            self.note = f"; instance.json now points at fix {fix[:7]} (original in {backup.name})"
+            self.note = f"; {fix_config.name} (from instance.json) now points at fix {fix[:7]}"
             if not self.affordable(budget):
                 return "halt"
-            if not self.box.restage():
+            if not self.box.restage(provisional=True):
                 self.event(f"restaging fix {fix[:7]} failed{self.note}", alert=True)
                 return "halt"
             if not self.affordable(budget):
@@ -908,8 +1085,10 @@ def parse_env(pairs: list[str]) -> dict[str, str]:
     env: dict[str, str] = {}
     for pair in pairs:
         key, sep, value = pair.partition("=")
-        if not sep or not ENV_KEY.fullmatch(key):
-            raise argparse.ArgumentTypeError(f"--env takes {FORWARDED_PREFIX}NAME=VALUE, not {pair!r}")
+        if not sep or not (ENV_KEY.fullmatch(key) or key in EXTRA_ENV_KEYS):
+            raise argparse.ArgumentTypeError(
+                f"--env takes {FORWARDED_PREFIX}NAME=VALUE or ABACUS_WORKER_GPUS/ABACUS_MPS_PIPE_PREFIX, not {pair!r}"
+            )
         env[key] = value
     return env
 
@@ -946,6 +1125,11 @@ def main(argv: list[str] | None = None) -> int:
         help="local directory for per-poll off-box rsync backups (default vast-outputs/sync[/<box>])",
     )
     parser.add_argument("--no-sync", action="store_true", help="disable per-poll off-box rsync")
+    parser.add_argument("--mps", action="store_true", default=False, help="pass --mps to serve_notebook --execute on every launch")
+    parser.add_argument(
+        "--no-mps-fallback", action="store_true", default=False,
+        help="do not disable MPS and relaunch after an MPS infra failure",
+    )
     parser.add_argument("--fix-model", default="sonnet")
     parser.add_argument("--log", type=Path, help="Markdown event log (default vast-outputs[/<box>]/<run>.watch.md)")
     args = parser.parse_args(argv)
@@ -963,15 +1147,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--heartbeat-grace-minutes must be positive")
     eff_hourly = args.max_hourly_usd if args.max_hourly_usd is not None else (os.environ.get(ENV_MAX_HOURLY_USD, "").strip() or None)
     eff_total = args.max_total_usd if args.max_total_usd is not None else (os.environ.get(ENV_MAX_TOTAL_USD, "").strip() or None)
+    caps_raised = eff_hourly is not None or eff_total is not None or args.no_price_ceiling
+    max_runtime = None if caps_raised else configured_max_runtime_hours()
+    if max_runtime is not None and args.max_hours > max_runtime:
+        parser.error(f"--max-hours ({args.max_hours:g}) exceeds configured max_runtime_hours ({max_runtime:g})")
     try:
         env = parse_env(args.env)
-        if eff_hourly is not None:
-            parse_cap_value(eff_hourly, flag_name="--max-hourly-usd", no_price_ceiling=args.no_price_ceiling)
+        validate_workers_env(env)
         total_cap = configured_total_cap(max_total_usd=eff_total, no_price_ceiling=args.no_price_ceiling)
     except (argparse.ArgumentTypeError, ValueError) as error:
         parser.error(str(error))
-    outputs_dir = REPO_ROOT / "vast-outputs" / args.box if args.box else REPO_ROOT / "vast-outputs"
-    default_sync_dir = REPO_ROOT / "vast-outputs" / "sync" / args.box if args.box else REPO_ROOT / "vast-outputs" / "sync"
+    outputs_root = default_outputs_root()
+    outputs_dir = outputs_root / args.box if args.box else outputs_root
+    default_sync_dir = outputs_root / "sync" / args.box if args.box else outputs_root / "sync"
     watcher = Watcher(
         run=args.run, env=env, max_hours=args.max_hours,
         box=Box(
@@ -988,6 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_grace_minutes=args.heartbeat_grace_minutes,
         hc_target=args.hc_target, sync_dir=None if args.no_sync else (args.sync_dir or default_sync_dir),
         fix_model=args.fix_model, total_cap_usd=total_cap,
+        mps=args.mps, mps_fallback=not args.no_mps_fallback,
     )
     return 0 if watcher.watch() == "success" else 1
 

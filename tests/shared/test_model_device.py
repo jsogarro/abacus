@@ -18,15 +18,18 @@ from pathlib import Path
 from unittest import mock
 
 import torch
-
 from abacus_core.model import device as device_path
 from abacus_core.model import walkforward
 from abacus_core.model.artefacts import prereg_digest, read_fit, write_fit
 from abacus_core.model.walkforward import (
-    FitResult, cuda_determinism, cuda_preflight, device_timing, fit_one, map_forked, run_matrix,
+    cuda_determinism,
+    cuda_preflight,
+    device_timing,
+    fit_one,
+    map_forked,
+    run_matrix,
 )
-from test_model_walkforward import bits, inputs, spec
-from test_model_walkforward import setUpModule, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
+from test_model_walkforward import bits, inputs, setUpModule, spec, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
 
 READY = {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}
 
@@ -236,17 +239,7 @@ class SpawnedWorkerTests(unittest.TestCase):
         self.assertEqual(walkforward._worker_settings(), settings)
 
 
-_POOL_SCRIPT = """
-import json, multiprocessing, os, sys, time, torch
-sys.path[:0] = json.loads(sys.argv[1])
-import _spawn_probe as probe
-from abacus_core.model import walkforward
-"""
-
-
-def run_pool_script(body: str, *, env: dict[str, str] | None = None, timeout: float = 240) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, "-c", _POOL_SCRIPT + body, json.dumps(sys.path)], capture_output=True, text=True,
-                          check=False, timeout=timeout, env={**os.environ, **(env or {})})
+from _spawn_probe import run_pool_script
 
 
 def alive(pid: int) -> bool:
@@ -363,6 +356,7 @@ except RuntimeError as error:
 
     def test_a_killed_worker_names_the_group_the_parent_was_waiting_for(self):     # L5
         done = run_pool_script("""
+walkforward._probe_cuda_spawned = lambda *a, **kw: False
 try:
     list(walkforward._map_spawned(probe.die, [7, 8], 2, describe=lambda item: f"group {item}"))
 except RuntimeError as error:
@@ -373,6 +367,7 @@ except RuntimeError as error:
 
     def test_a_worker_that_dies_while_the_parent_builds_the_next_inputs_is_named(self):   # final review: submit raised bare
         done = run_pool_script("""
+walkforward._probe_cuda_spawned = lambda *a, **kw: False
 def lazy():
     yield 7
     yield 8
@@ -797,9 +792,9 @@ class OneDevicePathTests(unittest.TestCase):
 
     def test_runner_passes_device(self):
         from abacus_core.model.fold_fit import fit_one_fold
-        from abacus_core.tuning.providers import SyntheticProvider
         from abacus_core.tuning import runner as runner_module
         from abacus_core.tuning.protocol import Cell
+        from abacus_core.tuning.providers import SyntheticProvider
         data, kwargs = self.fold_args()
         done = fit_one_fold(data, **kwargs)
         for expected, extra in (("cpu", {}), ("cuda", {"device": "cuda"})):

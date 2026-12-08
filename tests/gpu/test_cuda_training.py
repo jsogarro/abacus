@@ -13,28 +13,28 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared"))
 
-from abacus_core.model.fold_fit import V2_EPOCH_CHECKPOINTS, HeadSpec, NeuralSpec, fit_one_fold  # noqa: E402
-from abacus_core.model.walkforward import cuda_determinism  # noqa: E402
-from abacus_core.tuning.providers import SyntheticProvider  # noqa: E402
-from test_model_training import _float_bits, _reference_fit_fixed_epochs  # noqa: E402
+from abacus_core.model.fold_fit import V2_EPOCH_CHECKPOINTS, HeadSpec, NeuralSpec, fit_one_fold
+from abacus_core.model.walkforward import cuda_determinism
+from abacus_core.tuning.providers import SyntheticProvider
+from test_model_training import _float_bits, _reference_fit_fixed_epochs
 
 CUDA = torch.cuda.is_available()
+_STACK = contextlib.ExitStack()
 
 
 def setUpModule():
-    global _previous, _stack
-    _previous = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_threads = torch.get_num_threads()
+    _STACK.callback(torch.set_num_threads, prev_threads)
+    _STACK.callback(torch.use_deterministic_algorithms, prev_det)
     torch.use_deterministic_algorithms(True)
     torch.set_num_threads(1)
-    _stack = contextlib.ExitStack()
     if CUDA:
-        _stack.enter_context(cuda_determinism("cuda"))
+        _STACK.enter_context(cuda_determinism("cuda"))
 
 
 def tearDownModule():
-    _stack.close()
-    torch.use_deterministic_algorithms(_previous[0])
-    torch.set_num_threads(_previous[1])
+    _STACK.close()
 
 
 @unittest.skipUnless(CUDA, "needs a CUDA device")
@@ -47,10 +47,10 @@ class CudaSingleSyncTrainingTests(unittest.TestCase):
                     0.003, 16, dropout, 200,
                     network="v2", lags=3, weight_decay=0.1, rgat_layers=2,
                 )
-                kwargs = dict(
-                    head=HeadSpec(3, 12), neural=neural, lam=0.2, seed=0,
-                    checkpoints=V2_EPOCH_CHECKPOINTS, device="cuda",
-                )
+                kwargs = {
+                    "head": HeadSpec(3, 12), "neural": neural, "lam": 0.2, "seed": 0,
+                    "checkpoints": V2_EPOCH_CHECKPOINTS, "device": "cuda",
+                }
                 actual = fit_one_fold(data, **kwargs)
                 with mock.patch("abacus_core.model.fold_fit.fit_fixed_epochs", _reference_fit_fixed_epochs):
                     expected = fit_one_fold(data, **kwargs)

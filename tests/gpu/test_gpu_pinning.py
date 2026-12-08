@@ -130,7 +130,7 @@ class GpuPinningTests(unittest.TestCase):
 
         count = torch.cuda.device_count()
         for gpu_index in range(count):
-            expected_uuid = str(getattr(torch.cuda.get_device_properties(gpu_index), "uuid"))
+            expected_uuid = str(torch.cuda.get_device_properties(gpu_index).uuid)
             expected_name = torch.cuda.get_device_name(gpu_index)
             with self.subTest(gpu=gpu_index):
                 pinned = _run_gpu_script(

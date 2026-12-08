@@ -749,6 +749,22 @@ def _worker_gpu_ids() -> tuple[str, ...] | None:
     return tuple(ids)
 
 
+def _check_worker_gpus_against_visible(gpu_ids: tuple[str, ...] | None) -> None:
+    if gpu_ids is None:
+        return
+    raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw_visible is None:
+        return
+    visible = {part.strip() for part in raw_visible.split(",") if part.strip()}
+    outside = tuple(gpu_id for gpu_id in gpu_ids if gpu_id not in visible)
+    if outside:
+        raw_worker_gpus = os.environ.get(_WORKER_GPUS_ENV, "")
+        raise ValueError(
+            f"{_WORKER_GPUS_ENV}={raw_worker_gpus!r} includes GPU id(s) {outside} "
+            f"outside inherited CUDA_VISIBLE_DEVICES={raw_visible!r}"
+        )
+
+
 def _mps_pipe_prefix(*, has_worker_gpus: bool) -> str | None:
     raw = os.environ.get(_MPS_PIPE_PREFIX_ENV)
     if raw is None or not raw.strip():
@@ -818,7 +834,7 @@ def _start_spawned_worker(
             _pin_worker_gpu(gpu_id, mps_pipe_prefix)
         _init_spawned_worker(settings)
         if gpu_id is not None and torch.cuda.is_available():
-            uuid = str(getattr(torch.cuda.get_device_properties(0), "uuid"))
+            uuid = str(torch.cuda.get_device_properties(0).uuid)
             print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)
         if shared_payload is not None:
             _worker_shared = pickle.loads(shared_payload)
@@ -881,15 +897,13 @@ def _run_cuda_probe_child(gpu_id: str | None, mps_pipe_prefix: str | None) -> No
     os._exit(0 if ok else 1)
 
 
-def _probe_cuda_spawned(
-    gpu_ids: tuple[str, ...] | None = None,
-    mps_pipe_prefix: str | None = None,
+def _probe_one_cuda_gpu(
+    gpu_id: str | None,
+    mps_pipe_prefix: str | None,
     *,
     timeout: float = _CUDA_PROBE_TIMEOUT_SECONDS,
 ) -> bool:
-    """Run one CUDA kernel in a fresh spawned process so the parent never initialises CUDA."""
     context = multiprocessing.get_context("spawn")
-    gpu_id = gpu_ids[0] if gpu_ids else None
     proc = context.Process(target=_run_cuda_probe_child, args=(gpu_id, mps_pipe_prefix))
     proc.start()
     proc.join(timeout=timeout)
@@ -901,6 +915,17 @@ def _probe_cuda_spawned(
             proc.join(timeout=5.0)
         return False
     return proc.exitcode == 0
+
+
+def _probe_cuda_spawned(
+    gpu_ids: tuple[str, ...] | None = None,
+    mps_pipe_prefix: str | None = None,
+    *,
+    timeout: float = _CUDA_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Run one CUDA kernel per target GPU in fresh spawned processes so the parent never initialises CUDA."""
+    targets: tuple[str | None, ...] = tuple(dict.fromkeys(gpu_ids)) if gpu_ids else (None,)
+    return all(_probe_one_cuda_gpu(gpu_id, mps_pipe_prefix, timeout=timeout) for gpu_id in targets)
 
 
 def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
@@ -927,6 +952,7 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
         raise RuntimeError("spawned workers would re-run __main__ (a script run as `python file.py`); "
                            "run it from a notebook kernel, `python -c` or `python -m pkg` instead")
     gpu_ids = _worker_gpu_ids()
+    _check_worker_gpus_against_visible(gpu_ids)
     mps_pipe_prefix = _mps_pipe_prefix(has_worker_gpus=gpu_ids is not None)
     context = multiprocessing.get_context("spawn")
     settings = _worker_settings()
@@ -965,7 +991,13 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
             gpu_queue.close()
             gpu_queue = None
 
-    def try_rebuild(label: str, error: BaseException, extra: tuple[_T, bytes] | None = None) -> bool:
+    def try_rebuild(
+        label: str,
+        error: BaseException,
+        extra: tuple[_T, bytes] | None = None,
+        *,
+        phase: str = "waiting for",
+    ) -> bool:
         nonlocal pool, gpu_queue, rebuilt
         if rebuilt:
             return False
@@ -974,7 +1006,7 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
             return False
         rebuilt = True
         print(
-            f"rebuilding spawn pool once while waiting for {label}: {_error_summary(error)}",
+            f"rebuilding spawn pool once while {phase} {label}: {_error_summary(error)}",
             file=sys.stderr,
             flush=True,
         )
@@ -1030,7 +1062,7 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
                     if pending and describe is not None
                     else (describe(item) if describe is not None else "the next item")
                 )
-                if not try_rebuild(label, error, extra=(item, raw)):
+                if not try_rebuild(label, error, extra=(item, raw), phase="submitting"):
                     raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
                                        f"the oldest group in flight is {oldest}") from error
             else:

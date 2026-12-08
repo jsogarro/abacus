@@ -908,7 +908,7 @@ def run_v21_validation(
                 record_store=store,
             )
         )
-        collected = [result for result in dispatched]
+        collected = list(dispatched)
         records = tuple(_sorted_records(collected))  # type: ignore[arg-type]
         floor_cross[(horizon, case)] = records
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}

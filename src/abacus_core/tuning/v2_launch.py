@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing
@@ -60,7 +61,9 @@ from .v2_registry import (
     build_v2_registry,
     decode_pass1_id,
     decode_pass2_id,
+    pass1_base_id,
     pass1_lock,
+    pass2_id,
     profile_from_pass2,
     v2_registry_digest,
     v2_search_plan,
@@ -73,6 +76,8 @@ __all__ = (
     "V2HorizonLock",
     "V2Selection",
     "authorize_v2_test",
+    "sentinel_jobs",
+    "run_v2_sentinel",
     "run_v2_validation",
     "run_v2_test",
     "report_pass1_budget",
@@ -793,6 +798,159 @@ def _run_v2_search(
         winners=winners,
         development_run=allow_unregistered_device,
     )
+
+
+def sentinel_jobs(
+    provider: DataProvider,
+    *,
+    device: str = "cuda",
+    horizon: int = 1,
+    fold_id: int | None = None,
+    seeds: Sequence[int] = (0, 1),
+    epochs: int = 20,
+    head: HeadSpec | None = None,
+) -> tuple[tuple[object, ...], ...]:
+    """Fixed, deterministic v2 dev subset for D-111 MPS byte-identity verification.
+
+    Covers both depths (1, 2), both supervision cases (``cpi_only``, ``forecast_all``),
+    both dropouts (0.0, 0.1), both job kinds (``checkpoints``, ``fit``), and one
+    floor-cross fit (``df_floor=15`` vs baseline ``30``). With default ``seeds=(0, 1)``
+    this yields 9 jobs so an 8-GPU box exercises every GPU.
+    """
+    from ..model.device import check_device
+
+    check_device(device)
+    fold_ids = tuple(provider.fold_ids(horizon))
+    if not fold_ids:
+        raise ContractViolation(f"sentinel_jobs requires at least one fold at horizon {horizon}")
+    chosen_fold = fold_ids[0] if fold_id is None else fold_id
+    if chosen_fold not in fold_ids:
+        raise ContractViolation(f"sentinel fold {chosen_fold} is not available at horizon {horizon}")
+    seed_tuple = tuple(seeds)
+    if not seed_tuple or any(type(s) is not int or s < 0 for s in seed_tuple):
+        raise ContractViolation("sentinel_jobs requires non-empty non-negative integer seeds")
+    resolved_head = HeadSpec(3, 12) if head is None else head
+    cpi_cell = _cpi_cell(horizon)
+    all_cell = Cell(horizon=horizon, supervision="forecast_all")
+
+    d1_p1_base = pass1_base_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1)
+    d1_p1_neural = _pass1_neural(layers=1, learning_rate=0.003, weight_decay=0.1, epochs=epochs)
+    d1_drop01_id = pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.1, lam=0.0, df_floor=30)
+    d1_drop01_neural = NeuralSpec(
+        0.003, 8, 0.1, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=1,
+    )
+    d2_drop00_id = pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.0, lam=0.2, df_floor=30)
+    d2_drop00_neural = NeuralSpec(
+        0.003, 8, 0.0, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2,
+    )
+    d2_drop01_id = pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.1, lam=0.2, df_floor=30)
+    d2_drop01_neural = NeuralSpec(
+        0.003, 8, 0.1, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2,
+    )
+    floor_cross_id = pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=0.0, df_floor=15)
+    floor_cross_neural = NeuralSpec(
+        0.003, 8, 0.0, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=1,
+    )
+
+    jobs: list[tuple[object, ...]] = []
+    for seed in seed_tuple:
+        jobs.append((
+            "checkpoints", provider, device, cpi_cell, d1_p1_base, seed, chosen_fold,
+            resolved_head, d1_p1_neural, 0.0, 30, (epochs,),
+        ))
+    for seed in seed_tuple:
+        jobs.append((
+            "fit", provider, device, cpi_cell, d1_drop01_id, seed, chosen_fold,
+            resolved_head, d1_drop01_neural, 0.0, 30,
+        ))
+    for seed in seed_tuple:
+        jobs.append((
+            "fit", provider, device, all_cell, d2_drop00_id, seed, chosen_fold,
+            resolved_head, d2_drop00_neural, 0.2, 30,
+        ))
+    for seed in seed_tuple:
+        jobs.append((
+            "fit", provider, device, all_cell, d2_drop01_id, seed, chosen_fold,
+            resolved_head, d2_drop01_neural, 0.2, 30,
+        ))
+    jobs.append((
+        "fit", provider, device, cpi_cell, floor_cross_id, seed_tuple[0], chosen_fold,
+        resolved_head, floor_cross_neural, 0.0, 15,
+    ))
+    return tuple(jobs)
+
+
+def run_v2_sentinel(
+    *,
+    bundle: object | None = None,
+    run_root: str | Path | None = None,
+    validation_options: Mapping[str, object] | None = None,
+    workers: int | None = None,
+    device: str | None = None,
+) -> Path:
+    """Run only :func:`sentinel_jobs` and write durable records to ``<run_root>/sentinel-records``.
+
+    Used by the notebook's ``t6a-v2-run`` cell when ``ABACUS_6A_SENTINEL=1`` so the
+    unattended execution path can prove D-111 MPS byte-identity without running the full matrix.
+    """
+    from ..model.device import check_device
+    from .bundle import LoadedBundle, load_bundle
+
+    opts = validation_options or {}
+    loaded = bundle if bundle is not None else opts.get("bundle")
+    if loaded is None:
+        env_bundle = os.environ.get("ABACUS_6A_SENTINEL_BUNDLE")
+        if env_bundle:
+            loaded = load_bundle(env_bundle)
+    if not isinstance(loaded, LoadedBundle):
+        raise ContractViolation(
+            "ABACUS_6A_SENTINEL=1 requires a LoadedBundle via ABACUS_6A_BUNDLE, "
+            "ABACUS_6A_SENTINEL_BUNDLE, or v2_validation_options['bundle']"
+        )
+
+    out_root_raw: object = run_root
+    if out_root_raw is None:
+        env_root = os.environ.get("ABACUS_6A_ROOT")
+        if env_root:
+            out_root_raw = env_root
+        elif opts.get("selection_path") is not None:
+            out_root_raw = Path(str(opts["selection_path"])).parent
+    if out_root_raw is None:
+        raise ContractViolation(
+            "ABACUS_6A_SENTINEL=1 requires a run output directory via ABACUS_6A_ROOT "
+            "or v2_validation_options['selection_path']"
+        )
+    record_dir = Path(str(out_root_raw)) / "sentinel-records"
+
+    if device is not None:
+        resolved_device = device
+    elif "device" in opts:
+        resolved_device = str(opts["device"])
+    else:
+        resolved_device = os.environ.get("ABACUS_6A_DEVICE", "cuda")
+    check_device(resolved_device)
+
+    if workers is not None:
+        resolved_workers = workers
+    elif "workers" in opts and isinstance(opts["workers"], int):
+        resolved_workers = opts["workers"]
+    elif os.environ.get("ABACUS_6A_WORKERS"):
+        resolved_workers = int(os.environ["ABACUS_6A_WORKERS"])
+    else:
+        resolved_workers = V2_DEFAULT_WORKERS
+    _workers(resolved_workers)
+
+    provider = canonical_provider(loaded.inputs)
+    jobs = sentinel_jobs(provider, device=resolved_device)
+    store = JobRecordStore(
+        record_dir,
+        bundle_digest=loaded.manifest.content_digest,
+        code_digest=loaded.manifest.code_digest,
+        device_class=device_class_string(resolved_device),
+    )
+    _dispatch(jobs, workers=resolved_workers, progress="v2.1 sentinel", record_store=store)
+    print(f"v2.1 sentinel: {len(jobs)} jobs recorded in {record_dir}", flush=True)
+    return record_dir
 
 
 def run_v2_validation(

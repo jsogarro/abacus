@@ -1261,8 +1261,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                     "fold_id": fid, "h": h, "origin": pd.Timestamp(origin).normalize(),
                     "target_value": target_val, "forecast": target_val + 0.1, "scored": True,
                 })
-            for fid in trim.fold_ids:
-                val_scales.append({"fold_id": fid, "h": h, "scale": 1.0})
+            val_scales.extend({"fold_id": fid, "h": h, "scale": 1.0} for fid in trim.fold_ids)
         write_panel(
             pd.DataFrame(val_rows, columns=PANEL_COLUMNS),
             pd.DataFrame(val_scales),
@@ -1420,7 +1419,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                 mock.patch("abacus_core.benchmarks.sarima_baseline.SARIMABenchmark.fit", side_effect=AssertionError("fitted")), \
                 mock.patch("abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark.fit", side_effect=AssertionError("fitted")), \
                 contextlib.redirect_stdout(buf):
-            rc = cli.main(self._base_argv(fx, out_dir) + ["--benchmark-root", str(fx["bench_root"])])
+            rc = cli.main([*self._base_argv(fx, out_dir), "--benchmark-root", str(fx["bench_root"])])
         self.assertEqual(rc, 0, buf.getvalue())
 
         loaded = load_frozen(out_dir / "freeze.json")
@@ -1432,7 +1431,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
         # Replay call explicitly passed computed validation target_digest.
         self.assertEqual(len(recorded_calls), 1)
         expected_target_digest = validation_target_digest(fx["bundle"])  # type: ignore[arg-type]
-        self.assertEqual(recorded_calls[0]["kwargs"].get("target_digests"), {"validation": expected_target_digest})
+        self.assertEqual(recorded_calls[0]["kwargs"].get("validation_target_digest"), expected_target_digest)
 
         # Both the synthetic benchmark root and the committed v1 recorded root replay against this v2.1 freeze.
         check_benchmark_freeze_matches_tuning(read_benchmark_freeze(Path(str(fx["bench_root"]))).configs, loaded)
@@ -1477,7 +1476,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.power_launch._run_v2_search", return_value=fx["prepared"]), \
                 mock.patch("abacus_core.tuning.v2_launch._dispatch", fx["fake_dispatch"]), \
                 contextlib.redirect_stdout(buf):
-            rc = cli.main(self._base_argv(fx, out_override) + ["--benchmark-root", str(fx["bench_root"])])
+            rc = cli.main([*self._base_argv(fx, out_override), "--benchmark-root", str(fx["bench_root"])])
         self.assertEqual(rc, 0, buf.getvalue())
         self.assertEqual(load_frozen(out_override / "freeze.json").benchmarks, v1_benchmarks)
 
@@ -1557,38 +1556,53 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
             shutil.copytree(Path(str(fx["bench_root"])), dest)
             return dest
 
-        # 1. Altered validation panel byte.
-        bad_val = copy_bench("bad_val_panel")
-        val_csv = bad_val / "panels" / "benchmarks-validation" / PANEL
-        val_csv.write_bytes(val_csv.read_bytes() + b"\n")
+        # 1. Altered validation panel byte (canonical CSV forecast change -> panel_digest mismatch).
+        root_a = copy_bench("root_a")
+        val_csv = root_a / "panels" / "benchmarks-validation" / PANEL
+        val_lines = val_csv.read_text(encoding="utf-8").splitlines(keepends=True)
+        val_cols = val_lines[1].split(",")
+        val_cols[8] = f"{float(val_cols[8]) + 1.0:.17g}"
+        val_lines[1] = ",".join(val_cols)
+        val_csv.write_text("".join(val_lines), encoding="utf-8")
 
-        # 2. Altered test panel byte.
-        bad_test = copy_bench("bad_test_panel")
-        test_csv = bad_test / "panels" / "benchmarks-test" / PANEL
-        test_csv.write_bytes(test_csv.read_bytes().replace(b"2.1", b"2.2", 1))
+        # 2. Altered test panel byte (canonical CSV forecast change -> panel_digest mismatch).
+        root_b = copy_bench("root_b")
+        test_csv = root_b / "panels" / "benchmarks-test" / PANEL
+        test_lines = test_csv.read_text(encoding="utf-8").splitlines(keepends=True)
+        test_cols = test_lines[1].split(",")
+        test_cols[8] = f"{float(test_cols[8]) + 1.0:.17g}"
+        test_lines[1] = ",".join(test_cols)
+        test_csv.write_text("".join(test_lines), encoding="utf-8")
 
-        # 3. Wrong freeze digest (altered benchmarks/freeze.json).
-        bad_freeze = copy_bench("bad_freeze_json")
-        freeze_file = bad_freeze / "benchmarks" / "freeze.json"
+        # 3. Wrong freeze digest (altered benchmarks/freeze.json -> test panel freeze_digest mismatch).
+        root_c = copy_bench("root_c")
+        freeze_file = root_c / "benchmarks" / "freeze.json"
         rows = json.loads(freeze_file.read_text(encoding="utf-8"))
         rows[0]["pooled_mse"] += 1.0
         freeze_file.write_text(json.dumps(rows, sort_keys=True) + "\n", encoding="utf-8")
 
         # 4. Wrong target digest: rebuild a valid bundle whose CPI level moved by 1e-3.
+        root_d = copy_bench("root_d")
         bumped_levels = fx["synthetic"].canonical_inputs.levels.copy()  # type: ignore[attr-defined]
         bumped_levels.iloc[45, 0] += 1e-3
         bumped_inputs = replace(fx["synthetic"].canonical_inputs, levels=bumped_levels)  # type: ignore[arg-type,attr-defined]
-        bumped_bundle_dir = root / "bumped_bundle"
+        bundle_x = root / "bundle_x"
         write_bundle(
-            bumped_inputs, records_for(bumped_inputs), bumped_bundle_dir,
+            bumped_inputs, records_for(bumped_inputs), bundle_x,
             code_commit=COMMIT, project_root=PROJECT_ROOT, screen=POWER_SCREEN,
         )
 
+        # Root names (root_a..root_d, bundle_x) deliberately share no tokens with the asserted patterns.
         cases = (
-            ("altered_val_panel", fx["bundle_dir"], bad_val, "validation"),
-            ("altered_test_panel", fx["bundle_dir"], bad_test, "test"),
-            ("wrong_freeze_digest", fx["bundle_dir"], bad_freeze, "freeze_digest"),
-            ("wrong_target_digest", bumped_bundle_dir, fx["bench_root"], "target_digest"),
+            ("altered_val_panel", fx["bundle_dir"], root_a, r"validation panel at .*panel_digest"),
+            ("altered_test_panel", fx["bundle_dir"], root_b, r"test panel at .*panel_digest"),
+            ("wrong_freeze_digest", fx["bundle_dir"], root_c, r"benchmarks-test: freeze_digest mismatch"),
+            (
+                "wrong_target_digest",
+                bundle_x,
+                root_d,
+                r"benchmarks-validation: target_digest is [0-9a-f]{64}, not [0-9a-f]{64}",
+            ),
         )
         for label, inputs_dir, b_root, pattern in cases:
             with self.subTest(case=label):
@@ -1675,8 +1689,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                     "fold_id": fold_by_pos[pos], "h": h, "origin": pd.Timestamp(origin).normalize(),
                     "target_value": target_val, "forecast": target_val + 0.1, "scored": True,
                 })
-            for fid in trim.fold_ids:
-                val_scales.append({"fold_id": fid, "h": h, "scale": 1.0})
+            val_scales.extend({"fold_id": fid, "h": h, "scale": 1.0} for fid in trim.fold_ids)
         write_panel(
             pd.DataFrame(val_rows, columns=PANEL_COLUMNS),
             pd.DataFrame(val_scales),

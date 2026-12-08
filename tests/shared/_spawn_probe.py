@@ -1,10 +1,58 @@
 """Top-level functions for spawned-pool tests: a spawned worker imports them by name, which a ``python -c`` script's own functions cannot be."""
+from __future__ import annotations
+
+import json
 import multiprocessing
 import os
+import subprocess
+import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
+
+_POOL_SCRIPT = """
+import json, multiprocessing, os, pickle, sys, tempfile, time, torch
+from pathlib import Path
+sys.path[:0] = json.loads(sys.argv[1])
+import _spawn_probe as probe
+from abacus_core.model import walkforward
+"""
+
+_DETERMINISTIC_PREAMBLE = """
+torch.use_deterministic_algorithms(True)
+torch.set_num_threads(1)
+"""
+
+
+def run_pool_script(
+    body: str,
+    *,
+    env: Mapping[str, str | None] | None = None,
+    timeout: float = 240,
+    deterministic: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``body`` in a fresh ``python -c`` process with ABACUS_* and CUDA visibility env scrubbed."""
+    merged = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("ABACUS_") and key not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY")
+    }
+    for key, value in (env or {}).items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    preamble = _POOL_SCRIPT + (_DETERMINISTIC_PREAMBLE if deterministic else "")
+    return subprocess.run(
+        [sys.executable, "-c", preamble + body, json.dumps(sys.path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+        env=merged,
+    )
 
 
 class TwoArgError(Exception):
@@ -99,10 +147,11 @@ def _record_call(state_dir: Path, item: int) -> int:
         marker = state_dir / f"call_{item}_{attempt}.mark"
         try:
             fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            return attempt
         except FileExistsError:
             attempt += 1
+        else:
+            os.close(fd)
+            return attempt
 
 
 def _wait_marker(path: Path, timeout: float = 30.0) -> None:
@@ -139,6 +188,17 @@ def rebuild_worker(
         os.environ.get("CUDA_VISIBLE_DEVICES"),
         os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
     )
+
+
+def fake_cuda_probe_child(gpu_id: str | None, mps_pipe_prefix: str | None) -> None:
+    """Spawned-child stand-in for ``_run_cuda_probe_child``: record PID/GPU and fail on one configured GPU id."""
+    out_dir = Path(os.environ["ABACUS_FAKE_PROBE_DIR"])
+    tag = "none" if gpu_id is None else gpu_id
+    (out_dir / f"{os.getpid()}_{tag}.json").write_text(
+        json.dumps({"pid": os.getpid(), "gpu_id": gpu_id, "mps_pipe_prefix": mps_pipe_prefix})
+    )
+    fail_gpu = os.environ.get("ABACUS_FAKE_PROBE_FAIL_GPU")
+    os._exit(1 if fail_gpu and gpu_id == fail_gpu else 0)
 
 
 

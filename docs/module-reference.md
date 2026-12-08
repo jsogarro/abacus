@@ -3314,14 +3314,15 @@ either is missing or when determinism is set to `warn_only`.
   (`python file.py`, as `verify-local.sh` runs the export); a kernel,
   `python -c` and `python -m pkg` (a package's `__main__`) are accepted; `python -m some_module`
   is refused like a script. When `ABACUS_WORKER_GPUS` (comma-separated GPU ids) is set,
-  spawned workers receive ids round-robin in the pool initializer and set `CUDA_VISIBLE_DEVICES`
+  if `CUDA_VISIBLE_DEVICES` is also set in the parent every id must appear in it (else
+  `ValueError` before spawning); spawned workers receive ids round-robin in the pool initializer and set `CUDA_VISIBLE_DEVICES`
   (and `CUDA_MPS_PIPE_DIRECTORY=<prefix><id>` when `ABACUS_MPS_PIPE_PREFIX` is set) before any
   CUDA call, refusing a mismatched pipe directory as `WorkerSetupError` and logging
   `worker <pid> gpu <id> uuid <uuid>` once to stderr when CUDA is available; leaving the env unset
   preserves single-visibility behaviour. `_map_spawned` also accepts an optional `shared` object
   pickled once into the initializer and read by workers through `_spawned_shared()`. On
   `BrokenProcessPool` or a worker error matching the CUDA/NVML-unavailable family, `_map_spawned`
-  probes CUDA in a fresh spawned process; if the probe succeeds, it logs one line to stderr,
+  probes CUDA across every target GPU id in fresh spawned processes; if all probes succeed, it logs one line to stderr,
   rebuilds the pool at most once with the same initializer arguments (refilled GPU queue and same
   `shared` payload), and resubmits only unyielded items in order (a second such failure or any
   non-infra exception re-raises immediately). A spawned group that runs over `group_timeout` seconds
@@ -4286,25 +4287,27 @@ with no fallback to fitting.
   `src/abacus_core/recorded_benchmarks.py:96-142`,
   `src/abacus_core/recorded_benchmarks.py:243-274`,
   `src/abacus_core/recorded_benchmarks.py:277-308`).
-- `load_recorded_benchmarks(root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"), target_digest: str | None = None, target_digests: Mapping[str, str] | None = None, tuning_freeze: _TuningFreeze | None = None) -> RecordedBenchmarks`:
+- `load_recorded_benchmarks(root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"), target_digest: str | None = None, validation_target_digest: str | None = None, tuning_freeze: _TuningFreeze | None = None) -> RecordedBenchmarks`:
   verifies and concatenates `root/panels/benchmarks-<period>` for each period
   in `periods`, returning `RecordedBenchmarks(panel, digests,
   mase_references)`. When `tuning_freeze` is supplied, verifies
   `root/benchmarks/freeze.json` against `freeze_digest` and
   `tuning_freeze.benchmarks` before reading any panel, and re-checks each
   verified `"test"` panel with `panel=stored.panel` so scored tuned test rows
-  must have a `"selected"` winner. `target_digests` pins named periods directly
-  and may not be combined with `target_digest`.
+  must have a `"selected"` winner. `validation_target_digest` pins the
+  `"validation"` period's `target_digest` directly (requires `"validation"` in
+  `periods` and cannot be combined with `target_digest` when `"validation"` is
+  the pinned period).
 - `validation_target_digest(bundle: LoadedBundle) -> str`: computes the
   canonical SHA-256 `target_digest` of the bundle's PR-3.14-trimmed validation
   CPI targets directly from `bundle.inputs.levels` and `bundle.inputs.folds`
   using `abacus_core.model.artefacts._canonical_csv`, never from recorded
   manifests.
-- `load_recorded_benchmark_freeze(root: Path, *, target_digest: str, freeze_digest: str | None = None, periods: tuple[str, ...] = ("validation", "test"), tuning_freeze: _TuningFreeze | None = None) -> tuple[BenchmarkFreeze, ...]`:
+- `load_recorded_benchmark_freeze(root: Path, *, target_digest: str, tuning_freeze: _TuningFreeze, freeze_digest: str | None = None, periods: tuple[str, ...] = ("validation", "test")) -> tuple[BenchmarkFreeze, ...]`:
   reads `root/benchmarks/freeze.json`, converts its entries through
   `benchmark_status_from_harness`, and verifies the root via
-  `load_recorded_benchmarks` with `target_digests={"validation": target_digest}`
-  (and `tuning_freeze` when supplied, requiring exact equality with
+  `load_recorded_benchmarks` with `validation_target_digest=target_digest` and
+  the required `tuning_freeze` (requiring exact equality with
   `tuning_freeze.benchmarks`) before returning the `BenchmarkFreeze` rows to
   carry into a tuning freeze; any mismatch raises `RecordedBenchmarkError` with
   no fallback to fitting.
@@ -5947,6 +5950,10 @@ on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
 - `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
   new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
+- `sentinel_jobs(provider, *, device="cuda", horizon=1, fold_id=None, seeds=(0, 1), epochs=20, head=None) -> tuple[tuple[object, ...], ...]`:
+  fixed, deterministic 9-job dev subset for D-111 MPS byte-identity checks (both depths, both supervision cases, dropout 0 and 0.1, both `checkpoints` and `fit` kinds, and one floor-cross fit at floor 15).
+- `run_v2_sentinel(*, bundle=None, run_root=None, validation_options=None, workers=None, device=None) -> Path`:
+  dispatches only `sentinel_jobs` into `<run_root>/sentinel-records` through `JobRecordStore`. Called by the notebook's `t6a-v2-run` cell when `ABACUS_6A_SENTINEL=1` (skipping the full matrix).
 - `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ..., record_dir=None) -> V2Selection`.
   The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
   When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Each Pass 1 horizon and Pass 2 cell then prints when its fits start, the first finished fit, every 500 fits, and the last, so a search of about 20 hours shows which cell is in progress. When `record_dir` is set, non-pilot jobs are persisted per job in the parent via `tuning/job_records.py` (with resume and parent heartbeat); `None` preserves the exact original path. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
@@ -6130,8 +6137,17 @@ the freeze.
   MPS audit flag (derived from `CUDA_MPS_PIPE_DIRECTORY` or
   `ABACUS_MPS_PIPE_PREFIX` + `ABACUS_WORKER_GPUS` when omitted), and heartbeat
   for `_dispatch` resume and per-result writes.
+- `class RecordComparison(ok, checked, only_in_a, only_in_b, mismatches)` and
+  `compare_record_dirs(dir_a, dir_b) -> RecordComparison`: compares two
+  job-record directories by key set, per-record `ResultRecord` payload bytes,
+  and `train_loss` bytes, ignoring non-scientific metadata (`mps`, timestamps,
+  `heartbeat.json`, outer `payload_sha256`).
+- `main(argv=None) -> int`: CLI entry point for
+  `python -m abacus_core.tuning.job_records compare DIR_A DIR_B`, printing a
+  summary and exiting 0 only when all records match bit-for-bit (1 on any
+  difference).
 
-**Tests:** `tests/shared/test_tuning_job_records.py`.
+**Tests:** `tests/shared/test_tuning_job_records.py`, `tests/shared/test_mps_sentinel.py`.
 
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
