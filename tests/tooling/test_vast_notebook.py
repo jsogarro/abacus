@@ -7,8 +7,10 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -776,18 +778,11 @@ class VastHardeningTests(unittest.TestCase):
         self.assertIn("--mps", err.getvalue())
         run.assert_not_called()
 
-    def test_forwards_worker_gpus_and_mps_pipe_prefix_into_container(self) -> None:
-        env = {
-            "ABACUS_WORKER_GPUS": "0,1,2,3",
-            "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
-            "UNAPPROVED_VAR": "secret",
-        }
+    def test_forwards_worker_gpus_and_refuses_mps_pipe_prefix_without_mps(self) -> None:
+        env_gpus = {"ABACUS_WORKER_GPUS": "0,1,2,3", "UNAPPROVED_VAR": "secret"}
         with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
-                mock.patch.dict(MODULE.os.environ, env, clear=True):
-            self.assertEqual(MODULE.forwarded_settings(), {
-                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
-                "ABACUS_WORKER_GPUS": "0,1,2,3",
-            })
+                mock.patch.dict(MODULE.os.environ, env_gpus, clear=True):
+            self.assertEqual(MODULE.forwarded_settings(), {"ABACUS_WORKER_GPUS": "0,1,2,3"})
             for command in (
                 MODULE.docker_command(self.root, 8888),
                 MODULE.execute_command(self.root, "run-1"),
@@ -796,8 +791,39 @@ class VastHardeningTests(unittest.TestCase):
                 opts = command[:command.index("abacus-gpu:test")]
                 envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
                 self.assertIn("ABACUS_WORKER_GPUS=0,1,2,3", envs)
+                self.assertFalse(any(e.startswith("UNAPPROVED_VAR=") for e in envs))
+
+        env_mps = {
+            "ABACUS_WORKER_GPUS": "0,1,2,3",
+            "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+            "UNAPPROVED_VAR": "secret",
+        }
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, env_mps, clear=True):
+            self.assertEqual(MODULE.forwarded_settings(), {
+                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+                "ABACUS_WORKER_GPUS": "0,1,2,3",
+            })
+            # With --mps (mps=True), both vars reach the container.
+            for command in (
+                MODULE.execute_command(self.root, "run-1", mps=True),
+                MODULE.detached_command(self.root, "abacus-v21", mps=True),
+            ):
+                opts = command[:command.index("abacus-gpu:test")]
+                envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
+                self.assertIn("ABACUS_WORKER_GPUS=0,1,2,3", envs)
                 self.assertIn("ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-", envs)
                 self.assertFalse(any(e.startswith("UNAPPROVED_VAR=") for e in envs))
+
+            # Without --mps (mps=False), a set ABACUS_MPS_PIPE_PREFIX must be refused.
+            for label, fn in (
+                ("docker_command", lambda: MODULE.docker_command(self.root, 8888)),
+                ("execute_command", lambda: MODULE.execute_command(self.root, "run-1")),
+                ("detached_command", lambda: MODULE.detached_command(self.root, "abacus-v21")),
+            ):
+                with self.subTest(caller=label):
+                    with self.assertRaisesRegex(MODULE.NotebookError, "--mps"):
+                        fn()
 
     def test_mps_launch_sets_mps_pipe_prefix_and_refuses_mismatch(self) -> None:
         self.assertEqual(MODULE.MPS_PIPE_PREFIX, "/tmp/nvidia-mps-")
@@ -957,6 +983,7 @@ class VastMpsExecuteTests(unittest.TestCase):
         python_exit: int = 0,
         python_sleep: bool = False,
         gpu_lines: str = "GPU 0: RTX 5090\nGPU 1: RTX 5090\n",
+        fail_gpu: str | None = None,
     ) -> tuple[Path, Path, Path, Path, Path]:
         work = Path(self.temporary.name) / f"entry-{time.monotonic_ns()}"
         bin_dir = work / "bin"
@@ -966,13 +993,16 @@ class VastMpsExecuteTests(unittest.TestCase):
         py_log = work / "py.log"
         py_log.touch()
         pid_file = work / "py.pid"
+        sig_file = work / "py.sig"
         pipe_prefix = work / "pipe-"
         log_prefix = work / "log-"
         create_line = 'touch "$CUDA_MPS_PIPE_DIRECTORY/control"' if create_socket else ":"
+        fail_guard = f'[ "$CUDA_VISIBLE_DEVICES" = "{fail_gpu}" ] && exit 1' if fail_gpu is not None else ":"
         write_stub(
             bin_dir,
             "nvidia-cuda-mps-control",
             f'''if [ "${{1:-}}" = "-d" ]; then
+  {fail_guard}
   printf 'start %s %s %s\\n' "$CUDA_VISIBLE_DEVICES" "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY" >> "{mps_log}"
   {create_line}
   exit 0
@@ -983,14 +1013,22 @@ printf 'ctrl %s %s %s\\n' "$CUDA_VISIBLE_DEVICES" "$CUDA_MPS_PIPE_DIRECTORY" "$c
         )
         write_stub(bin_dir, "nvidia-smi", f"printf '{gpu_lines}'")
         if python_sleep:
-            write_stub(
-                bin_dir,
-                "python",
-                f'''echo $$ > "{pid_file}"
-printf 'run %s | %s | %s\\n' "$ABACUS_WORKER_GPUS" "$ABACUS_MPS_PIPE_PREFIX" "$*" >> "{py_log}"
-sleep 30
-''',
+            py_path = bin_dir / "python"
+            py_path.write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib, signal, sys, time\n"
+                f"sig_file = pathlib.Path({str(sig_file)!r})\n"
+                "def handler(signum, _frame):\n"
+                "    sig_file.write_text(signal.Signals(signum).name + '\\n', encoding='utf-8')\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, handler)\n"
+                "signal.signal(signal.SIGINT, handler)\n"
+                f"pathlib.Path({str(py_log)!r}).write_text('started\\n', encoding='utf-8')\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
             )
+            py_path.chmod(0o755)
         else:
             write_stub(
                 bin_dir,
@@ -1000,6 +1038,9 @@ exit {python_exit}
 ''',
             )
         return bin_dir, mps_log, py_log, pipe_prefix, log_prefix
+
+    def _entry_shell(self) -> str:
+        return shutil.which("dash") or "/bin/sh"
 
     def test_mps_entry_script_starts_daemons_runs_notebook_and_stops_on_exit(self) -> None:
         for expected_exit in (0, 7):
@@ -1018,7 +1059,7 @@ exit {python_exit}
                     "ABACUS_WORKER_GPUS": "0,1",
                     "ABACUS_MPS_PIPE_PREFIX": str(pipe_prefix),
                 }
-                res = subprocess.run(["/bin/sh", "-c", script], check=False, capture_output=True, text=True, env=env)
+                res = subprocess.run([self._entry_shell(), "-c", script], check=False, capture_output=True, text=True, env=env)
                 self.assertEqual(res.returncode, expected_exit, res.stderr)
                 mps_lines = mps_log.read_text(encoding="utf-8").splitlines()
                 self.assertIn(f"start 0 {pipe_prefix}0 {log_prefix}0", mps_lines)
@@ -1029,50 +1070,112 @@ exit {python_exit}
                 self.assertEqual(len(py_lines), 1)
                 self.assertIn(f"run 0,1 | {pipe_prefix} | scripts/vast/execute_notebook.py", py_lines[0])
 
-    def test_mps_entry_script_discovers_gpus_when_unset_and_stops_daemons_on_sigterm(self) -> None:
-        # Auto-discovery via nvidia-smi -L when ABACUS_WORKER_GPUS is unset.
+    def test_mps_entry_script_forwards_sigterm_and_sigint_with_exact_codes_and_cleanup(self) -> None:
+        for sig, expected_code, expected_name in (
+            (signal.SIGTERM, 143, "SIGTERM"),
+            (signal.SIGINT, 130, "SIGINT"),
+        ):
+            with self.subTest(signal=expected_name):
+                bin_dir, mps_log, _, pipe_prefix, log_prefix = self._make_entry_harness(
+                    create_socket=True, python_sleep=True,
+                )
+                pid_file = bin_dir.parent / "py.pid"
+                sig_file = bin_dir.parent / "py.sig"
+                script = MODULE.mps_entry_script(
+                    f"run-{expected_name.lower()}",
+                    pipe_prefix=str(pipe_prefix),
+                    log_prefix=str(log_prefix),
+                    wait_seconds=2,
+                )
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "ABACUS_WORKER_GPUS": "0,1",
+                    "ABACUS_MPS_PIPE_PREFIX": str(pipe_prefix),
+                }
+                with subprocess.Popen(
+                    [self._entry_shell(), "-c", script], env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ) as proc:
+                    try:
+                        deadline = time.monotonic() + 5.0
+                        while not pid_file.is_file() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        self.assertTrue(pid_file.is_file(), "stub python never started")
+                        proc.send_signal(sig)
+                        proc.wait(timeout=5)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                    returncode = proc.returncode
+                self.assertEqual(returncode, expected_code)
+                self.assertTrue(sig_file.is_file(), f"child did not receive {expected_name}")
+                self.assertEqual(sig_file.read_text(encoding="utf-8").strip(), expected_name)
+                mps_lines = mps_log.read_text(encoding="utf-8").splitlines()
+                self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_lines)
+                self.assertIn(f"ctrl 1 {pipe_prefix}1 quit", mps_lines)
+
+    def test_mps_entry_script_discovers_gpus_when_unset_and_fails_when_none_visible(self) -> None:
         bin_dir, mps_log, py_log, pipe_prefix, log_prefix = self._make_entry_harness(create_socket=True, python_exit=0)
         script = MODULE.mps_entry_script(
             "run-auto", pipe_prefix=str(pipe_prefix), log_prefix=str(log_prefix), wait_seconds=2,
         )
         env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "ABACUS_MPS_PIPE_PREFIX": str(pipe_prefix)}
-        res = subprocess.run(["/bin/sh", "-c", script], check=False, capture_output=True, text=True, env=env)
+        res = subprocess.run([self._entry_shell(), "-c", script], check=False, capture_output=True, text=True, env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(f"run 0,1 | {pipe_prefix} |", py_log.read_text(encoding="utf-8"))
         mps_lines = mps_log.read_text(encoding="utf-8").splitlines()
         self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_lines)
         self.assertIn(f"ctrl 1 {pipe_prefix}1 quit", mps_lines)
 
-        # SIGTERM stops child and sends quit to every daemon.
-        bin_dir2, mps_log2, _, pipe_prefix2, log_prefix2 = self._make_entry_harness(create_socket=True, python_sleep=True)
-        pid_file = bin_dir2.parent / "py.pid"
-        script2 = MODULE.mps_entry_script(
-            "run-term", pipe_prefix=str(pipe_prefix2), log_prefix=str(log_prefix2), wait_seconds=2,
+        bin_empty, mps_empty, py_empty, pipe_empty, log_empty = self._make_entry_harness(gpu_lines="")
+        script_empty = MODULE.mps_entry_script(
+            "run-none", pipe_prefix=str(pipe_empty), log_prefix=str(log_empty), wait_seconds=1,
         )
-        env2 = {
-            "PATH": f"{bin_dir2}:/usr/bin:/bin",
+        res_empty = subprocess.run(
+            [self._entry_shell(), "-c", script_empty], check=False, capture_output=True, text=True,
+            env={"PATH": f"{bin_empty}:/usr/bin:/bin", "ABACUS_MPS_PIPE_PREFIX": str(pipe_empty)},
+        )
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn("no GPUs visible for MPS", res_empty.stderr)
+        self.assertEqual(py_empty.read_text(encoding="utf-8"), "")
+        self.assertEqual(mps_empty.read_text(encoding="utf-8"), "")
+
+    def test_mps_entry_script_reports_daemon_start_failure_and_aborts_on_mkdir_error(self) -> None:
+        bin_dir, mps_log, py_log, pipe_prefix, log_prefix = self._make_entry_harness(
+            create_socket=True, fail_gpu="1",
+        )
+        script = MODULE.mps_entry_script(
+            "run-fail", pipe_prefix=str(pipe_prefix), log_prefix=str(log_prefix), wait_seconds=1,
+        )
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
             "ABACUS_WORKER_GPUS": "0,1",
-            "ABACUS_MPS_PIPE_PREFIX": str(pipe_prefix2),
+            "ABACUS_MPS_PIPE_PREFIX": str(pipe_prefix),
         }
-        with subprocess.Popen(
-            ["/bin/sh", "-c", script2], env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ) as proc:
-            try:
-                deadline = time.monotonic() + 5.0
-                while not pid_file.is_file() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertTrue(pid_file.is_file(), "stub python never started")
-                proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=5)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-            returncode = proc.returncode
-        self.assertNotEqual(returncode, 0)
-        mps_lines2 = mps_log2.read_text(encoding="utf-8").splitlines()
-        self.assertIn(f"ctrl 0 {pipe_prefix2}0 quit", mps_lines2)
-        self.assertIn(f"ctrl 1 {pipe_prefix2}1 quit", mps_lines2)
+        res = subprocess.run([self._entry_shell(), "-c", script], check=False, capture_output=True, text=True, env=env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("error: MPS daemon failed to start on GPU 1", res.stderr)
+        self.assertEqual(py_log.read_text(encoding="utf-8"), "")
+        self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_log.read_text(encoding="utf-8").splitlines())
+
+        # Guards `set -e`: a failing mkdir must abort immediately before launching daemons or python.
+        bin_mk, mps_mk, py_mk, pipe_mk, log_mk = self._make_entry_harness(create_socket=True)
+        write_stub(bin_mk, "mkdir", "exit 1")
+        script_mk = MODULE.mps_entry_script(
+            "run-mkdir", pipe_prefix=str(pipe_mk), log_prefix=str(log_mk), wait_seconds=1,
+        )
+        res_mk = subprocess.run(
+            [self._entry_shell(), "-c", script_mk], check=False, capture_output=True, text=True,
+            env={
+                "PATH": f"{bin_mk}:/usr/bin:/bin",
+                "ABACUS_WORKER_GPUS": "0",
+                "ABACUS_MPS_PIPE_PREFIX": str(pipe_mk),
+            },
+        )
+        self.assertNotEqual(res_mk.returncode, 0)
+        self.assertEqual(py_mk.read_text(encoding="utf-8"), "")
+        self.assertEqual(mps_mk.read_text(encoding="utf-8"), "")
 
     def test_mps_entry_script_fails_nonzero_when_pipe_socket_never_appears(self) -> None:
         bin_dir, mps_log, py_log, pipe_prefix, log_prefix = self._make_entry_harness(create_socket=False)
