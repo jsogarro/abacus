@@ -85,75 +85,51 @@ with open(tmp, "w", encoding="utf-8") as out:
     out.flush()
     os.fsync(out.fileno())
 os.replace(tmp, os.path.join(root, "VERIFIED"))'
-# Exits 0 iff <dir>/VERIFIED is a valid regular manifest stamped for <instance_id> and <run>
-# AND every local file in <dir> matches the manifest's SHA-256 digests with no missing or extra files.
-readonly CHECK_VERIFIED_PY='import hashlib, os, re, sys
-root, want_inst, want_run = sys.argv[1], sys.argv[2], sys.argv[3]
-marker = os.path.join(root, "VERIFIED")
-if os.path.islink(marker) or not os.path.isfile(marker):
-    sys.exit(1)
-line_re = re.compile(r"^([0-9a-fA-F]{64}) [ *](\S.*)$")
-inst = run = None
-prov_seen = False
-expected = {}
+# Exits 0 iff <dir>/VERIFIED is valid for <instance_id> and <run>, every local file matches
+# its SHA-256 digest (shared with manage.py), and (with --with-remote) matches the VM manifest on stdin.
+verify_local_outputs() {
+    local dir="$1" inst="$2" run="$3" with_remote="${4:-}"
+    python3 -B -c '
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import manage
+remote = sys.stdin.read() if sys.argv[5] == "--with-remote" else None
 try:
-    with open(marker, encoding="utf-8") as stream:
-        raw_lines = stream.read().splitlines()
-except (OSError, UnicodeDecodeError):
+    manage._verify_output_marker(
+        pathlib.Path(sys.argv[2]),
+        expected_instance_id=int(sys.argv[3]),
+        expected_run=sys.argv[4],
+        remote_manifest=remote,
+    )
+except (manage.PlanError, ValueError) as error:
+    print(error, file=sys.stderr)
     sys.exit(1)
-for raw in raw_lines:
-    s = raw.strip()
-    if not s:
-        continue
-    if s.startswith("#"):
-        hdr = s[1:].strip()
-        if hdr.startswith("instance_id="):
-            if inst is not None:
-                sys.exit(1)
-            inst = hdr.split("=", 1)[1].strip()
-        elif hdr.startswith("run="):
-            if run is not None:
-                sys.exit(1)
-            run = hdr.split("=", 1)[1].strip()
-        elif hdr == "provenance: missing":
-            if prov_seen:
-                sys.exit(1)
-            prov_seen = True
-        else:
-            sys.exit(1)
-        continue
-    match = line_re.fullmatch(raw)
-    if match is None:
-        sys.exit(1)
-    digest, rel = match.group(1).lower(), match.group(2)
-    if rel.startswith("./"):
-        rel = rel[2:]
-    if not rel or rel == "VERIFIED" or os.path.isabs(rel) or ".." in rel.split("/") or rel in expected:
-        sys.exit(1)
-    expected[rel] = digest
-if not expected or inst != want_inst or run != want_run:
-    sys.exit(1)
-local = {}
-for dirpath, dirnames, filenames in os.walk(root):
-    for dname in dirnames:
-        if os.path.islink(os.path.join(dirpath, dname)):
-            sys.exit(1)
-    for name in filenames:
-        full = os.path.join(dirpath, name)
-        rel = os.path.relpath(full, root).replace(os.sep, "/")
-        if rel == "VERIFIED":
-            continue
-        if os.path.islink(full) or not os.path.isfile(full):
-            sys.exit(1)
-        h = hashlib.sha256()
-        try:
-            with open(full, "rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    h.update(chunk)
-        except OSError:
-            sys.exit(1)
-        local[rel] = h.hexdigest()
-sys.exit(0 if local == expected else 1)'
+' "$SESSION_DIR" "$dir" "$inst" "$run" "$with_remote"
+}
+
+extract_run_source_sha() {
+    local dir="$1"
+    python3 -B -c '
+import json, re, sys
+sha_re = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+log_re = re.compile(r"\b(?:ABACUS_SOURCE_SHA|ABACUS_CODE_COMMIT|source_sha)\s*[=:]\s*([0-9a-f]{40}|[0-9a-f]{64})\b")
+timing_path, log_path = sys.argv[1], sys.argv[2]
+try:
+    val = json.loads(open(timing_path, encoding="utf-8").read()).get("source_sha", "")
+except Exception:
+    val = ""
+if isinstance(val, str) and sha_re.fullmatch(val):
+    print(val)
+    sys.exit(0)
+try:
+    log_text = open(log_path, encoding="utf-8", errors="replace").read()
+except OSError:
+    log_text = ""
+match = log_re.search(log_text)
+if match is not None:
+    print(match.group(1))
+' "$dir/timing.json" "$dir/run.log" 2>/dev/null || true
+}
 
 YES=0
 BUDGET_REVIEWED=0
@@ -678,13 +654,32 @@ EOF
 fetch_outputs() {
     local run="$1" allow_verified="${2:-0}" remote local_summary actual remote_manifest prov_sha prov_line prov_status="present" stage_run dest_dir="$BOX_OUTPUTS_DIR/$1"
     if [[ -e "$dest_dir" ]]; then
-        if [[ "$allow_verified" == 1 ]] && [[ -d "$dest_dir" && ! -L "$dest_dir" ]] \
-            && python3 -c "$CHECK_VERIFIED_PY" "$dest_dir" "$INSTANCE_ID" "$run"; then
-            printf 'Outputs for %s in %s are already verified for instance %s; skipping copy.\n' \
-                "$run" "$dest_dir" "$INSTANCE_ID"
-            return 0
+        if [[ "$allow_verified" != 1 ]] || [[ ! -d "$dest_dir" || -L "$dest_dir" ]] \
+            || ! verify_local_outputs "$dest_dir" "$INSTANCE_ID" "$run"; then
+            die "$dest_dir already exists; move it or pick another --run"
         fi
-        die "$dest_dir already exists; move it or pick another --run"
+        actual="$(manage status | jget actual_status)" || die "manage.py status failed"
+        [[ "$actual" == running ]] || die "cannot verify $dest_dir against the VM because instance $INSTANCE_ID is $actual; start it or pass --force-unverified"
+        resolve_ssh "$INSTANCE_ID"
+        wait_for_ssh
+        remote_manifest="$(ssh_as "$OPERATOR" 'cd "$HOME/abacus/outputs/'"$run"'" && find . -type f ! -name VERIFIED -exec sha256sum {} + | LC_ALL=C sort -k 2')" \
+            || die "could not compute SHA-256 manifest for outputs/$run on the VM"
+        if [[ -f "$dest_dir/provenance.json" ]] && ! grep -q '  \./provenance\.json$' <<< "$remote_manifest"; then
+            prov_sha="$(extract_run_source_sha "$dest_dir")"
+            if [[ -n "$prov_sha" ]]; then
+                prov_line="$(ssh_as "$OPERATOR" 'p="$HOME/abacus/provenance/'"$prov_sha"'.json"; if [ -f "$p" ]; then set -- $(sha256sum "$p"); printf "%s  ./provenance.json\n" "$1"; fi')" \
+                    || die "could not inspect provenance/$prov_sha.json on the VM"
+                if [[ -n "$prov_line" ]]; then
+                    remote_manifest="${remote_manifest}"$'\n'"${prov_line}"
+                fi
+            fi
+        fi
+        if ! printf '%s\n' "$remote_manifest" | verify_local_outputs "$dest_dir" "$INSTANCE_ID" "$run" --with-remote; then
+            die "$dest_dir does not match current outputs/$run on the VM; move $dest_dir and refetch before destroying"
+        fi
+        printf 'Outputs for %s in %s match the VM and are already verified for instance %s; skipping copy.\n' \
+            "$run" "$dest_dir" "$INSTANCE_ID"
+        return 0
     fi
     actual="$(manage status | jget actual_status)" || die "manage.py status failed"
     [[ "$actual" == running ]] || die "the instance is $actual, so its outputs cannot be copied; run 'session.sh up' first"
@@ -705,26 +700,7 @@ fetch_outputs() {
     fi
     remote_manifest="$(ssh_as "$OPERATOR" 'cd "$HOME/abacus/outputs/'"$run"'" && find . -type f ! -name VERIFIED -exec sha256sum {} + | LC_ALL=C sort -k 2')" \
         || die "could not compute SHA-256 manifest for outputs/$run on the VM"
-    prov_sha="$(python3 -c '
-import json, re, sys
-sha_re = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
-log_re = re.compile(r"\b(?:ABACUS_SOURCE_SHA|ABACUS_CODE_COMMIT|source_sha)\s*[=:]\s*([0-9a-f]{40}|[0-9a-f]{64})\b")
-timing_path, log_path = sys.argv[1], sys.argv[2]
-try:
-    val = json.loads(open(timing_path, encoding="utf-8").read()).get("source_sha", "")
-except Exception:
-    val = ""
-if isinstance(val, str) and sha_re.fullmatch(val):
-    print(val)
-    sys.exit(0)
-try:
-    log_text = open(log_path, encoding="utf-8", errors="replace").read()
-except OSError:
-    log_text = ""
-match = log_re.search(log_text)
-if match is not None:
-    print(match.group(1))
-' "$stage_run/timing.json" "$stage_run/run.log" 2>/dev/null || true)"
+    prov_sha="$(extract_run_source_sha "$stage_run")"
     if [[ ! -e "$stage_run/provenance.json" ]]; then
         if [[ -z "$prov_sha" ]]; then
             printf 'warning: no source_sha in timing.json or run.log for %s; provenance is missing\n' "$run" >&2

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -590,8 +591,10 @@ class LifecycleTests(unittest.TestCase):
         self.addCleanup(setattr, vast_manage, "DEFAULT_LOCK_PATH", original_lock_path)
         outputs_dir = Path(self.temporary_directory.name) / "vast-outputs" / "verified-run"
         outputs_dir.mkdir(parents=True)
+        timing_bytes = b'{"exit_code": 0}\n'
+        (outputs_dir / "timing.json").write_bytes(timing_bytes)
         (outputs_dir / "VERIFIED").write_text(
-            "# instance_id=771122\n# run=verified-run\n" + "a" * 64 + "  ./timing.json\n",
+            f"# instance_id=771122\n# run=verified-run\n{hashlib.sha256(timing_bytes).hexdigest()}  ./timing.json\n",
             encoding="utf-8",
         )
         self.verified_output_dir = outputs_dir
@@ -1879,12 +1882,20 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         *,
         instance_id: int = 771122,
         run_name: str | None = None,
+        files: dict[str, bytes] | None = None,
     ) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
+        payloads = {"timing.json": b'{"exit_code": 0}\n'} if files is None else files
+        lines = []
+        for rel in sorted(payloads):
+            target = directory / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payloads[rel])
+            lines.append(f"{hashlib.sha256(payloads[rel]).hexdigest()}  ./{rel}\n")
         marker = directory / "VERIFIED"
         effective_run = directory.name if run_name is None else run_name
         marker.write_text(
-            f"# instance_id={instance_id}\n# run={effective_run}\n" + "a" * 64 + "  ./timing.json\n",
+            f"# instance_id={instance_id}\n# run={effective_run}\n" + "".join(lines),
             encoding="utf-8",
         )
         return marker
@@ -2354,6 +2365,64 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 empty_manifest, expected_instance_id=771122, expected_run="headers-only"
             )
 
+    def test_verify_output_marker_hashes_disk_files_and_rejects_missing_mismatched_extra(self) -> None:
+        run_dir = self.outputs_dir / "disk-check"
+        timing_bytes = b'{"exit_code": 0}\n'
+        nb_bytes = b"notebook-output-bytes"
+        self.write_verified(
+            run_dir,
+            instance_id=771122,
+            run_name="disk-check",
+            files={"timing.json": timing_bytes, "nb/out.ipynb": nb_bytes},
+        )
+        # Intact files on disk pass.
+        vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+
+        # Missing file listed in VERIFIED is refused.
+        (run_dir / "timing.json").unlink()
+        with self.assertRaisesRegex(vast_manage.PlanError, "missing"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        (run_dir / "timing.json").write_bytes(timing_bytes)
+
+        # Corrupted file (same byte length, wrong SHA-256) is refused.
+        (run_dir / "nb/out.ipynb").write_bytes(b"X" + nb_bytes[1:])
+        with self.assertRaisesRegex(vast_manage.PlanError, "mismatch"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        (run_dir / "nb/out.ipynb").write_bytes(nb_bytes)
+
+        # Extra unverified file on disk is refused.
+        extra = run_dir / "unverified.txt"
+        extra.write_text("rogue", encoding="utf-8")
+        with self.assertRaisesRegex(vast_manage.PlanError, "extra"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        extra.unlink()
+
+        # Symlinked output file is refused.
+        real_copy = self.tmp / "real-timing.json"
+        real_copy.write_bytes(timing_bytes)
+        (run_dir / "timing.json").unlink()
+        (run_dir / "timing.json").symlink_to(real_copy)
+        with self.assertRaisesRegex(vast_manage.PlanError, "symlink|regular"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        (run_dir / "timing.json").unlink()
+        (run_dir / "timing.json").write_bytes(timing_bytes)
+
+        # End-to-end destroy CLI refuses when a listed file is missing on disk.
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        (run_dir / "timing.json").unlink()
+        cli = FakeVastCli(inventories=[[]])
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "disk-check",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("missing", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
     def test_session_verify_sha256_py_output_passes_manage_verify_output_marker(self) -> None:
         # Extract the exact VERIFY_SHA256_PY script from session.sh and run it to test the real cross-script contract.
         session_text = (ROOT / "scripts/vast/session.sh").read_text(encoding="utf-8")
@@ -2586,25 +2655,25 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertIn("90.00", err_ok)
         self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 40.0)
 
-    def test_credit_gate_clamps_past_runtime_deadline_to_zero(self) -> None:
+    def test_credit_gate_counts_overdue_ready_box_with_conservative_floor(self) -> None:
         t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         head_cfg = valid_config()
-        head_cfg["label"] = "expired"
+        head_cfg["label"] = "overdue"
         head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
         head_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
         head_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
         validated = vast_manage.validate_config(
             head_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
         )
-        expired_state = vast_manage._state_for_create(
+        overdue_state = vast_manage._state_for_create(
             validated, valid_offer(dph_total=10.0), status="ready"
         )
-        expired_state["instance_id"] = 105
-        expired_state["runtime_deadline"] = (t0 - timedelta(hours=10)).isoformat()
-        vast_manage._write_state(self.state_dir / "expired.json", expired_state)
+        overdue_state["instance_id"] = 105
+        # Advisory deadline is 10h in the past, but box is STILL ready/billing -> conservative floor = max_hours (6h = $60).
+        overdue_state["runtime_deadline"] = (t0 - timedelta(hours=10)).isoformat()
+        vast_manage._write_state(self.state_dir / "overdue.json", overdue_state)
 
-        # New box spend = $10/h * 8.6h = $86.00 > $85.00 usable ($100 credit).
-        # If past deadline weren't clamped to 0, -10h * $10 = -$100 would subtract from projected spend and wrongly pass.
+        # New box spend = $10/h * 3h = $30.00 + $60.00 overdue floor = $90.00 > $85.00 usable ($100 credit) -> REFUSED.
         offer = valid_offer(id=912345, dph_total=10.0)
         cli_low = FakeVastCli(offers=[offer], credit=100.00)
         with self.patch_cli(cli_low), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
@@ -2613,24 +2682,87 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 "--box", "spare",
                 "--offer-id", "912345", "--acknowledge-manual-runtime",
                 "--max-hourly-usd", "15", "--max-total-usd", "200",
-                "--planned-hours", "8.6",
+                "--planned-hours", "3",
             )
         self.assertEqual(code, 2, err)
         self.assertIn("FAIL", err)
-        self.assertIn("86.00", err)
+        self.assertIn("other_running_burn=$60.00", err)
+        self.assertIn("90.00", err)
 
-        # With $102 credit ($86.70 usable), create passes and records 0.0 other-box burn.
-        cli_ok = FakeVastCli(offers=[offer], credit=102.00)
+        # With $106 credit ($90.10 usable >= $90.00), create passes and records $60.0 other-box burn.
+        cli_ok = FakeVastCli(offers=[offer], credit=106.00)
         with self.patch_cli(cli_ok), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
             code_ok, out_ok, err_ok = self.run_cli(
                 "create", "--config", str(self.config_path),
                 "--box", "spare",
                 "--offer-id", "912345", "--acknowledge-manual-runtime",
                 "--max-hourly-usd", "15", "--max-total-usd", "200",
-                "--planned-hours", "8.6",
+                "--planned-hours", "3",
             )
         self.assertEqual(code_ok, 0, err_ok)
-        self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 0.0)
+        self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 60.0)
+
+    def test_credit_gate_counts_uncertain_and_failed_readiness_boxes_with_conservative_floor(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        offer = valid_offer(id=912345, dph_total=10.0)
+        uncertain_statuses = (
+            "stop_uncertain",
+            "readiness_timeout",
+            "readiness_failed",
+            "create_uncertain",
+            "stop_requested",
+            "destroy_uncertain",
+        )
+        for idx, status in enumerate(uncertain_statuses, start=200):
+            with self.subTest(status=status):
+                box_path = self.state_dir / f"box-{status}.json"
+                cfg = valid_config()
+                cfg["label"] = f"box-{status}"
+                cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+                cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+                cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+                validated = vast_manage.validate_config(
+                    cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+                )
+                state = vast_manage._state_for_create(
+                    validated, valid_offer(dph_total=10.0), status=status
+                )
+                if status != "create_uncertain":
+                    state["instance_id"] = idx
+                    # Even with a short or past deadline, uncertain boxes keep the conservative max_hours floor ($60).
+                    state["runtime_deadline"] = (t0 + timedelta(hours=1)).isoformat()
+                vast_manage._write_state(box_path, state)
+                try:
+                    # New box $30 + $60 uncertain floor = $90 > $85 usable ($100 credit) -> REFUSED.
+                    cli_low = FakeVastCli(offers=[offer], credit=100.00)
+                    with self.patch_cli(cli_low), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+                        code, _, err = self.run_cli(
+                            "create", "--config", str(self.config_path),
+                            "--box", "spare",
+                            "--offer-id", "912345", "--acknowledge-manual-runtime",
+                            "--max-hourly-usd", "15", "--max-total-usd", "200",
+                            "--planned-hours", "3",
+                        )
+                    self.assertEqual(code, 2, (status, err))
+                    self.assertIn("FAIL", err)
+                    self.assertIn("other_running_burn=$60.00", err)
+                    self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_low.calls))
+
+                    # At $106 credit ($90.10 usable >= $90.00), passes and reports $60.0 burn.
+                    cli_ok = FakeVastCli(offers=[offer], credit=106.00)
+                    with self.patch_cli(cli_ok), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+                        code_ok, out_ok, err_ok = self.run_cli(
+                            "create", "--config", str(self.config_path),
+                            "--box", "spare",
+                            "--offer-id", "912345", "--acknowledge-manual-runtime",
+                            "--max-hourly-usd", "15", "--max-total-usd", "200",
+                            "--planned-hours", "3",
+                        )
+                    self.assertEqual(code_ok, 0, (status, err_ok))
+                    self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 60.0)
+                finally:
+                    (self.state_dir / "spare.json").unlink(missing_ok=True)
+                    box_path.unlink(missing_ok=True)
 
     def test_credit_gate_uses_running_since_fallback_when_deadline_missing(self) -> None:
         t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
@@ -2664,7 +2796,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["credit_gate"]["other_running_boxes_burn_usd"], 20.0)
 
-        # Remove spare so next check isolates legacy; when running_since exceeds max_hours, clamp to 0 (not negative).
+        # When running_since exceeds max_hours while still ready, conservative floor is max_hours ($60).
         (self.state_dir / "spare.json").unlink()
         legacy_state["running_since"] = (t0 - timedelta(hours=10)).isoformat()
         vast_manage._write_state(self.state_dir / "legacy.json", legacy_state)
@@ -2675,10 +2807,11 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 "--box", "spare2",
                 "--offer-id", "912345", "--acknowledge-manual-runtime",
                 "--max-hourly-usd", "15", "--max-total-usd", "200",
-                "--planned-hours", "8.6",
+                "--planned-hours", "3",
             )
         self.assertEqual(code2, 2, err2)
         self.assertIn("FAIL", err2)
+        self.assertIn("other_running_burn=$60.00", err2)
 
     def test_credit_gate_scans_default_state_dir_when_creating_with_custom_state_file(self) -> None:
         t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)

@@ -1076,6 +1076,41 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(self.called("manage destroy"), [])
 
+    def test_down_destroy_refuses_when_vm_has_extra_or_changed_file_after_local_verified(self) -> None:
+        # Stage provenance and pre-fetch run-1 while only timing.json and nb/out.ipynb exist.
+        up_res = self.session("up", "--yes")
+        self.assertEqual(up_res.returncode, 0, up_res.stderr)
+        self.remote_run("run-1", {"timing.json": json.dumps({"source_sha": SHA}), "nb/out.ipynb": "x" * 50})
+        fetched = self.session("fetch", "--run", "run-1")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertTrue((self.outputs / "run-1/provenance.json").is_file())
+
+        # Matching remote + local (including provenance.json) allows skip-copy destroy.
+        self.log.write_text("", encoding="utf-8")
+        ok = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.called("scp"), [])
+        self.assertEqual(len(self.called("manage destroy")), 1)
+
+        # Extra remote file written after local VERIFIED -> MUST refuse destroy!
+        extra_remote = self.fake / "remote/run-1/new_result.json"
+        extra_remote.write_text('{"late": true}\n', encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        refused_extra = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(refused_extra.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
+        extra_remote.unlink()
+
+        # Changed remote file (same byte size) after local VERIFIED -> MUST refuse destroy!
+        remote_nb = self.fake / "remote/run-1/nb/out.ipynb"
+        orig_remote = remote_nb.read_text(encoding="utf-8")
+        remote_nb.write_text("z" + orig_remote[1:], encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        refused_changed = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(refused_changed.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
+        remote_nb.write_text(orig_remote, encoding="utf-8")
+
 
 if __name__ == "__main__":
     unittest.main()
