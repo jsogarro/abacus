@@ -1851,10 +1851,13 @@ class WatcherTests(unittest.TestCase):
             self.assertTrue(any("ALARM" in m and "final off-box sync failed" in m for _, m in hc_calls), hc_calls)
 
     def test_mps_flag_forwarded_and_mps_check_polls_until_pass_or_deadline(self) -> None:
-        # 1. Fails during notebook setup (+360s, +480s), then passes once fit workers connect (+600s):
-        #    must NOT false-alarm before deadline, must recheck until pass, then stop checking.
+        # 1. Long setup past mps_check_deadline_seconds with NO records yet (e.g. 50 min > 30 min):
+        #    polls from +300s, logs 'waiting for first record' once (no 'mps-check pending' spam),
+        #    NEVER false-alarms before a record exists, and passes once workers connect.
         check_times: list[float] = []
         results_seq = [
+            (False, "gpu0: no nvidia-cuda-mps-server yet"),
+            (False, "gpu0: no nvidia-cuda-mps-server yet"),
             (False, "gpu0: no nvidia-cuda-mps-server yet"),
             (False, "gpu0: no nvidia-cuda-mps-server yet"),
             (True, "all GPUs have nvidia-cuda-mps-server"),
@@ -1866,13 +1869,18 @@ class WatcherTests(unittest.TestCase):
                 self.mps_checks.append(run)
                 return results_seq.pop(0)
 
+        # interval=300s, delay=300s, deadline=600s: polls at 300, 600, 900, 1200 (all past 600s deadline,
+        # no records yet -> no alarm!), then passes at 1500s; poll at 1800s does not re-check.
         box = TimedMpsBox([[running(1), running(2), running(3), running(4), running(5), running(6), done(OK)]])
-        watcher = self.make(box, interval=120.0, mps=True, mps_check_delay_seconds=300.0, mps_check_deadline_seconds=1200.0)
+        watcher = self.make(box, interval=300.0, mps=True, mps_check_delay_seconds=300.0, mps_check_deadline_seconds=600.0)
         box.clock_ref = self.now
         self.assertEqual(watcher.loop(), "success")
         self.assertEqual(box.launched_mps, [True])
-        self.assertEqual(check_times, [360.0, 480.0, 600.0])
-        self.assertIn("mps-check OK", self.log())
+        self.assertEqual(check_times, [300.0, 600.0, 900.0, 1200.0, 1500.0])
+        log = self.log()
+        self.assertIn("mps-check OK", log)
+        self.assertEqual(log.count("waiting for first record"), 1, log)
+        self.assertNotIn("mps-check pending", log)
         self.assertFalse(any("ALARM" in m and "mps-check" in m for m in self.alerts), self.alerts)
 
         # 2. If a job/sentinel record appears BEFORE mps_check_delay_seconds, mps-check starts immediately.
@@ -1890,19 +1898,33 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(watcher_rec.loop(), "success")
         self.assertEqual(rec_times, [120.0])
 
-        # 3. Still failing past deadline raises exactly one ALARM without stopping or autofixing.
+        # 3. Deadline clock starts when probe.has_records first turns True:
+        #    polls at 300, 600 (no records -> waiting once, no alarm); record appears at 900 (first_record_at=900);
+        #    fails at 900, 1200 (< 900+600 -> pending, no alarm); fails at 1500 (>= 900+600 -> ALARM once);
+        #    fails at 1800 -> no duplicate alarm.
         hc_calls: list[tuple[str, str]] = []
-        box_fail = FakeBox([[running(1), running(2), running(3), running(4), running(5), done(OK)]])
+        alarm_times: list[float] = []
+        def rec(sz: int) -> Any:
+            return watch.Probe(None, sz, "", True, 0.0, has_records=True)
+        box_fail = FakeBox([[running(1), running(2), rec(3), rec(4), rec(5), rec(6), done(OK)]])
         box_fail.mps_check_result = (False, "gpu3 missing nvidia-cuda-mps-server")
+
+        def record_alert(msg: str) -> None:
+            self.alerts.append(msg)
+            if "ALARM" in msg and "mps-check" in msg:
+                alarm_times.append(self.now[0])
+
         watcher_fail = self.make(
-            box_fail, interval=120.0, mps=True,
-            mps_check_delay_seconds=240.0, mps_check_deadline_seconds=480.0,
+            box_fail, interval=300.0, mps=True,
+            mps_check_delay_seconds=300.0, mps_check_deadline_seconds=600.0,
+            notifier=record_alert,
             hc_target="t2xy", hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
         )
         self.assertEqual(watcher_fail.loop(), "success")
-        self.assertEqual(len(box_fail.mps_checks), 4)  # polls at 240, 360, 480, 600
+        self.assertEqual(len(box_fail.mps_checks), 6)
         self.assertEqual(self.fixes, [])
         self.assertNotIn("stop run-1", box_fail.calls)
+        self.assertEqual(alarm_times, [1500.0])
         mps_alarms = [m for m in self.alerts if "ALARM" in m and "mps-check" in m]
         self.assertEqual(len(mps_alarms), 1, mps_alarms)
         hc_mps_alarms = [m for _, m in hc_calls if "ALARM" in m and "mps-check" in m]
