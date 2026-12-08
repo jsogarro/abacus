@@ -22,12 +22,14 @@ receipt, or the freeze.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib
 import json
 import os
 import pickle
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -49,6 +51,7 @@ __all__: tuple[str, ...] = (
     "HEARTBEAT_INTERVAL_SECONDS",
     "JOB_RECORD_SCHEMA",
     "CorruptJobRecordError",
+    "RecordComparison",
     "HeartbeatWriter",
     "JobRecord",
     "JobRecordStore",
@@ -57,6 +60,8 @@ __all__: tuple[str, ...] = (
     "job_key",
     "read_job_record",
     "write_job_record",
+    "compare_record_dirs",
+    "main",
 )
 
 JOB_RECORD_SCHEMA: Final[str] = "abacus-v2-job-record-v1"
@@ -502,3 +507,136 @@ class JobRecordStore:
         train_loss: NDArray[np.float64],
     ) -> Path:
         return write_job_record(self.record_dir, key, identity, result, train_loss)
+
+
+@dataclass(frozen=True, slots=True)
+class RecordComparison:
+    """Comparison outcome across two durable job-record directories."""
+
+    ok: bool
+    checked: int
+    only_in_a: tuple[str, ...]
+    only_in_b: tuple[str, ...]
+    mismatches: tuple[tuple[str, str], ...]
+
+
+def _array_signature(array: NDArray[np.float64] | NDArray[np.bool_]) -> tuple[tuple[int, ...], str, bytes]:
+    arr = np.asarray(array)
+    return arr.shape, str(arr.dtype), arr.tobytes()
+
+
+def _record_signature(record: ResultRecord) -> tuple[object, ...]:
+    return (
+        record.cell.horizon,
+        record.cell.supervision,
+        record.config_id,
+        record.seed,
+        record.folds,
+        bool(record.complete),
+        _array_signature(record.predictions),
+        _array_signature(record.labels),
+        _array_signature(record.mask),
+    )
+
+
+def _result_bytes_signature(result: object) -> tuple[str, tuple[tuple[object, ...], ...]]:
+    if isinstance(result, ResultRecord):
+        return "fit", (_record_signature(result),)
+    if isinstance(result, tuple) and all(isinstance(item, ResultRecord) for item in result):
+        return "checkpoints", tuple(_record_signature(item) for item in result)
+    raise ContractViolation(f"unsupported job record result type {type(result).__name__}")
+
+
+def compare_record_dirs(dir_a: str | Path, dir_b: str | Path) -> RecordComparison:
+    """Compare two job-record directories by key set, result payload bytes, and train_loss bytes.
+
+    Ignores non-scientific metadata (such as ``mps`` flags, ``heartbeat.json`` timestamps,
+    and outer pickle ``payload_sha256``).
+    """
+    path_a, path_b = Path(dir_a), Path(dir_b)
+    if not path_a.is_dir() or not path_b.is_dir():
+        missing = [str(p) for p in (path_a, path_b) if not p.is_dir()]
+        return RecordComparison(
+            ok=False,
+            checked=0,
+            only_in_a=(),
+            only_in_b=(),
+            mismatches=(("<dir>", f"directory does not exist: {', '.join(missing)}"),),
+        )
+    keys_a = {p.stem for p in path_a.glob("*.pkl")}
+    keys_b = {p.stem for p in path_b.glob("*.pkl")}
+    if not keys_a and not keys_b:
+        return RecordComparison(
+            ok=False,
+            checked=0,
+            only_in_a=(),
+            only_in_b=(),
+            mismatches=(("<empty>", "no job records found in either directory"),),
+        )
+    only_in_a = tuple(sorted(keys_a - keys_b))
+    only_in_b = tuple(sorted(keys_b - keys_a))
+    common = sorted(keys_a & keys_b)
+    mismatches: list[tuple[str, str]] = []
+
+    for key in common:
+        try:
+            rec_a = read_job_record(path_a / f"{key}.pkl", expected_key=key)
+        except (CorruptJobRecordError, ContractViolation) as error:
+            mismatches.append((key, f"dir_a invalid: {error}"))
+            continue
+        try:
+            rec_b = read_job_record(path_b / f"{key}.pkl", expected_key=key)
+        except (CorruptJobRecordError, ContractViolation) as error:
+            mismatches.append((key, f"dir_b invalid: {error}"))
+            continue
+        if _result_bytes_signature(rec_a.result) != _result_bytes_signature(rec_b.result):
+            mismatches.append((key, "result payload bytes differ"))
+        elif _array_signature(rec_a.train_loss) != _array_signature(rec_b.train_loss):
+            mismatches.append((key, "train_loss bytes differ"))
+
+    ok = not only_in_a and not only_in_b and not mismatches
+    return RecordComparison(
+        ok=ok,
+        checked=len(common),
+        only_in_a=only_in_a,
+        only_in_b=only_in_b,
+        mismatches=tuple(mismatches),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point: ``python -m abacus_core.tuning.job_records compare DIR_A DIR_B``."""
+    parser = argparse.ArgumentParser(
+        prog="python -m abacus_core.tuning.job_records",
+        allow_abbrev=False,
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    cmp_parser = subparsers.add_parser(
+        "compare",
+        help="Compare two job-record directories by key set, result payload bytes, and train_loss bytes.",
+    )
+    cmp_parser.add_argument("dir_a", type=Path)
+    cmp_parser.add_argument("dir_b", type=Path)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command != "compare":
+        parser.error(f"unsupported command {args.command!r}")
+    report = compare_record_dirs(args.dir_a, args.dir_b)
+    if report.ok:
+        print(f"OK: {report.checked} job records match bit-for-bit ({args.dir_a} vs {args.dir_b})")
+        return 0
+    print(
+        f"DIFF: checked={report.checked} only_in_a={len(report.only_in_a)} "
+        f"only_in_b={len(report.only_in_b)} mismatches={len(report.mismatches)}",
+        file=sys.stderr,
+    )
+    for key in report.only_in_a:
+        print(f"  only in A: {key}", file=sys.stderr)
+    for key in report.only_in_b:
+        print(f"  only in B: {key}", file=sys.stderr)
+    for key, reason in report.mismatches:
+        print(f"  mismatch {key}: {reason}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

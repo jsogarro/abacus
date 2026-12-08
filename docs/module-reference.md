@@ -5944,6 +5944,10 @@ on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
 - `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
   new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
+- `sentinel_jobs(provider, *, device="cuda", horizon=1, fold_id=None, seeds=(0, 1), epochs=20, head=None) -> tuple[tuple[object, ...], ...]`:
+  fixed, deterministic 9-job dev subset for D-111 MPS byte-identity checks (both depths, both supervision cases, dropout 0 and 0.1, both `checkpoints` and `fit` kinds, and one floor-cross fit at floor 15).
+- `run_v2_sentinel(*, bundle=None, run_root=None, validation_options=None, workers=None, device=None) -> Path`:
+  dispatches only `sentinel_jobs` into `<run_root>/sentinel-records` through `JobRecordStore`. Called by the notebook's `t6a-v2-run` cell when `ABACUS_6A_SENTINEL=1` (skipping the full matrix).
 - `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ..., record_dir=None) -> V2Selection`.
   The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
   When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Each Pass 1 horizon and Pass 2 cell then prints when its fits start, the first finished fit, every 500 fits, and the last, so a search of about 20 hours shows which cell is in progress. When `record_dir` is set, non-pilot jobs are persisted per job in the parent via `tuning/job_records.py` (with resume and parent heartbeat); `None` preserves the exact original path. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
@@ -6121,8 +6125,17 @@ the freeze.
 - `class JobRecordStore(record_dir, *, bundle_digest, code_digest,
   device_class, heartbeat_interval=30.0)`: binds provenance and heartbeat for
   `_dispatch` resume and per-result writes.
+- `class RecordComparison(ok, checked, only_in_a, only_in_b, mismatches)` and
+  `compare_record_dirs(dir_a, dir_b) -> RecordComparison`: compares two
+  job-record directories by key set, per-record `ResultRecord` payload bytes,
+  and `train_loss` bytes, ignoring non-scientific metadata (`mps`, timestamps,
+  `heartbeat.json`, outer `payload_sha256`).
+- `main(argv=None) -> int`: CLI entry point for
+  `python -m abacus_core.tuning.job_records compare DIR_A DIR_B`, printing a
+  summary and exiting 0 only when all records match bit-for-bit (1 on any
+  difference).
 
-**Tests:** `tests/shared/test_tuning_job_records.py`.
+**Tests:** `tests/shared/test_tuning_job_records.py`, `tests/shared/test_mps_sentinel.py`.
 
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
