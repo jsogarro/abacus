@@ -150,13 +150,15 @@ one `nvidia-cuda-mps-control` daemon per GPU inside the container
 `ABACUS_MPS_PIPE_PREFIX` and `ABACUS_WORKER_GPUS`, and stops every daemon on
 exit. `serve_notebook.py` also exposes `mps-start`, `mps-stop`, and
 `mps-check --container <name>`, which verifies that an `nvidia-cuda-mps-server`
-process is running on every visible GPU. Under `watch_run.py --mps`, the
-watcher runs `mps-check` 5 minutes after launch and raises an alarm if any GPU
-lacks MPS. If an attempt fails with an MPS infrastructure error
-(`nvidia-cuda-mps`, `CUDA_ERROR_MPS`, `all CUDA-capable devices are busy`, or
-standalone `MPS`), the watcher automatically disables MPS, removes
-`ABACUS_MPS_PIPE_PREFIX`, alerts, and relaunches without MPS unless
-`--no-mps-fallback` is passed.
+process is running on every visible GPU. Under `watch_run.py --mps`, once a job
+or sentinel record exists (or after `--mps-check-delay-seconds`, default `300`),
+the watcher polls `mps-check` each interval until it passes and raises an alarm
+only if it has still not passed by `--mps-check-deadline-seconds` (default
+`1800`). If an attempt fails with an MPS infrastructure error
+(`nvidia-cuda-mps`, `CUDA_ERROR_MPS`, `all CUDA-capable devices are busy`,
+`MPS daemon failed to start`, `MPS control socket`, or standalone `MPS`), the
+watcher automatically disables MPS, removes `ABACUS_MPS_PIPE_PREFIX`, alerts,
+and relaunches without MPS unless `--no-mps-fallback` is passed.
 
 **D-111 proof gate.** Before any registered fit runs under MPS, each box must
 pass two proofs recorded in the run's `proofs.log`: (1) **G2-MPS** under full
@@ -168,13 +170,19 @@ subset run under MPS produces job records byte-identical to `main` without MPS
 on one GPU. Each job record carries `mps: true/false` for the audit.
 
 **Watcher flags (`scripts/vast/watch_run.py`).** Required: `--run NAME` and
-`--max-hours H`. Environment and runtime: `--env KEY=VALUE` (repeatable;
-accepts `ABACUS_6A_*` plus `serve_notebook.FORWARDED_VARS`), `--mps`,
-`--no-mps-fallback`. Multi-box and caps: `--box LABEL`, `--max-hourly-usd`,
-`--max-total-usd`, `--no-price-ceiling`, `--extra-usd` (default `$50`).
-Polling, sync, and alarms: `--interval` (default `120` s), `--stall-minutes`
-(default `45`), `--heartbeat-file`, `--heartbeat-max-age-minutes` (default
-`10`), `--heartbeat-grace-minutes` (default `20`), `--sync-dir` (default
+`--max-hours H` (add `--allow-over-max-runtime` to exceed
+`rental.max_runtime_hours`). Environment and runtime: `--env KEY=VALUE`
+(repeatable; accepts `ABACUS_6A_*` plus `serve_notebook.FORWARDED_VARS`; `{run}`
+in values expands per attempt so retries, MPS fallback, and autofix claim
+distinct roots, e.g. `--env ABACUS_6A_ROOT=/outputs/{run}/root`), `--mps`,
+`--no-mps-fallback`, `--mps-check-delay-seconds` (default `300`),
+`--mps-check-deadline-seconds` (default `1800`). Multi-box and caps:
+`--box LABEL`, `--max-hourly-usd`, `--max-total-usd`, `--no-price-ceiling`,
+`--extra-usd` (default `$50`). Polling, sync, and alarms: `--interval` (default
+`120` s), `--stall-minutes` (default `45`), `--heartbeat-file` (default none for
+plain runs; defaults to `<ROOT>/sentinel-records/heartbeat.json` when
+`ABACUS_6A_SENTINEL=1`), `--heartbeat-max-age-minutes` (default `10`),
+`--heartbeat-grace-minutes` (default `20`), `--sync-dir` (default
 `vast-outputs/sync[/<box>]`), `--no-sync`, `--hc-target`, `--log` (default
 `vast-outputs[/<box>]/<run>.watch.md`). Retries and autofix:
 `--infra-retries` (default `3`), `--code-fixes` (default `1`), `--fix-model`
