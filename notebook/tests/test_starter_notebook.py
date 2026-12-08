@@ -21,6 +21,10 @@ from abacus_core.timing import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _empty_dict() -> dict:
+    return {}
 NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 
 # Notebook loading must never import the materializer or replay source history.
@@ -837,7 +841,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                 mock.patch.object(controls, "write_rewire_report", write_rewire), \
                 mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen), \
                 mock.patch("abacus_core.tuning.graph.PairFamilyInputs", SimpleNamespace), \
-                mock.patch("abacus_core.tuning.graph.load_graph_definitions", dict), \
+                mock.patch("abacus_core.tuning.graph.load_graph_definitions", _empty_dict), \
                 mock.patch("abacus_core.tuning.graph.fixedb_keys_for", lambda _pair, _definitions: set()), \
                 mock.patch("abacus_core.tuning.graph.build_graphs_for_floors", built_floor_graphs), \
                 mock.patch("abacus_core.model.graph_parallel.parallel_map", lambda fn, keys, _workers: [fn(key) for key in keys]), \
@@ -1532,13 +1536,13 @@ class JointExecutionCellsTest(unittest.TestCase):
         }
         patches = {
             "abacus_core.tuning.graph.PairFamilyInputs": SimpleNamespace,
-            "abacus_core.tuning.graph.load_graph_definitions": dict,
+            "abacus_core.tuning.graph.load_graph_definitions": _empty_dict,
             "abacus_core.tuning.graph.fixedb_keys_for": lambda _pair, _definitions: frozenset({key}),
             "abacus_core.tuning.graph.build_graphs_for_floors": graphs,
             "abacus_core.tuning.protocol.FIRST_TEST_FOLD_ID": 2,
             "abacus_core.model.graph_parallel.parallel_map": parallel or (lambda fn, items, _workers: [fn(i) for i in items]),
             "abacus_core.model.graph_parallel.build_fixedb_refs": refs,
-            "abacus_core.model.graph_parallel.environment_record": dict,
+            "abacus_core.model.graph_parallel.environment_record": _empty_dict,
             "abacus_core.model.walkforward.map_forked": lambda fn, items, _workers: [None for _ in items],
             "abacus_core.tuning.bundle.fold_graph_from_record": lambda record, _nodes: record,
             "abacus_core.tuning.bundle.write_bundle": lambda *_a, **_k: "digest",
