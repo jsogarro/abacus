@@ -54,6 +54,7 @@ STATE_FILE = Path.home() / ".abacus" / "vast" / "vast-instance.json"
 OPERATOR = os.environ.get("ABACUS_VAST_OPERATOR", "abacus")
 ENV_KEY = re.compile(r"ABACUS_6A_[A-Z0-9_]+")
 FORWARDED_VARS = _serve_notebook.FORWARDED_VARS
+TERMINAL_STOPPED_STATUSES = frozenset(_vast_manage.TERMINAL_INSTANCE_STATUSES) - {"unknown"}
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}")  # serve_notebook allows 64; we add suffixes
 SAFE_BOX_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 FORWARDED_PREFIX = "ABACUS_6A_"
@@ -448,6 +449,7 @@ class Box:
         self.config = config
         self.sleep = sleep
         self.launch_confirm_delays = launch_confirm_delays
+        self.last_launch_error: str | None = None
         self.host = ""
         self.port = ""
 
@@ -578,11 +580,19 @@ class Box:
         return CreditStatus(credit_usd=credit, burn_per_hour_usd=burn)
 
     def launch(self, run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> bool:
+        self.last_launch_error = None
         if not self.resolve():
             return False
         existing = self.probe(run)
-        if existing is not None and (existing.container_exists or existing.alive):
-            return existing.alive
+        if existing is not None:
+            if existing.alive:
+                return True
+            if existing.run_log_exists or existing.timing is not None:
+                self.last_launch_error = f"outputs/{run}: run dir already exists"
+                print(f"error: {self.last_launch_error}", file=sys.stderr)
+                return False
+            if existing.container_exists:
+                return False
         # Confirm startup by probing regardless of the launch SSH exit code: a dropped SSH session
         # can return non-zero even after serve_notebook started remotely. Never re-run launch_script.
         self.ssh(launch_script(run, env, max_hours, mps=mps))
@@ -925,7 +935,9 @@ class Watcher:
             mps_tag = " (mps)" if self.mps else ""
             self.event(f"launched `{run}`{mps_tag} with {self.env or 'no ABACUS_6A_ settings'}")
             return True
-        self.event(f"could not launch `{run}`", alert=True)
+        detail = self.box.last_launch_error
+        suffix = f" ({detail})" if detail else ""
+        self.event(f"could not launch `{run}`{suffix}", alert=True)
         return False
 
     def wait(self) -> tuple[dict[str, Any], str, bool] | str:
@@ -947,7 +959,7 @@ class Watcher:
             if probe is None:
                 misses += 1
                 actual, _, _ = self.spend()
-                known_stopped = actual not in (None, "", "running", "unknown")
+                known_stopped = actual in TERMINAL_STOPPED_STATUSES
                 if known_stopped or misses >= UNREACHABLE_LIMIT:
                     self.event(f"box unreachable ({actual or 'status unknown'}, {misses} polls)", alert=True)
                     return actual or "unknown"
@@ -1040,8 +1052,8 @@ class Watcher:
             finished = self.wait()
             fetched = True
             if isinstance(finished, str):
-                if finished in ("running", "unknown"):  # never shown dead: restaging would start a second run beside it
-                    state = "on a running box" if finished == "running" else "with unknown box status"
+                if finished not in TERMINAL_STOPPED_STATUSES:  # never shown dead: restaging would start a second run beside it
+                    state = "on a running box" if finished == "running" else f"with {finished} box status"
                     self.event(f"`{self.attempt}` unreachable {state}; halted, box left up{self.note}", alert=True)
                     return "halt"
                 category, tail, restart, copied = "infra", "", True, ""
