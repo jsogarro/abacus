@@ -21,7 +21,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any
@@ -896,7 +896,7 @@ def _write_state(path: Path, state: dict[str, Any]) -> None:
     path = _validated_state_path(path)
     if path.is_symlink():
         raise PlanError("private lifecycle state must not be a symbolic link")
-    state["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    state["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     descriptor = -1
     temporary_path: Path | None = None
     try:
@@ -1534,7 +1534,7 @@ def _status(instance: dict[str, Any]) -> str | None:
 
 
 def _utc_now() -> datetime:
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 def _billing_warning(instance_id: object) -> str:
@@ -2421,7 +2421,7 @@ def run_destroy(
                 ) from inventory_error
             remaining = [item for item in inventory if _instance_id(item) == instance_id]
             state["reconciliation"] = {
-                "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "recorded_instance_present": bool(remaining),
                 "operator_confirmed_absent_after_authoritative_review": False,
             }
@@ -2486,7 +2486,7 @@ def run_reconcile(
             raise PlanError("private lifecycle state belongs to a different configured label")
         inventory = _list_instances(binary, runner=runner)
         labeled = _label_instances(inventory, config["label"])
-        checked_at = datetime.now(UTC).isoformat(timespec="seconds")
+        checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         if state.get("instance_id") is not None:
             instance_id = state["instance_id"]
@@ -2560,7 +2560,7 @@ def run_reconcile(
             state["status"] = "resolved_absent"
             state["resolved_previous_instance_id"] = previous_instance_id
             state["reconciliation"]["operator_confirmed_absent_after_authoritative_review"] = True
-            state["reconciliation"]["confirmed_at"] = datetime.now(UTC).isoformat(
+            state["reconciliation"]["confirmed_at"] = datetime.now(timezone.utc).isoformat(
                 timespec="seconds"
             )
             _write_state(path, state)
@@ -2647,7 +2647,7 @@ def run_reconcile(
         }
         state["status"] = "resolved_absent"
         state["reconciliation"]["operator_confirmed_absent_after_authoritative_review"] = True
-        state["reconciliation"]["confirmed_at"] = datetime.now(UTC).isoformat(
+        state["reconciliation"]["confirmed_at"] = datetime.now(timezone.utc).isoformat(
             timespec="seconds"
         )
         _write_state(path, state)
