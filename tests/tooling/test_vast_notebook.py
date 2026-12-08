@@ -933,7 +933,7 @@ class VastMpsExecuteTests(unittest.TestCase):
     def _inspect_ok(self) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess([], 0, self.image_id + "\n", "")
 
-    def test_execute_without_mps_keeps_byte_identical_argv(self) -> None:
+    def test_execute_without_mps_auto_detects_worker_gpus_and_keeps_direct_runner(self) -> None:
         with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
                 mock.patch.object(MODULE, "DEV_DIR", self.fake_dev), \
                 mock.patch.dict(MODULE.os.environ, {"ABACUS_6A_FULL": "1"}, clear=True):
@@ -943,11 +943,82 @@ class VastMpsExecuteTests(unittest.TestCase):
         img_idx = default_cmd.index("abacus-gpu:test")
         opts, tail = default_cmd[:img_idx], default_cmd[img_idx + 1:]
         envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
-        self.assertFalse(any(e.startswith(("ABACUS_MPS_PIPE_PREFIX=", "ABACUS_WORKER_GPUS=")) for e in envs))
+        self.assertIn("ABACUS_WORKER_GPUS=0,1", envs)
+        self.assertFalse(any(e.startswith("ABACUS_MPS_PIPE_PREFIX=") for e in envs))
         self.assertEqual(tail, [
             "python", "scripts/vast/execute_notebook.py", "notebook/Abacus_Unified_STGNN_FINAL.ipynb",
             "/outputs/run-1/Abacus_Unified_STGNN_FINAL.ipynb", "/outputs/run-1/notebook.log",
         ])
+
+    def test_timed_execute_auto_detects_worker_gpus_from_nvidia_smi_in_both_modes(self) -> None:
+        empty_dev = Path(self.temporary.name) / "empty-dev"
+        empty_dev.mkdir()
+        for run_name, mps in (("run-nomps-fallback", False), ("run-mps-smi", True)):
+            with self.subTest(run_name=run_name, mps=mps):
+                results = [
+                    self._inspect_ok(),
+                    subprocess.CompletedProcess([], 0, "RTX 5090\nRTX 5090\nRTX 5090\n", ""),
+                    subprocess.CompletedProcess([], 0, "580.0\n", ""),
+                    subprocess.CompletedProcess([], 0, "", ""),
+                ]
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=results) as run, \
+                        mock.patch.object(MODULE.subprocess, "Popen", mock.MagicMock()), \
+                        mock.patch.object(MODULE, "DEV_DIR", empty_dev), \
+                        mock.patch.dict(MODULE.os.environ, {}, clear=True):
+                    code = MODULE.timed_execute(
+                        self.root, run_name, monotonic=iter([0.0, 1.0]).__next__, mps=mps,
+                    )
+                self.assertEqual(code, 0)
+                docker_args = run.call_args_list[3].args[0]
+                opts = docker_args[:docker_args.index("abacus-gpu:test")]
+                envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
+                self.assertIn("ABACUS_WORKER_GPUS=0,1,2", envs)
+                if mps:
+                    self.assertIn("ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-", envs)
+                else:
+                    self.assertFalse(any(e.startswith("ABACUS_MPS_PIPE_PREFIX=") for e in envs))
+                record = json.loads((self.root / "outputs" / run_name / "timing.json").read_text(encoding="utf-8"))
+                self.assertEqual(record["gpu_ids"], ["0", "1", "2"])
+
+    def test_launch_mps_rolls_back_started_daemons_and_stops_container_on_failure(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        fail = subprocess.CompletedProcess([], 1, "", "mps start error")
+        # GPU 0 succeeds, GPU 1 fails -> exactly one quit (GPU 0) + docker stop container.
+        seq = [self._inspect_ok(), ok, ok, fail, ok, ok]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=seq) as run, \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev), \
+                mock.patch.dict(MODULE.os.environ, {}, clear=True), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = MODULE.main(["launch", "--root", str(self.root), "--name", "abacus-v21", "--mps", "--gpus", "2"])
+        self.assertEqual(code, 1)
+        self.assertIn("MPS", err.getvalue())
+        self.assertIn("abacus-v21", err.getvalue())
+        self.assertEqual(run.call_count, 6)
+        quit_cmd = run.call_args_list[4].args[0]
+        self.assertEqual(quit_cmd[:2], ["docker", "exec"])
+        quit_envs = [quit_cmd[i + 1] for i, part in enumerate(quit_cmd) if part == "--env"]
+        self.assertIn("CUDA_VISIBLE_DEVICES=0", quit_envs)
+        self.assertIn("CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-0", quit_envs)
+        self.assertIn("quit", " ".join(quit_cmd))
+        self.assertEqual(run.call_args_list[5].args[0], ["docker", "stop", "abacus-v21"])
+
+        # GPU 0 fails immediately -> no quit commands, container still stopped.
+        seq0 = [self._inspect_ok(), ok, fail, ok]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=seq0) as run0, \
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev), \
+                mock.patch.dict(MODULE.os.environ, {}, clear=True), \
+                contextlib.redirect_stderr(io.StringIO()) as err0:
+            code0 = MODULE.main(["launch", "--root", str(self.root), "--name", "abacus-v21", "--mps", "--gpus", "2"])
+        self.assertEqual(code0, 1)
+        self.assertIn("abacus-v21", err0.getvalue())
+        self.assertEqual(run0.call_count, 4)
+        self.assertEqual(run0.call_args_list[3].args[0], ["docker", "stop", "abacus-v21"])
+
+        # Help text documents that --execute --mps is unaffected.
+        with contextlib.redirect_stdout(io.StringIO()) as help_out, self.assertRaises(SystemExit) as exited:
+            MODULE.main(["launch", "--help"])
+        self.assertEqual(exited.exception.code, 0)
+        self.assertIn("--execute --mps", help_out.getvalue())
 
     def test_execute_with_mps_wraps_entry_script_and_sets_env(self) -> None:
         with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
