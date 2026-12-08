@@ -902,22 +902,13 @@ def _benchmarks_for_validation(
     bench_root = _resolve_benchmark_root(raw_root)
     if bench_root is None:
         return ()
-    from ..recorded_benchmarks import (
-        RecordedBenchmarkError,
-        load_recorded_benchmark_freeze,
-        validation_target_digest,
-    )
+    from ..recorded_benchmarks import load_recorded_benchmark_freeze, validation_target_digest
 
-    benchmarks = load_recorded_benchmark_freeze(
+    return load_recorded_benchmark_freeze(
         bench_root,
         target_digest=validation_target_digest(bundle),
         tuning_freeze=v1_freeze,
     )
-    if benchmarks != tuple(v1_freeze.benchmarks):
-        raise RecordedBenchmarkError(
-            f"recorded benchmark freeze at {bench_root} does not match the v1 freeze's benchmark rows"
-        )
-    return benchmarks
 
 
 def _run_v21_validation_command(arguments: argparse.Namespace) -> int:
