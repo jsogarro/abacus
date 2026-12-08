@@ -175,7 +175,7 @@ class GpuPinningTests(unittest.TestCase):
 
         count = torch.cuda.device_count()
         for gpu_index in range(count):
-            expected_uuid = str(torch.cuda.get_device_properties(gpu_index).uuid)
+            expected_uuid = f"GPU-{str(torch.cuda.get_device_properties(gpu_index).uuid).strip().removeprefix('GPU-').lower()}"
             expected_name = torch.cuda.get_device_name(gpu_index)
             with self.subTest(gpu=gpu_index):
                 pinned = _run_gpu_script(
@@ -228,7 +228,10 @@ class GpuPinningTests(unittest.TestCase):
     def test_recorded_gpu_dispatch_writes_worker_gpu_index_and_uuid(self) -> None:
         count = torch.cuda.device_count()
         gpu_list = ",".join(str(i) for i in range(count))
-        expected_uuids = sorted(str(torch.cuda.get_device_properties(i).uuid) for i in range(count))
+        expected_uuids = sorted(
+            f"GPU-{str(torch.cuda.get_device_properties(i).uuid).strip().removeprefix('GPU-').lower()}"
+            for i in range(count)
+        )
         done = _run_gpu_script(
             _RECORDED_GPU_META_SCRIPT,
             [str(max(2, count)), str(count)],

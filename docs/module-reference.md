@@ -3322,8 +3322,8 @@ either is missing or when determinism is set to `warn_only`.
   without MPS) before any
   CUDA call, refusing a mismatched pipe directory as `WorkerSetupError`, keeping physical `<id>`
   for record metadata and error messages, verifying torch's actual device-0 UUID against
-  `nvidia-smi -i <id>` under MPS (raising `WorkerSetupError` on mismatch, storing the `nvidia-smi`
-  form, and falling back to `nvidia-smi` only when torch returns no UUID), and logging
+  `nvidia-smi -i <id>` under MPS (raising `WorkerSetupError` on mismatch, storing canonical
+  `GPU-<lowercase>` form in both paths, and falling back to `nvidia-smi` only when torch returns no UUID), and logging
   `worker <pid> gpu <id> uuid <uuid>` once to stderr when CUDA is available; leaving the env unset
   preserves single-visibility behaviour. `_map_spawned` also accepts an optional `shared` object
   pickled once into the initializer and read by workers through `_spawned_shared()`. On

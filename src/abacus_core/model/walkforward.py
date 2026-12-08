@@ -857,18 +857,19 @@ def _resolve_worker_gpu_uuid(gpu_ref: str, *, mps_active: bool) -> str | None:
         except (RuntimeError, AssertionError, AttributeError):
             actual = None
     if actual is None:
-        return _query_gpu_uuid_nvidia_smi(gpu_ref)
+        fallback = _query_gpu_uuid_nvidia_smi(gpu_ref)
+        return f"GPU-{_normalize_gpu_uuid(fallback)}" if fallback is not None else None
+    actual_norm = _normalize_gpu_uuid(actual)
     if mps_active:
         expected = _query_gpu_uuid_nvidia_smi(gpu_ref)
         if expected is not None:
-            actual_norm = _normalize_gpu_uuid(actual)
             expected_norm = _normalize_gpu_uuid(expected)
             if actual_norm != expected_norm:
                 raise WorkerSetupError(
                     f"worker on GPU {gpu_ref} reports UUID {actual_norm}, expected {expected_norm}"
                 )
-            return expected
-    return _normalize_gpu_uuid(actual)
+            return f"GPU-{expected_norm}"
+    return f"GPU-{actual_norm}"
 
 
 def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
