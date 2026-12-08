@@ -531,7 +531,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 mock.patch.object(walkforward, "_worker_gpu_uuid", None), \
                 mock.patch("torch.cuda.is_available", return_value=True), \
                 mock.patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(uuid="aaa-bbb-2")):
-            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (2, "aaa-bbb-2"))
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (2, "GPU-aaa-bbb-2"))
 
         # Fallback path: nvidia-smi -i <gpu_index> when torch properties are unavailable.
         fake_smi = subprocess.CompletedProcess(
@@ -541,7 +541,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 mock.patch.object(walkforward, "_worker_gpu_uuid", None), \
                 mock.patch("torch.cuda.is_available", return_value=False), \
                 mock.patch("abacus_core.model.walkforward.subprocess.run", return_value=fake_smi) as smi_run:
-            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (5, "ccc-ddd-5"))
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (5, "GPU-ccc-ddd-5"))
             self.assertIn("-i", smi_run.call_args.args[0])
             self.assertIn("5", smi_run.call_args.args[0])
 
@@ -551,7 +551,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 mock.patch("torch.cuda.is_available", return_value=True), \
                 mock.patch("torch.cuda.get_device_properties", side_effect=RuntimeError("cuda query failed")), \
                 mock.patch("abacus_core.model.walkforward.subprocess.run", return_value=fake_smi) as smi_run:
-            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (5, "ccc-ddd-5"))
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (5, "GPU-ccc-ddd-5"))
             smi_run.assert_called_once()
 
         # Unrelated errors must propagate rather than silently falling back.

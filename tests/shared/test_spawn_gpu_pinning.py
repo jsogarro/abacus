@@ -460,7 +460,7 @@ print(json.dumps(rows))
             self.assertEqual(os.environ.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
             self.assertEqual(
                 walkforward._worker_gpu_metadata("cuda"),
-                (3, "11111111-2222-3333-4444-555555555555"),
+                (3, "GPU-11111111-2222-3333-4444-555555555555"),
             )
             # Running multiple tasks on the initialised worker must not log the UUID again.
             walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(1)))
@@ -473,7 +473,7 @@ print(json.dumps(rows))
                 self.assertIsNone(pipe)
                 self.assertEqual(order, "PCI_BUS_ID")
         self.assertEqual([e[0] for e in events].count("get_device_properties(0)"), 1)
-        expected_line = f"worker {os.getpid()} gpu 3 uuid 11111111-2222-3333-4444-555555555555"
+        expected_line = f"worker {os.getpid()} gpu 3 uuid GPU-11111111-2222-3333-4444-555555555555"
         self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
 
     def test_mps_prefix_pins_visible_device_zero_and_reports_physical_gpu_metadata(self) -> None:
@@ -524,21 +524,21 @@ print(json.dumps(rows))
             self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "0")
             self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")
             self.assertEqual(os.environ.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
-            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
-            # Uncached _worker_gpu_metadata also cross-checks and returns the nvidia-smi form.
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "GPU-phys-3333-uuid"))
+            # Uncached _worker_gpu_metadata also cross-checks and returns the canonical GPU-<lower> form.
             walkforward._worker_gpu_uuid = None
-            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
-            # Fallback when torch gives no UUID still uses nvidia-smi -i 3.
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "GPU-phys-3333-uuid"))
+            # Fallback when torch gives no UUID still uses nvidia-smi -i 3 in canonical form.
             walkforward._worker_gpu_uuid = None
             with mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(uuid=None)):
-                self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
+                self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "GPU-phys-3333-uuid"))
 
         self.assertEqual(events[0], ("0", "/tmp/nvidia-mps-3", "PCI_BUS_ID"))
         self.assertGreaterEqual(smi_run.call_count, 3)
         for call in smi_run.call_args_list:
             cmd = call.args[0]
             self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "3"])
-        expected_line = f"worker {os.getpid()} gpu 3 uuid phys-3333-uuid"
+        expected_line = f"worker {os.getpid()} gpu 3 uuid GPU-phys-3333-uuid"
         self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
 
     def test_mps_uuid_mismatch_between_torch_and_nvidia_smi_raises_worker_setup_error(self) -> None:
