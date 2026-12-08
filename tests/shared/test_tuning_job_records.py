@@ -591,12 +591,14 @@ class JobRecordPersistenceTests(unittest.TestCase):
         path_a = self.record_dir / f"{key_a}.pkl"
         path_a.write_bytes(path_b.read_bytes())
 
-        with mock.patch(
-            "abacus_core.tuning.v2_launch._run_v2_job_with_losses",
-            side_effect=AssertionError("must not silently refit tampered identity"),
+        with (
+            mock.patch(
+                "abacus_core.tuning.v2_launch._run_v2_job_with_losses",
+                side_effect=AssertionError("must not silently refit tampered identity"),
+            ),
+            self.assertRaises(ContractViolation),
         ):
-            with self.assertRaises(ContractViolation):
-                _dispatch([job_a], workers=1, progress="Pass 2 h=1 cpi_only", record_store=store)
+            _dispatch([job_a], workers=1, progress="Pass 2 h=1 cpi_only", record_store=store)
         self.assertTrue(path_a.exists())
 
         # Case 2: file whose embedded identity was modified and validly re-hashed.
@@ -643,9 +645,11 @@ class JobRecordPersistenceTests(unittest.TestCase):
             seen += 1
             return _sample_record(seed=seed, pred=float(seed)), np.array([1.0], dtype=np.float64)
 
-        with mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=crashing_worker):
-            with self.assertRaisesRegex(RuntimeError, "simulated mid-cell crash"):
-                _dispatch(jobs, workers=1, progress="Pass 2 h=1 cpi_only", record_store=store)
+        with (
+            mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=crashing_worker),
+            self.assertRaisesRegex(RuntimeError, "simulated mid-cell crash"),
+        ):
+            _dispatch(jobs, workers=1, progress="Pass 2 h=1 cpi_only", record_store=store)
 
         self.assertTrue((self.record_dir / f"{keys[0]}.pkl").is_file())
         self.assertTrue((self.record_dir / f"{keys[1]}.pkl").is_file())
@@ -712,7 +716,7 @@ class RunnerTrainLossTests(unittest.TestCase):
         self.assertEqual(cp_losses.dtype, np.float64)
         np.testing.assert_array_equal(cp_losses, np.asarray(direct_cp.losses, dtype=np.float64))
         self.assertEqual(len(cps), 2)
-        for a, b in zip(cps, default_cps):
+        for a, b in zip(cps, default_cps, strict=True):
             np.testing.assert_array_equal(a.predictions, b.predictions)
 
     def test_diverged_fit_stores_partial_train_loss_history(self) -> None:
@@ -902,8 +906,8 @@ class EndToEndValidationResumeTests(unittest.TestCase):
             **full_binding,
         )
 
-        # Pass 1 has 2 base_ids × 3 seeds × 1 fold = 6 jobs (each produces 2 checkpoints in 1 file).
-        # Pass 2 has 1 non-held row × 3 seeds × 1 fold = 3 jobs. Total = 9 jobs.
+        # Pass 1 has 2 base_ids x 3 seeds x 1 fold = 6 jobs (each produces 2 checkpoints in 1 file).
+        # Pass 2 has 1 non-held row x 3 seeds x 1 fold = 3 jobs. Total = 9 jobs.
         resume_binding = _launch_binding(resume_root, provider, registry)
         ran_before_crash = 0
 
@@ -914,13 +918,15 @@ class EndToEndValidationResumeTests(unittest.TestCase):
             ran_before_crash += 1
             return _run_v2_job_with_losses(job)
 
-        with mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=crash_on_fifth):
-            with self.assertRaisesRegex(RuntimeError, "simulated kill"):
-                run_v2_validation(
-                    registry, workers=1, device="cpu", pass1_epochs=40, checkpoints=(20, 40),
-                    record_dir=record_dir,
-                    **resume_binding,
-                )
+        with (
+            mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=crash_on_fifth),
+            self.assertRaisesRegex(RuntimeError, "simulated kill"),
+        ):
+            run_v2_validation(
+                registry, workers=1, device="cpu", pass1_epochs=40, checkpoints=(20, 40),
+                record_dir=record_dir,
+                **resume_binding,
+            )
 
         # Exactly 4 Pass 1 files written before crash, each holding BOTH E020 and E040 checkpoints.
         partial_files = sorted(record_dir.glob("*.pkl"))
@@ -973,7 +979,7 @@ class EndToEndValidationResumeTests(unittest.TestCase):
         full_provider = canonical_provider(full_binding["bundle"].inputs)  # type: ignore[attr-defined]
         resume_provider = canonical_provider(resume_binding["bundle"].inputs)  # type: ignore[attr-defined]
 
-        # Pass 1 = 6 jobs, Pass 2 = 3 jobs, floor-cross = 2 floors × 3 seeds × 1 fold = 6 jobs -> 15 total.
+        # Pass 1 = 6 jobs, Pass 2 = 3 jobs, floor-cross = 2 floors x 3 seeds x 1 fold = 6 jobs -> 15 total.
         with mock.patch("abacus_core.tuning.power_launch.V2_MAX_EPOCHS", 20), \
                 mock.patch("abacus_core.tuning.power_launch.V2_EPOCH_CHECKPOINTS", (20,)):
             run_v21_validation(
@@ -991,13 +997,15 @@ class EndToEndValidationResumeTests(unittest.TestCase):
                 ran_first += 1
                 return _run_v2_job_with_losses(job)
 
-            with mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=crash_in_floor_cross):
-                with self.assertRaisesRegex(RuntimeError, "simulated kill in floor-cross"):
-                    run_v21_validation(
-                        resume_provider, registry, workers=1, device="cpu",
-                        record_dir=record_dir,
-                        **resume_binding,
-                    )
+            with (
+                mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=crash_in_floor_cross),
+                self.assertRaisesRegex(RuntimeError, "simulated kill in floor-cross"),
+            ):
+                run_v21_validation(
+                    resume_provider, registry, workers=1, device="cpu",
+                    record_dir=record_dir,
+                    **resume_binding,
+                )
 
             self.assertEqual(len(list(record_dir.glob("*.pkl"))), 11)
 
@@ -1042,16 +1050,18 @@ class EndToEndValidationResumeTests(unittest.TestCase):
             ("other_canonical_provider", canonical_provider(other_provider.canonical_inputs)),
         ):
             with self.subTest(provider=label):
-                with mock.patch(
-                    "abacus_core.tuning.power_launch._run_v2_search",
-                    side_effect=AssertionError("must not fit with mismatched provider"),
+                with (
+                    mock.patch(
+                        "abacus_core.tuning.power_launch._run_v2_search",
+                        side_effect=AssertionError("must not fit with mismatched provider"),
+                    ),
+                    self.assertRaisesRegex(ContractViolation, "canonical provider"),
                 ):
-                    with self.assertRaisesRegex(ContractViolation, "canonical provider"):
-                        run_v21_validation(
-                            bad_provider, registry, workers=1, device="cpu",
-                            record_dir=root / f"records-{label}",
-                            **binding,
-                        )
+                    run_v21_validation(
+                        bad_provider, registry, workers=1, device="cpu",
+                        record_dir=root / f"records-{label}",
+                        **binding,
+                    )
                 self.assertFalse((root / f"records-{label}").exists())
 
     def test_foreign_code_digest_bundle_or_device_refits_without_reuse(self) -> None:
@@ -1199,9 +1209,9 @@ class CliRecordDirTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
                 mock.patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="reg"), \
                 mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
-                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run:
-            with redirect_stdout(io.StringIO()):
-                rc = cli.main(common_argv)
+                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run, \
+                redirect_stdout(io.StringIO()):
+            rc = cli.main(common_argv)
         self.assertEqual(rc, 0)
         self.assertEqual(v2_run.call_args.kwargs["record_dir"], "/tmp/my-records")
 
@@ -1213,9 +1223,9 @@ class CliRecordDirTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.power_registry.build_v21_registry", return_value="reg21"), \
                 mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp21"), \
                 mock.patch("abacus_core.tuning.providers.canonical_provider", return_value="prov"), \
-                mock.patch("abacus_core.tuning.power_launch.run_v21_validation") as v21_run:
-            with redirect_stdout(io.StringIO()):
-                rc = cli.main([*common_argv, "--screen", "power", "--seconds-per-fit", "1.0"])
+                mock.patch("abacus_core.tuning.power_launch.run_v21_validation") as v21_run, \
+                redirect_stdout(io.StringIO()):
+            rc = cli.main([*common_argv, "--screen", "power", "--seconds-per-fit", "1.0"])
         self.assertEqual(rc, 0)
         self.assertEqual(v21_run.call_args.kwargs["record_dir"], "/tmp/my-records")
 
@@ -1250,9 +1260,9 @@ class CliRecordDirTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
                 mock.patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="reg"), \
                 mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
-                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run:
-            with redirect_stdout(io.StringIO()):
-                rc = cli.main([*base_argv, "--benchmark-root", "/tmp/bench-flag"])
+                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run, \
+                redirect_stdout(io.StringIO()):
+            rc = cli.main([*base_argv, "--benchmark-root", "/tmp/bench-flag"])
         self.assertEqual(rc, 0)
         load_bench.assert_called_once_with(
             Path("/tmp/bench-flag"), target_digest="d" * 64, tuning_freeze=fake_v1,
@@ -1272,9 +1282,9 @@ class CliRecordDirTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
                 mock.patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="reg"), \
                 mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
-                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run:
-            with redirect_stdout(io.StringIO()):
-                rc = cli.main(base_argv)
+                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run, \
+                redirect_stdout(io.StringIO()):
+            rc = cli.main(base_argv)
         self.assertEqual(rc, 0)
         load_bench.assert_called_once_with(
             Path("/tmp/bench-env"), target_digest="e" * 64, tuning_freeze=fake_v1,
@@ -1289,9 +1299,9 @@ class CliRecordDirTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.v2_registry.cell_settings_from_v1_cells", return_value={}), \
                 mock.patch("abacus_core.tuning.v2_registry.build_v2_registry", return_value="reg"), \
                 mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
-                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run:
-            with redirect_stdout(io.StringIO()):
-                rc = cli.main(base_argv)
+                mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run, \
+                redirect_stdout(io.StringIO()):
+            rc = cli.main(base_argv)
         self.assertEqual(rc, 0)
         self.assertEqual(v2_run.call_args.kwargs["benchmarks"], ())
 

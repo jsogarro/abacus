@@ -1261,8 +1261,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                     "fold_id": fid, "h": h, "origin": pd.Timestamp(origin).normalize(),
                     "target_value": target_val, "forecast": target_val + 0.1, "scored": True,
                 })
-            for fid in trim.fold_ids:
-                val_scales.append({"fold_id": fid, "h": h, "scale": 1.0})
+            val_scales.extend({"fold_id": fid, "h": h, "scale": 1.0} for fid in trim.fold_ids)
         write_panel(
             pd.DataFrame(val_rows, columns=PANEL_COLUMNS),
             pd.DataFrame(val_scales),
@@ -1420,7 +1419,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                 mock.patch("abacus_core.benchmarks.sarima_baseline.SARIMABenchmark.fit", side_effect=AssertionError("fitted")), \
                 mock.patch("abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark.fit", side_effect=AssertionError("fitted")), \
                 contextlib.redirect_stdout(buf):
-            rc = cli.main(self._base_argv(fx, out_dir) + ["--benchmark-root", str(fx["bench_root"])])
+            rc = cli.main([*self._base_argv(fx, out_dir), "--benchmark-root", str(fx["bench_root"])])
         self.assertEqual(rc, 0, buf.getvalue())
 
         loaded = load_frozen(out_dir / "freeze.json")
@@ -1477,7 +1476,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.power_launch._run_v2_search", return_value=fx["prepared"]), \
                 mock.patch("abacus_core.tuning.v2_launch._dispatch", fx["fake_dispatch"]), \
                 contextlib.redirect_stdout(buf):
-            rc = cli.main(self._base_argv(fx, out_override) + ["--benchmark-root", str(fx["bench_root"])])
+            rc = cli.main([*self._base_argv(fx, out_override), "--benchmark-root", str(fx["bench_root"])])
         self.assertEqual(rc, 0, buf.getvalue())
         self.assertEqual(load_frozen(out_override / "freeze.json").benchmarks, v1_benchmarks)
 
@@ -1690,8 +1689,7 @@ class V21BenchmarkReplayCliTests(unittest.TestCase):
                     "fold_id": fold_by_pos[pos], "h": h, "origin": pd.Timestamp(origin).normalize(),
                     "target_value": target_val, "forecast": target_val + 0.1, "scored": True,
                 })
-            for fid in trim.fold_ids:
-                val_scales.append({"fold_id": fid, "h": h, "scale": 1.0})
+            val_scales.extend({"fold_id": fid, "h": h, "scale": 1.0} for fid in trim.fold_ids)
         write_panel(
             pd.DataFrame(val_rows, columns=PANEL_COLUMNS),
             pd.DataFrame(val_scales),

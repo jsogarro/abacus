@@ -818,7 +818,7 @@ def _start_spawned_worker(
             _pin_worker_gpu(gpu_id, mps_pipe_prefix)
         _init_spawned_worker(settings)
         if gpu_id is not None and torch.cuda.is_available():
-            uuid = str(getattr(torch.cuda.get_device_properties(0), "uuid"))
+            uuid = str(torch.cuda.get_device_properties(0).uuid)
             print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)
         if shared_payload is not None:
             _worker_shared = pickle.loads(shared_payload)
