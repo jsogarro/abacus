@@ -904,11 +904,17 @@ def _benchmarks_for_validation(
         return ()
     from ..recorded_benchmarks import load_recorded_benchmark_freeze, validation_target_digest
 
+    test_panel_path = bench_root / "panels" / "benchmarks-test"
+    periods: tuple[str, ...] = (
+        ("validation", "test")
+        if (test_panel_path.exists() or test_panel_path.is_symlink())
+        else ("validation",)
+    )
     return load_recorded_benchmark_freeze(
         bench_root,
         target_digest=validation_target_digest(bundle),
         tuning_freeze=v1_freeze,
-        periods=("validation",),
+        periods=periods,
     )
 
 
