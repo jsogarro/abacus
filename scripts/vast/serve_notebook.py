@@ -143,7 +143,13 @@ def forwarded_settings() -> dict[str, str]:
     }
 
 
-def _runtime_env_args(*, include_6a: bool = False, mps: bool = False, dev_dir: Path | None = None) -> list[str]:
+def _runtime_env_args(
+    *,
+    include_6a: bool = False,
+    mps: bool = False,
+    auto_worker_gpus: bool = False,
+    dev_dir: Path | None = None,
+) -> list[str]:
     env: dict[str, str] = {}
     for key in FORWARDED_VARS:
         value = os.environ.get(key, "")
@@ -157,16 +163,17 @@ def _runtime_env_args(*, include_6a: bool = False, mps: bool = False, dev_dir: P
                 f"ABACUS_MPS_PIPE_PREFIX={caller_prefix!r} does not match MPS daemon pipe prefix {MPS_PIPE_PREFIX!r}"
             )
         env["ABACUS_MPS_PIPE_PREFIX"] = MPS_PIPE_PREFIX
+    elif "ABACUS_MPS_PIPE_PREFIX" in env:
+        raise NotebookError(
+            "ABACUS_MPS_PIPE_PREFIX is set without --mps; pass --mps or unset ABACUS_MPS_PIPE_PREFIX"
+        )
+    if mps or auto_worker_gpus:
         if "ABACUS_WORKER_GPUS" in env:
             env["ABACUS_WORKER_GPUS"] = ",".join(_parse_worker_gpus(env["ABACUS_WORKER_GPUS"]))
         else:
             detected = default_worker_gpus(dev_dir)
             if detected:
                 env["ABACUS_WORKER_GPUS"] = ",".join(detected)
-    elif "ABACUS_MPS_PIPE_PREFIX" in env:
-        raise NotebookError(
-            "ABACUS_MPS_PIPE_PREFIX is set without --mps; pass --mps or unset ABACUS_MPS_PIPE_PREFIX"
-        )
     if include_6a:
         env.update({
             key: value
@@ -183,6 +190,7 @@ def _container_prefix(
     detach: bool = True,
     include_6a: bool = False,
     mps: bool = False,
+    auto_worker_gpus: bool = False,
     dev_dir: Path | None = None,
 ) -> tuple[list[str], str]:
     _validate_container_name(container_name)
@@ -199,7 +207,9 @@ def _container_prefix(
     detach_args = ["--detach"] if detach else []
     # Explicit --device nodes survive a systemd daemon-reload cgroup device reset on cgroup v2.
     device_args = [arg for path in nvidia_devices(dev_dir) for arg in ("--device", path)]
-    runtime_env = _runtime_env_args(include_6a=include_6a, mps=mps, dev_dir=dev_dir)
+    runtime_env = _runtime_env_args(
+        include_6a=include_6a, mps=mps, auto_worker_gpus=auto_worker_gpus, dev_dir=dev_dir,
+    )
     prefix = [
         "docker", "run", *detach_args, "--name", container_name,
         "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
@@ -342,7 +352,8 @@ def execute_command(
     if not RUN_NAME.fullmatch(run_name):
         raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
     prefix, image = _container_prefix(
-        root, container_name=f"abacus-run-{run_name}", detach=detach, include_6a=True, mps=mps, dev_dir=dev_dir,
+        root, container_name=f"abacus-run-{run_name}", detach=detach, include_6a=True, mps=mps,
+        auto_worker_gpus=True, dev_dir=dev_dir,
     )
     # The notebook reads only the staged source, so the headless run gets no network. Jupyter keeps
     # the default bridge: its port is published through it. The name lets a deadline `docker stop` it.
@@ -487,9 +498,16 @@ def mps_stop_commands(container_name: str, gpu_count: int) -> list[list[str]]:
 
 
 def mps_start(container_name: str, gpu_count: int, *, mps: bool = False) -> int:
-    for cmd in mps_start_commands(container_name, gpu_count, mps=mps):
+    for i, cmd in enumerate(mps_start_commands(container_name, gpu_count, mps=mps)):
         result = subprocess.run(cmd, check=False, timeout=30)
         if result.returncode != 0:
+            print(
+                f"error: MPS daemon failed to start on GPU {i} in container {container_name} "
+                f"(exit {result.returncode}); rolling back {i} started daemon(s)",
+                file=sys.stderr,
+            )
+            if i > 0:
+                mps_stop(container_name, i)
             return result.returncode
     return 0
 
@@ -621,6 +639,15 @@ def timed_execute(
         ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
         check=False, capture_output=True, text=True, timeout=30,
     )
+    gpu_names = [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else []
+    raw_worker_gpus = os.environ.get("ABACUS_WORKER_GPUS", "").strip()
+    if raw_worker_gpus:
+        gpu_ids = _parse_worker_gpus(raw_worker_gpus)
+    else:
+        gpu_ids = default_worker_gpus() or [str(i) for i in range(len(gpu_names))]
+    image_idx = command.index(source[1])
+    if gpu_ids and not any(part.startswith("ABACUS_WORKER_GPUS=") for part in command[:image_idx]):
+        command[image_idx:image_idx] = ["--env", f"ABACUS_WORKER_GPUS={','.join(gpu_ids)}"]
     try:
         driver = subprocess.run(
             ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
@@ -672,12 +699,6 @@ def timed_execute(
                     sampler.kill()
                     sampler.wait()
     wall = round(monotonic() - start, 3)
-    gpu_names = [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else []
-    raw_worker_gpus = os.environ.get("ABACUS_WORKER_GPUS", "").strip()
-    if raw_worker_gpus:
-        gpu_ids = _parse_worker_gpus(raw_worker_gpus)
-    else:
-        gpu_ids = default_worker_gpus() or [str(i) for i in range(len(gpu_names))]
     record = {
         "notebook": NOTEBOOK,
         "source_sha": source[0].name,
@@ -738,10 +759,18 @@ def _run_subcommand(argv: list[str]) -> int:
     p_mps_check = sub.add_parser("mps-check", help="verify an nvidia-cuda-mps-server is running on every GPU in the container")
     p_mps_check.add_argument("--container", required=True)
 
-    p_launch = sub.add_parser("launch", help="start a detached, named, hardened container without --rm")
+    p_launch = sub.add_parser(
+        "launch",
+        help="start a detached, named, hardened interactive container without --rm "
+             "(for unattended runs with MPS started before the workload, use --execute --mps)",
+    )
     p_launch.add_argument("--root", type=Path, default=Path.home() / "abacus")
     p_launch.add_argument("--name", required=True)
-    p_launch.add_argument("--mps", action="store_true", default=False)
+    p_launch.add_argument(
+        "--mps", action="store_true", default=False,
+        help="start per-GPU MPS daemons after container launch (rolls back started daemons and stops "
+             "the container on failure; the --execute --mps path starts MPS before the workload and is unaffected)",
+    )
     p_launch.add_argument("--gpus", type=int, default=None)
     p_launch.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -768,7 +797,16 @@ def _run_subcommand(argv: list[str]) -> int:
     if code != 0:
         return code
     if args.mps:
-        return mps_start(args.name, args.gpus, mps=True)
+        mps_code = mps_start(args.name, args.gpus, mps=True)
+        if mps_code != 0:
+            stop_res = subprocess.run(
+                ["docker", "stop", args.name],
+                check=False, capture_output=True, text=True, timeout=STOP_GRACE_SECONDS + 60,
+            )
+            if stop_res.returncode != 0:
+                print(f"warning: docker stop {args.name} failed after MPS start failure", file=sys.stderr)
+            print(f"error: launch --mps aborted for container {args.name}; container stopped", file=sys.stderr)
+            return mps_code
     return 0
 
 
