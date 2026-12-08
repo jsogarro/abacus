@@ -159,9 +159,20 @@ class SessionLifecycleHarness(unittest.TestCase):
 case "$1" in
   plan) cat "{fake}/plan.json" ;;
   status) [[ -f "{fake}/status.json" ]] || {{ echo 'no reconciled private instance identity is available' >&2; exit 2; }}
+          if [[ -f "{fake}/stop_poll_count" ]]; then
+            n=$(cat "{fake}/stop_poll_count")
+            if [[ $n -gt 0 ]]; then
+              echo $((n-1)) > "{fake}/stop_poll_count"
+            else
+              sed 's/"running"/"stopped"/g' "{fake}/status.json"
+              exit 0
+            fi
+          fi
           cat "{fake}/status.json" ;;
   create) echo '{{"action": "create", "instance_id": 123}}' ;;
   start) [[ -f "{fake}/start_fails" ]] && {{ echo 'start failed' >&2; exit 1; }}; echo '{{"action": "start"}}' ;;
+  stop) [[ -f "{fake}/stop_stays_running" || -f "{fake}/stop_poll_count" ]] && {{ echo 'stop still pending' >&2; exit 2; }}
+        echo '{{"action": "stop", "actual_status": "stopped"}}' ;;
   *) echo '{{"action": "'"$1"'"}}' ;;
 esac""")
         stub(self.bin, "vastai", log + "\necho ssh://root@203.0.113.7:2222")
@@ -229,6 +240,9 @@ dest="${@: -1}"
 if [[ "$*" == *"abacus/outputs/"* ]]; then
   name="$(echo "$*" | sed 's/.*abacus.outputs.\([^ ]*\) .*/\1/')"
   cp -R "%(f)s/remote/$name" "$dest/"
+  if [[ -f "%(f)s/scp_fail_partial" ]]; then
+    exit 1
+  fi
   [[ -f "%(f)s/scp_drop" ]] && find "$dest/$name" -type f | head -1 | xargs rm -f
   if [[ -f "%(f)s/scp_corrupt" ]]; then
     target="$(find "$dest/$name" -type f | LC_ALL=C sort | head -1)"
@@ -271,6 +285,8 @@ exit 0""" % {"f": fake})
             "ABACUS_VAST_OUTPUTS": str(self.outputs),
             "ABACUS_VAST_SSH_INTERVAL": "0",
             "ABACUS_VAST_SSH_ATTEMPTS": "3",
+            "ABACUS_VAST_STOP_INTERVAL": "0",
+            "ABACUS_VAST_STOP_ATTEMPTS": "3",
             "VASTAI_BIN": str(self.bin / "vastai"),
         }
         # Guard: never allow a test to reach the operator's real ~/.abacus state or real vastai CLI.
@@ -800,8 +816,89 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
             "manage create",
         )
         create_call = self.called("manage create")[0]
-        self.assertIn("--check-credit", create_call)
+        self.assertNotIn("--check-credit", create_call)
         self.assertIn("--planned-hours 6", create_call)
+
+    def test_up_provisional_skips_main_ancestry_marks_provenance_and_warns(self) -> None:
+        (self.fake / "not_on_main").touch()
+        # Default up still refuses non-main commits.
+        refused = self.session("up", "--yes", "--run", "v21-run")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("origin/main", refused.stderr)
+
+        # --provisional skips only origin/main ancestry, prints loud PROVISIONAL, and marks provenance.json.
+        self.log.write_text("", encoding="utf-8")
+        ok = self.session("up", "--yes", "--provisional", "--run", "v21-autofix1")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("PROVISIONAL", ok.stderr + ok.stdout)
+        self.assertFalse(any("merge-base --is-ancestor" in c for c in self.called("git")))
+        prov = json.loads((self.fake / "remote_home/abacus/outputs/v21-autofix1/provenance.json").read_text(encoding="utf-8"))
+        self.assertIs(prov.get("provisional"), True)
+        self.assertEqual(prov["ABACUS_SOURCE_SHA"], SHA)
+        self.assertEqual(prov["ABACUS_SOURCE_TREE"], self.EXPECTED_TREE)
+
+    def test_up_check_credit_flag_removed_and_stage_ref_is_per_invocation(self) -> None:
+        bad = self.session("up", "--yes", "--check-credit")
+        self.assertEqual(bad.returncode, 2)
+
+        self.log.write_text("", encoding="utf-8")
+        (self.home / ".abacus/vast/head.json").write_text(
+            json.dumps({"status": "ready", "instance_id": 101}), encoding="utf-8"
+        )
+        ok = self.session("up", "--box", "head", "--yes", "--run", "v21-run")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        ref_calls = [c for c in self.called("git") if "update-ref" in c]
+        self.assertTrue(ref_calls)
+        self.assertRegex(ref_calls[0], r"refs/abacus-vast/stage-head-[0-9]+")
+
+    def test_down_stop_fails_nonzero_when_box_stays_running_and_succeeds_after_polling(self) -> None:
+        (self.fake / "stop_stays_running").touch()
+        stuck = self.session("down")
+        self.assertNotEqual(stuck.returncode, 0)
+        self.assertIn("123", stuck.stderr)
+        self.assertTrue(self.called("manage reconcile"))
+
+        # If status transitions to stopped on a later poll, down succeeds.
+        (self.fake / "stop_stays_running").unlink()
+        (self.fake / "stop_poll_count").write_text("1", encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        ok = self.session("down")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_failed_scp_removes_partial_dest_so_retry_succeeds(self) -> None:
+        self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
+        (self.fake / "scp_fail_partial").touch()
+        failed = self.session("fetch", "--run", "run-1")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse((self.outputs / "run-1").exists())
+
+        (self.fake / "scp_fail_partial").unlink()
+        retried = self.session("fetch", "--run", "run-1")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertTrue((self.outputs / "run-1/VERIFIED").is_file())
+
+    def test_down_destroy_reuses_already_verified_run_and_rejects_mismatched_verified(self) -> None:
+        self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
+        # Pre-fetch (as watcher would), leaving run-1 with valid VERIFIED for instance 123 + run-1.
+        fetched = self.session("fetch", "--run", "run-1")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.log.write_text("", encoding="utf-8")
+
+        # down --destroy --run run-1 skips scp and proceeds to destroy.
+        ok = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.called("scp"), [])
+        self.assertEqual(len(self.called("manage destroy")), 1)
+
+        # A VERIFIED stamped for a different instance (999) must still be refused.
+        (self.outputs / "run-1/VERIFIED").write_text(
+            "# instance_id=999\n# run=run-1\n" + "a" * 64 + "  ./timing.json\n",
+            encoding="utf-8",
+        )
+        self.log.write_text("", encoding="utf-8")
+        refused = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
 
 
 if __name__ == "__main__":
