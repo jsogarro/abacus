@@ -582,12 +582,12 @@ def _outcome(call: Callable[[], object]) -> bytes:
     """
     try:
         return pickle.dumps((True, call()))
-    except Exception as error:  # noqa: BLE001  # transports any worker exception back to parent via pickle
+    except Exception as error:  # noqa: BLE001  # slop-ok: swallowed-exception transports any worker exception back to parent via pickle
         text = traceback.format_exc()
         try:
             same = pickle.loads(pickle.dumps(error))  # noqa: S301  # round-trips exception just pickled in this process
             carried = same if type(same) is type(error) and str(same) == str(error) else None
-        except Exception:  # noqa: BLE001  # fallback to WorkerError text when custom exception reducer fails
+        except Exception:  # noqa: BLE001  # slop-ok: swallowed-exception fallback to WorkerError text when custom exception reducer fails
             carried = None
         return pickle.dumps((False, carried, f"{type(error).__qualname__}: {error}", text))
 
@@ -948,7 +948,7 @@ def _start_spawned_worker(
                 print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)  # noqa: T201  # one-line worker GPU UUID notice to stderr
         if shared_payload is not None:
             _worker_shared = pickle.loads(shared_payload)  # noqa: S301  # shared payload pickled by parent in-process for its own spawned workers
-    except Exception as error:  # noqa: BLE001  # captures any initializer failure so first task raises WorkerSetupError
+    except Exception as error:  # noqa: BLE001  # slop-ok: swallowed-exception captures any initializer failure so first task raises WorkerSetupError
         _init_error = str(error)
 
 
@@ -1013,7 +1013,7 @@ def _run_cuda_probe_child(gpu_id: str | None, mps_pipe_prefix: str | None) -> No
     target = f"GPU {gpu_id}" if gpu_id is not None else "GPU default"
     try:
         _execute_cuda_probe(gpu_id, mps_pipe_prefix)
-    except Exception as error:  # noqa: BLE001  # probe child must log and exit 1 on any failure
+    except Exception as error:  # noqa: BLE001  # slop-ok: swallowed-exception probe child must log and exit 1 on any failure
         print(  # noqa: T201  # pinned one-line probe failure diagnostic to stderr
             f"CUDA probe failed on {target}: {_error_summary(error)}",
             file=sys.stderr,

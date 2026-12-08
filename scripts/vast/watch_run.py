@@ -1237,7 +1237,7 @@ class Watcher:
         """loop(), but an unexpected error is logged and alerted instead of ending the watch silently."""
         try:
             return self.loop()
-        except Exception as error:  # noqa: BLE001 - the alert is the point
+        except Exception as error:  # noqa: BLE001  # slop-ok: swallowed-exception the alert is the point
             self.event(f"watcher crashed ({type(error).__name__}: {error}); box left up{self.note}", alert=True)
             return "halt"
 

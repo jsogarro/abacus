@@ -33,7 +33,7 @@ def _nvml_driver_version() -> str | None:
         finally:
             nvml.nvmlShutdown()
         return version.decode() if isinstance(version, bytes) else str(version)
-    except Exception:  # noqa: BLE001  # best-effort NVML lookup; fall back to nvidia-smi
+    except Exception:  # noqa: BLE001  # slop-ok: swallowed-exception best-effort NVML lookup; fall back to nvidia-smi
         return None
 
 
@@ -47,7 +47,7 @@ def _driver_version() -> str | None:
                               capture_output=True, text=True, check=True, timeout=30)
         lines = done.stdout.strip().splitlines()
         return lines[0].strip() or None if lines else None
-    except Exception:  # noqa: BLE001  # best-effort nvidia-smi lookup; return None on any error
+    except Exception:  # noqa: BLE001  # slop-ok: swallowed-exception best-effort nvidia-smi lookup; return None on any error
         return None
 
 
