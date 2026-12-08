@@ -2,34 +2,44 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import unittest
 from dataclasses import replace
 from pathlib import Path
-import tempfile
 from types import SimpleNamespace
-import unittest
 from unittest import mock
 
 import torch
-
 from abacus_core.attribution import ARM_MODEL_IDS
 from abacus_core.model.artefacts import panel_model_id
 from abacus_core.model.decoder import ZERO_GRAPH_ARM, build_stgnn
-from abacus_core.model.edges import EdgeIndex, EdgeKey, RELATION_MACRO_TO_CORPORATE, RELATION_MACRO_TO_MACRO
-from abacus_core.model.fold_fit import FoldGraph, V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS
+from abacus_core.model.edges import (
+    RELATION_MACRO_TO_CORPORATE,
+    RELATION_MACRO_TO_MACRO,
+    EdgeIndex,
+    EdgeKey,
+)
+from abacus_core.model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS, FoldGraph
 from abacus_core.model.loss import TargetScale
 from abacus_core.model.run_specs import RunSpec, enumerate_runs
 from abacus_core.model.walkforward import run_matrix
-from abacus_core.tuning.bundle import fold_graph_from_record, write_bundle
+from abacus_core.tuning.bundle import code_digest, fold_graph_from_record, write_bundle
 from abacus_core.tuning.cli import expected_context
 from abacus_core.tuning.freeze import (
     ExpectedContext,
     FreezeVariant,
     FreezeViolation,
+    MaseReference,
     check_freeze,
     load_frozen,
     write_freeze,
 )
-from abacus_core.tuning.freeze_build import SELECTION_SEAL_FIELD, build_freeze, selection_seal, write_selection_receipt
+from abacus_core.tuning.freeze_build import (
+    SELECTION_SEAL_FIELD,
+    build_freeze,
+    selection_seal,
+    write_selection_receipt,
+)
 from abacus_core.tuning.graph import GraphRecord
 from abacus_core.tuning.oos import frozen_specs
 from abacus_core.tuning.power_launch import v21_union_winner
@@ -67,8 +77,6 @@ from abacus_core.tuning.v2_registry import (
     v2_registry_digest,
     v2_search_plan,
 )
-from abacus_core.tuning.bundle import code_digest
-from abacus_core.tuning.freeze import MaseReference
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -312,9 +320,9 @@ class PowerLauncherBoundaryTests(unittest.TestCase):
         self.graph = self.records[0]
 
     def test_bundle_screen_roundtrip_and_record_type_rejection(self) -> None:
+        from abacus_core.experiment_contracts import ContractViolation
         from abacus_core.tuning.bundle import BundleError, load_bundle
         from abacus_core.tuning.power_launch import _prepare_power_bundle
-        from abacus_core.experiment_contracts import ContractViolation
 
         path = self.root / "power"
         write_bundle(self.inputs, self.records, path, code_commit=COMMIT,
@@ -795,7 +803,6 @@ class V21FreezeRoundTripTests(unittest.TestCase):
 
     def test_v11_validation_writes_bundle_selection_receipt_and_freeze(self) -> None:
         import numpy as np
-
         from abacus_core.tuning.power_launch import run_v11_validation
         from abacus_core.tuning.runner import ProviderStagedRunner
         from abacus_core.tuning.search import ResultRecord
@@ -873,7 +880,6 @@ class V21FreezeRoundTripTests(unittest.TestCase):
 
     def test_v11_test_gates_before_building_graphs_and_writes_the_manifest_first(self) -> None:
         import numpy as np
-
         from abacus_core.experiment_contracts import ContractViolation
         from abacus_core.tuning.freeze import OriginGeometry
         from abacus_core.tuning.power_launch import run_v11_test, run_v11_validation
@@ -1017,10 +1023,13 @@ class V21FreezeRoundTripTests(unittest.TestCase):
 
     def test_v21_validation_writes_the_three_block_selection_and_freeze(self) -> None:
         import numpy as np
-
         from abacus_core.tuning.power_launch import run_v21_validation
         from abacus_core.tuning.search import ResultRecord
-        from abacus_core.tuning.v2_launch import V2HorizonLock, V2Selection, evaluations_from_records
+        from abacus_core.tuning.v2_launch import (
+            V2HorizonLock,
+            V2Selection,
+            evaluations_from_records,
+        )
         from abacus_core.tuning.v2_registry import pass1_lock
 
         synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
@@ -1152,6 +1161,600 @@ class RecordedFreezeStillLoadsTests(unittest.TestCase):
         specs = frozen_specs(record, {1: (40,)}, cases=("cpi_only",), arms=("arm1",))
         self.assertEqual({spec.screen for spec in specs}, {"original"})
         self.assertTrue(all("screen" not in spec.hyperparameters for spec in specs))
+
+
+class V21BenchmarkReplayCliTests(unittest.TestCase):
+    """T7: run-v2-validation --benchmark-root / ABACUS_BENCH_ROOT carries verified v1 benchmarks without refit."""
+
+    RECORDED_ROOT = PROJECT_ROOT / "verification" / "6a-arm1-oos" / "root"
+
+    def _fixture(self) -> dict[str, object]:
+        import numpy as np
+        import pandas as pd
+        from abacus_core.model.ar_skip import ANNUALISATION
+        from abacus_core.model.artefacts import (
+            PANEL_COLUMNS,
+            read_benchmark_freeze,
+            write_benchmark_freeze,
+            write_panel,
+        )
+        from abacus_core.timing import scoreable_validation_origins
+        from abacus_core.tuning.bundle import load_bundle
+        from abacus_core.tuning.power_registry import build_v21_registry
+        from abacus_core.tuning.search import ResultRecord
+        from abacus_core.tuning.v2_launch import (
+            V2HorizonLock,
+            V2Selection,
+            evaluations_from_records,
+        )
+        from abacus_core.tuning.v2_registry import cell_settings_from_v1_cells, pass1_lock
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+
+        synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        records = records_for(synthetic.canonical_inputs)
+        bundle_dir = root / "bundle"
+        write_bundle(
+            synthetic.canonical_inputs, records, bundle_dir,
+            code_commit=COMMIT, project_root=PROJECT_ROOT, screen=POWER_SCREEN,
+        )
+        bundle = load_bundle(bundle_dir)
+
+        expect = root / "expect.json"
+        expect.write_text(json.dumps({
+            "manifests": {
+                "code_digest": code_digest(PROJECT_ROOT),
+                "data_digest": "1" * 64,
+                "backend_digest": "2" * 64,
+                "stationarity_digest": "3" * 64,
+                "overlap_pairs_digest": "4" * 64,
+            }
+        }), encoding="utf-8")
+        mase_path = root / "mase.json"
+        mase_path.write_text(json.dumps({
+            "reference_id": MASE.reference_id,
+            "scale_rule": MASE.scale_rule,
+            "sample_start": MASE.sample_start,
+            "sample_end": MASE.sample_end,
+            "digest": MASE.digest,
+        }), encoding="utf-8")
+
+        v1 = load_frozen(V1_FREEZE)
+        settings = cell_settings_from_v1_cells(v1.cells)
+        registry = build_v21_registry(settings)
+        expected = expected_context(
+            str(expect),
+            variant={
+                "network": "v2",
+                "network_policy": dict(NETWORK_POLICY),
+                "screen": POWER_SCREEN,
+                "screen_policy": dict(SCREEN_POLICY),
+            },
+            v1_freeze_path=str(V1_FREEZE),
+        )
+
+        # Build a valid synthetic benchmark root carrying the real v1 benchmark freeze winners
+        # and validation targets computed from this synthetic bundle's CPI levels.
+        bench_root = root / "bench_root"
+        bench_root.mkdir()
+        real_configs = read_benchmark_freeze(self.RECORDED_ROOT).configs
+        write_benchmark_freeze(bench_root, list(real_configs.values()))
+        bench_freeze = read_benchmark_freeze(bench_root)
+
+        val_rows = []
+        val_scales = []
+        cpi_levels = bundle.inputs.levels[bundle.inputs.cpi_node]
+        for h in HORIZONS:
+            trim = scoreable_validation_origins(bundle.inputs.folds[h], h, label_bound=bundle.inputs.label_bound)
+            fold_by_pos = {
+                pos: fold.fold_id
+                for fold in bundle.inputs.folds[h]
+                for pos in fold.test_positions
+            }
+            for pos, origin in zip(trim.positions, trim.origins, strict=True):
+                target_val = (ANNUALISATION / h) * (float(cpi_levels.iloc[pos + h]) - float(cpi_levels.iloc[pos]))
+                fid = fold_by_pos[pos]
+                val_rows.append({
+                    "model_id": "matched_rw", "case": "cpi_only", "arm": "arm1", "config_id": "matched_rw",
+                    "fold_id": fid, "h": h, "origin": pd.Timestamp(origin).normalize(),
+                    "target_value": target_val, "forecast": target_val + 0.1, "scored": True,
+                })
+            val_scales.extend({"fold_id": fid, "h": h, "scale": 1.0} for fid in trim.fold_ids)
+        write_panel(
+            pd.DataFrame(val_rows, columns=PANEL_COLUMNS),
+            pd.DataFrame(val_scales),
+            bench_root,
+            name="benchmarks-validation",
+            period="validation",
+            code_commit=COMMIT,
+            freeze_digest=None,
+        )
+        test_rows = [
+            {
+                "model_id": model_id, "case": "cpi_only", "arm": "arm1", "config_id": model_id,
+                "fold_id": 40, "h": h, "origin": pd.Timestamp("2012-01-31"),
+                "target_value": 2.0, "forecast": 2.1, "scored": True,
+            }
+            for h in HORIZONS
+            for model_id in ("matched_rw", "bridge_regression", "sarima_univariate", "xgboost_full_pool")
+        ]
+        test_scales = [{"fold_id": 40, "h": h, "scale": 1.0} for h in HORIZONS]
+        write_panel(
+            pd.DataFrame(test_rows, columns=PANEL_COLUMNS),
+            pd.DataFrame(test_scales),
+            bench_root,
+            name="benchmarks-test",
+            period="test",
+            code_commit=COMMIT,
+            freeze_digest=bench_freeze.digest,
+        )
+
+        # Build a lightweight prepared V2Selection matching the full v2.1 registry for fast CLI execution.
+        def one(cell: Cell, config_id: str, level: float) -> tuple[ResultRecord, ...]:
+            count = len(synthetic.fold(cell.horizon, 0).test_positions)
+            values = np.full(count, level, dtype=np.float64)
+            return tuple(
+                ResultRecord(
+                    cell=cell, config_id=config_id, seed=seed, folds=(0,),
+                    predictions=values, labels=np.zeros(count, dtype=np.float64), mask=np.ones(count, dtype=bool),
+                )
+                for seed in (0, 1, 2)
+            )
+
+        pass1: dict[int, tuple[ResultRecord, ...]] = {}
+        locks: dict[int, V2HorizonLock] = {}
+        pass2: dict[tuple[int, str], tuple[ResultRecord, ...]] = {}
+        winners: dict[tuple[int, str], str] = {}
+        for horizon in HORIZONS:
+            cpi = Cell(horizon=horizon, supervision="cpi_only")
+            p1_ids = tuple(row.candidate_id for row in registry.pass1_by_horizon[horizon])
+            p1_rows: list[ResultRecord] = []
+            for idx, cid in enumerate(p1_ids):
+                p1_rows.extend(one(cpi, cid, 0.1 + 0.01 * idx))
+            pass1[horizon] = tuple(p1_rows)
+            locks[horizon] = V2HorizonLock(
+                horizon=horizon,
+                by_depth=pass1_lock(evaluations_from_records(
+                    pass1[horizon], {0: synthetic.fold(horizon, 0)}, cpi,
+                )),
+            )
+            for case in ("cpi_only", "forecast_all"):
+                cell = Cell(horizon=horizon, supervision=case)
+                p2_ids = tuple(row.candidate_id for row in registry.pass2_by_cell[(horizon, case)])
+                p2_rows: list[ResultRecord] = []
+                for idx, cid in enumerate(p2_ids):
+                    p2_rows.extend(one(cell, cid, 0.5 + 0.01 * idx))
+                pass2[(horizon, case)] = tuple(p2_rows)
+                winners[(horizon, case)] = p2_ids[0]
+        prepared = V2Selection(
+            plan_digest=expected.plan_digest, registry_digest=expected.registry_digest,
+            device="cpu", pass1=pass1, pass1_evaluations={}, locks=locks,
+            pass2=pass2, pass2_evaluations={}, winners=winners, development_run=True,
+        )
+
+        def fake_dispatch(
+            jobs: list[tuple[object, ...]], *, workers: int, progress: str | None = None,
+        ) -> list[ResultRecord]:
+            del workers, progress
+            out: list[ResultRecord] = []
+            for job in jobs:
+                config_id = str(job[4])
+                cell = job[3]
+                seed = int(job[5])  # type: ignore[arg-type]
+                fold_id = int(job[6])  # type: ignore[arg-type]
+                level = 0.1 if config_id.endswith("-G15") else 0.9
+                count = len(synthetic.fold(cell.horizon, fold_id).test_positions)
+                values = np.full(count, level, dtype=np.float64)
+                out.append(ResultRecord(
+                    cell=cell, config_id=config_id, seed=seed, folds=(fold_id,),  # type: ignore[arg-type]
+                    predictions=values, labels=np.zeros(count, dtype=np.float64), mask=np.ones(count, dtype=bool),
+                ))
+            return out
+
+        return {
+            "root": root,
+            "synthetic": synthetic,
+            "bundle_dir": bundle_dir,
+            "bundle": bundle,
+            "expect": expect,
+            "mase_path": mase_path,
+            "bench_root": bench_root,
+            "bench_freeze": bench_freeze,
+            "registry": registry,
+            "expected": expected,
+            "prepared": prepared,
+            "fake_dispatch": fake_dispatch,
+        }
+
+    def _base_argv(self, fx: dict[str, object], out_dir: Path) -> list[str]:
+        return [
+            "run-v2-validation",
+            "--screen", "power",
+            "--inputs", str(fx["bundle_dir"]),
+            "--v1-freeze", str(V1_FREEZE),
+            "--expect", str(fx["expect"]),
+            "--mase-reference", str(fx["mase_path"]),
+            "--selection", str(out_dir / "selection.json"),
+            "--freeze-out", str(out_dir / "freeze.json"),
+            "--freeze-id", "registered-validation-2026-12-v2.1",
+            "--device", "cpu",
+            "--workers", "1",
+            "--seconds-per-fit", "1.0",
+            "--allow-unregistered-device",
+        ]
+
+    def test_benchmark_root_flag_carries_recorded_rows_and_replays(self) -> None:
+        import contextlib
+        import io
+        import os
+
+        from abacus_core.model.artefacts import read_benchmark_freeze
+        from abacus_core.recorded_benchmarks import (
+            check_benchmark_freeze_matches_tuning,
+            load_recorded_benchmarks,
+            validation_target_digest,
+        )
+        from abacus_core.tuning import cli
+
+        fx = self._fixture()
+        out_dir = Path(str(fx["root"])) / "out_flag"
+        out_dir.mkdir()
+        real_loader = load_recorded_benchmarks
+        recorded_calls: list[dict[str, object]] = []
+
+        def spy_loader(*args: object, **kwargs: object) -> object:
+            recorded_calls.append({"args": args, "kwargs": kwargs})
+            return real_loader(*args, **kwargs)  # type: ignore[arg-type]
+
+        buf = io.StringIO()
+        clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("abacus_core.recorded_benchmarks.load_recorded_benchmarks", side_effect=spy_loader), \
+                mock.patch("abacus_core.tuning.power_launch._utc_now", return_value=STARTED), \
+                mock.patch("abacus_core.tuning.power_launch._run_v2_search", return_value=fx["prepared"]), \
+                mock.patch("abacus_core.tuning.v2_launch._dispatch", fx["fake_dispatch"]), \
+                mock.patch("abacus_core.benchmarks.bridge_baseline.bridge_benchmark", side_effect=AssertionError("fitted")), \
+                mock.patch("abacus_core.benchmarks.sarima_baseline.SARIMABenchmark.fit", side_effect=AssertionError("fitted")), \
+                mock.patch("abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark.fit", side_effect=AssertionError("fitted")), \
+                contextlib.redirect_stdout(buf):
+            rc = cli.main([*self._base_argv(fx, out_dir), "--benchmark-root", str(fx["bench_root"])])
+        self.assertEqual(rc, 0, buf.getvalue())
+
+        loaded = load_frozen(out_dir / "freeze.json")
+        v1_benchmarks = load_frozen(V1_FREEZE).benchmarks
+        self.assertEqual(len(loaded.benchmarks), 12)
+        self.assertEqual(loaded.benchmarks, v1_benchmarks)
+        self.assertEqual([b.to_dict() for b in loaded.benchmarks], [b.to_dict() for b in v1_benchmarks])
+
+        # Replay call explicitly passed computed validation target_digest.
+        self.assertEqual(len(recorded_calls), 1)
+        expected_target_digest = validation_target_digest(fx["bundle"])  # type: ignore[arg-type]
+        self.assertEqual(recorded_calls[0]["kwargs"].get("validation_target_digest"), expected_target_digest)
+
+        # Both the synthetic benchmark root and the committed v1 recorded root replay against this v2.1 freeze.
+        check_benchmark_freeze_matches_tuning(read_benchmark_freeze(Path(str(fx["bench_root"]))).configs, loaded)
+        replayed = load_recorded_benchmarks(
+            self.RECORDED_ROOT,
+            freeze_digest=read_benchmark_freeze(self.RECORDED_ROOT).digest,
+            periods=("validation", "test"),
+            tuning_freeze=loaded,
+        )
+        self.assertEqual(len(replayed.frame("sarima_univariate")), (4608 + 2736) // 6)
+
+    def test_abacus_bench_root_env_default_and_flag_precedence(self) -> None:
+        import contextlib
+        import io
+        import os
+
+        from abacus_core.tuning import cli
+
+        fx = self._fixture()
+        v1_benchmarks = load_frozen(V1_FREEZE).benchmarks
+        base_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+
+        # Env default used when --benchmark-root omitted.
+        out_env = Path(str(fx["root"])) / "out_env"
+        out_env.mkdir()
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {**base_env, "ABACUS_BENCH_ROOT": str(fx["bench_root"])}, clear=True), \
+                mock.patch("abacus_core.tuning.power_launch._utc_now", return_value=STARTED), \
+                mock.patch("abacus_core.tuning.power_launch._run_v2_search", return_value=fx["prepared"]), \
+                mock.patch("abacus_core.tuning.v2_launch._dispatch", fx["fake_dispatch"]), \
+                contextlib.redirect_stdout(buf):
+            rc = cli.main(self._base_argv(fx, out_env))
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(load_frozen(out_env / "freeze.json").benchmarks, v1_benchmarks)
+
+        # CLI flag overrides bad ABACUS_BENCH_ROOT.
+        out_override = Path(str(fx["root"])) / "out_override"
+        out_override.mkdir()
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {**base_env, "ABACUS_BENCH_ROOT": "/no/such/root"}, clear=True), \
+                mock.patch("abacus_core.tuning.power_launch._utc_now", return_value=STARTED), \
+                mock.patch("abacus_core.tuning.power_launch._run_v2_search", return_value=fx["prepared"]), \
+                mock.patch("abacus_core.tuning.v2_launch._dispatch", fx["fake_dispatch"]), \
+                contextlib.redirect_stdout(buf):
+            rc = cli.main([*self._base_argv(fx, out_override), "--benchmark-root", str(fx["bench_root"])])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(load_frozen(out_override / "freeze.json").benchmarks, v1_benchmarks)
+
+        # Empty ABACUS_BENCH_ROOT fails closed without fitting.
+        out_empty = Path(str(fx["root"])) / "out_empty"
+        out_empty.mkdir()
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {**base_env, "ABACUS_BENCH_ROOT": ""}, clear=True), \
+                mock.patch("abacus_core.tuning.power_launch.run_v21_validation", side_effect=AssertionError("fitted")), \
+                contextlib.redirect_stdout(buf):
+            rc = cli.main(self._base_argv(fx, out_empty))
+        self.assertEqual(rc, 1)
+        self.assertIn("ABACUS_BENCH_ROOT", buf.getvalue())
+
+    def test_without_flag_or_env_freeze_bytes_are_unchanged(self) -> None:
+        import contextlib
+        import io
+        import os
+
+        from abacus_core.tuning import cli
+        from abacus_core.tuning.power_launch import run_v21_validation
+        from abacus_core.tuning.providers import canonical_provider
+
+        fx = self._fixture()
+        out_cli = Path(str(fx["root"])) / "out_cli_default"
+        out_direct = Path(str(fx["root"])) / "out_direct_default"
+        out_cli.mkdir()
+        out_direct.mkdir()
+        clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("abacus_core.tuning.power_launch._utc_now", return_value=STARTED), \
+                mock.patch("abacus_core.tuning.power_launch._run_v2_search", return_value=fx["prepared"]), \
+                mock.patch("abacus_core.tuning.v2_launch._dispatch", fx["fake_dispatch"]), \
+                contextlib.redirect_stdout(buf):
+            rc = cli.main(self._base_argv(fx, out_cli))
+        self.assertEqual(rc, 0, buf.getvalue())
+
+        with mock.patch("abacus_core.tuning.power_launch._utc_now", return_value=STARTED), \
+                mock.patch("abacus_core.tuning.power_launch._run_v2_search", return_value=fx["prepared"]), \
+                mock.patch("abacus_core.tuning.v2_launch._dispatch", fx["fake_dispatch"]):
+            run_v21_validation(
+                canonical_provider(fx["bundle"].inputs),  # type: ignore[attr-defined]
+                fx["registry"],  # type: ignore[arg-type]
+                seconds_per_fit=1.0,
+                workers=1,
+                device="cpu",
+                selection_path=out_direct / "selection.json",
+                freeze_path=out_direct / "freeze.json",
+                freeze_id="registered-validation-2026-12-v2.1",
+                expected=fx["expected"],  # type: ignore[arg-type]
+                mase_reference=MASE,
+                bundle=fx["bundle"],  # type: ignore[arg-type]
+                benchmarks=(),
+                allow_unregistered_device=True,
+            )
+
+        self.assertEqual((out_cli / "freeze.json").read_bytes(), (out_direct / "freeze.json").read_bytes())
+        self.assertEqual(load_frozen(out_cli / "freeze.json").benchmarks, ())
+
+    def test_altered_panel_wrong_freeze_or_wrong_target_refuses_with_no_fit(self) -> None:
+        import contextlib
+        import io
+        import os
+        import shutil
+
+        from abacus_core.model.artefacts import PANEL
+        from abacus_core.tuning import cli
+
+        fx = self._fixture()
+        root = Path(str(fx["root"]))
+        clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+
+        def copy_bench(name: str) -> Path:
+            dest = root / name
+            shutil.copytree(Path(str(fx["bench_root"])), dest)
+            return dest
+
+        # 1. Altered validation panel byte (canonical CSV forecast change -> panel_digest mismatch).
+        root_a = copy_bench("root_a")
+        val_csv = root_a / "panels" / "benchmarks-validation" / PANEL
+        val_lines = val_csv.read_text(encoding="utf-8").splitlines(keepends=True)
+        val_cols = val_lines[1].split(",")
+        val_cols[8] = f"{float(val_cols[8]) + 1.0:.17g}"
+        val_lines[1] = ",".join(val_cols)
+        val_csv.write_text("".join(val_lines), encoding="utf-8")
+
+        # 2. Altered test panel byte (canonical CSV forecast change -> panel_digest mismatch).
+        root_b = copy_bench("root_b")
+        test_csv = root_b / "panels" / "benchmarks-test" / PANEL
+        test_lines = test_csv.read_text(encoding="utf-8").splitlines(keepends=True)
+        test_cols = test_lines[1].split(",")
+        test_cols[8] = f"{float(test_cols[8]) + 1.0:.17g}"
+        test_lines[1] = ",".join(test_cols)
+        test_csv.write_text("".join(test_lines), encoding="utf-8")
+
+        # 3. Wrong freeze digest (altered benchmarks/freeze.json -> test panel freeze_digest mismatch).
+        root_c = copy_bench("root_c")
+        freeze_file = root_c / "benchmarks" / "freeze.json"
+        rows = json.loads(freeze_file.read_text(encoding="utf-8"))
+        rows[0]["pooled_mse"] += 1.0
+        freeze_file.write_text(json.dumps(rows, sort_keys=True) + "\n", encoding="utf-8")
+
+        # 4. Wrong target digest: rebuild a valid bundle whose CPI level moved by 1e-3.
+        root_d = copy_bench("root_d")
+        bumped_levels = fx["synthetic"].canonical_inputs.levels.copy()  # type: ignore[attr-defined]
+        bumped_levels.iloc[45, 0] += 1e-3
+        bumped_inputs = replace(fx["synthetic"].canonical_inputs, levels=bumped_levels)  # type: ignore[arg-type,attr-defined]
+        bundle_x = root / "bundle_x"
+        write_bundle(
+            bumped_inputs, records_for(bumped_inputs), bundle_x,
+            code_commit=COMMIT, project_root=PROJECT_ROOT, screen=POWER_SCREEN,
+        )
+
+        # Root names (root_a..root_d, bundle_x) deliberately share no tokens with the asserted patterns.
+        cases = (
+            ("altered_val_panel", fx["bundle_dir"], root_a, r"validation panel at .*panel_digest"),
+            ("altered_test_panel", fx["bundle_dir"], root_b, r"test panel at .*panel_digest"),
+            ("wrong_freeze_digest", fx["bundle_dir"], root_c, r"benchmarks-test: freeze_digest mismatch"),
+            (
+                "wrong_target_digest",
+                bundle_x,
+                root_d,
+                r"benchmarks-validation: target_digest is [0-9a-f]{64}, not [0-9a-f]{64}",
+            ),
+        )
+        for label, inputs_dir, b_root, pattern in cases:
+            with self.subTest(case=label):
+                out_dir = root / f"out_{label}"
+                out_dir.mkdir()
+                argv = [
+                    "run-v2-validation",
+                    "--screen", "power",
+                    "--inputs", str(inputs_dir),
+                    "--v1-freeze", str(V1_FREEZE),
+                    "--expect", str(fx["expect"]),
+                    "--mase-reference", str(fx["mase_path"]),
+                    "--selection", str(out_dir / "selection.json"),
+                    "--freeze-out", str(out_dir / "freeze.json"),
+                    "--freeze-id", "registered-validation-2026-12-v2.1",
+                    "--device", "cpu",
+                    "--workers", "1",
+                    "--seconds-per-fit", "1.0",
+                    "--allow-unregistered-device",
+                    "--benchmark-root", str(b_root),
+                ]
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, clean_env, clear=True), \
+                        mock.patch("abacus_core.tuning.power_launch.run_v21_validation", side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.bridge_baseline.bridge_benchmark", side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.sarima_baseline.SARIMABenchmark.fit", side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark.fit", side_effect=AssertionError("fitted")), \
+                        contextlib.redirect_stdout(buf):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 1, buf.getvalue())
+                self.assertRegex(buf.getvalue(), pattern)
+                self.assertFalse((out_dir / "freeze.json").exists())
+
+    def test_consistently_resealed_different_benchmark_root_refuses_with_no_fit(self) -> None:
+        import contextlib
+        import io
+        import os
+
+        import pandas as pd
+        from abacus_core.benchmarks.tuning import FrozenConfig
+        from abacus_core.model.ar_skip import ANNUALISATION
+        from abacus_core.model.artefacts import (
+            PANEL_COLUMNS,
+            read_benchmark_freeze,
+            read_panel,
+            write_benchmark_freeze,
+            write_panel,
+        )
+        from abacus_core.timing import scoreable_validation_origins
+        from abacus_core.tuning import cli
+
+        fx = self._fixture()
+        root = Path(str(fx["root"]))
+        bundle = fx["bundle"]
+        clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
+
+        # Build a valid, consistently resealed benchmark root with a different ("sarima", 6) winner.
+        resealed = root / "resealed_bench_root"
+        resealed.mkdir()
+        real_configs = read_benchmark_freeze(self.RECORDED_ROOT).configs
+        swapped = [
+            FrozenConfig("sarima", 6, "S99", "f" * 64, 1.23) if (fam, h) == ("sarima", 6) else cfg
+            for (fam, h), cfg in real_configs.items()
+        ]
+        write_benchmark_freeze(resealed, swapped)
+        resealed_freeze = read_benchmark_freeze(resealed)
+
+        val_rows = []
+        val_scales = []
+        cpi_levels = bundle.inputs.levels[bundle.inputs.cpi_node]  # type: ignore[attr-defined]
+        for h in HORIZONS:
+            trim = scoreable_validation_origins(
+                bundle.inputs.folds[h], h, label_bound=bundle.inputs.label_bound,  # type: ignore[attr-defined]
+            )
+            fold_by_pos = {
+                pos: fold.fold_id
+                for fold in bundle.inputs.folds[h]  # type: ignore[attr-defined]
+                for pos in fold.test_positions
+            }
+            for pos, origin in zip(trim.positions, trim.origins, strict=True):
+                target_val = (ANNUALISATION / h) * (float(cpi_levels.iloc[pos + h]) - float(cpi_levels.iloc[pos]))
+                val_rows.append({
+                    "model_id": "matched_rw", "case": "cpi_only", "arm": "arm1", "config_id": "matched_rw",
+                    "fold_id": fold_by_pos[pos], "h": h, "origin": pd.Timestamp(origin).normalize(),
+                    "target_value": target_val, "forecast": target_val + 0.1, "scored": True,
+                })
+            val_scales.extend({"fold_id": fid, "h": h, "scale": 1.0} for fid in trim.fold_ids)
+        write_panel(
+            pd.DataFrame(val_rows, columns=PANEL_COLUMNS),
+            pd.DataFrame(val_scales),
+            resealed,
+            name="benchmarks-validation",
+            period="validation",
+            code_commit=COMMIT,
+            freeze_digest=None,
+        )
+        test_rows = [
+            {
+                "model_id": model_id, "case": "cpi_only", "arm": "arm1", "config_id": model_id,
+                "fold_id": 40, "h": h, "origin": pd.Timestamp("2012-01-31"),
+                "target_value": 2.0, "forecast": 2.1, "scored": True,
+            }
+            for h in HORIZONS
+            for model_id in ("matched_rw", "bridge_regression", "sarima_univariate", "xgboost_full_pool")
+        ]
+        write_panel(
+            pd.DataFrame(test_rows, columns=PANEL_COLUMNS),
+            pd.DataFrame([{"fold_id": 40, "h": h, "scale": 1.0} for h in HORIZONS]),
+            resealed,
+            name="benchmarks-test",
+            period="test",
+            code_commit=COMMIT,
+            freeze_digest=resealed_freeze.digest,
+        )
+        # Confirm the resealed root is internally consistent on its own.
+        read_panel(resealed / "panels" / "benchmarks-validation", freeze_digest=None)
+        read_panel(resealed / "panels" / "benchmarks-test", freeze_digest=resealed_freeze.digest)
+
+        for screen, extra_args, launcher in (
+            ("power", ["--seconds-per-fit", "1.0"], "abacus_core.tuning.power_launch.run_v21_validation"),
+            ("original", [], "abacus_core.tuning.v2_launch.run_v2_validation"),
+        ):
+            with self.subTest(screen=screen):
+                out_dir = root / f"out_resealed_{screen}"
+                out_dir.mkdir()
+                argv = [
+                    "run-v2-validation",
+                    "--screen", screen,
+                    "--inputs", str(fx["bundle_dir"]),
+                    "--v1-freeze", str(V1_FREEZE),
+                    "--expect", str(fx["expect"]),
+                    "--mase-reference", str(fx["mase_path"]),
+                    "--selection", str(out_dir / "selection.json"),
+                    "--freeze-out", str(out_dir / "freeze.json"),
+                    "--freeze-id", "registered-validation-2026-12-v2.1",
+                    "--device", "cpu",
+                    "--workers", "1",
+                    "--allow-unregistered-device",
+                    "--benchmark-root", str(resealed),
+                    *extra_args,
+                ]
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, clean_env, clear=True), \
+                        mock.patch(launcher, side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.bridge_baseline.bridge_benchmark", side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.sarima_baseline.SARIMABenchmark.fit", side_effect=AssertionError("fitted")), \
+                        mock.patch("abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark.fit", side_effect=AssertionError("fitted")), \
+                        contextlib.redirect_stdout(buf):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 1, buf.getvalue())
+                self.assertRegex(buf.getvalue(), r"S99|does not match")
+                self.assertFalse((out_dir / "freeze.json").exists())
 
 
 if __name__ == "__main__":

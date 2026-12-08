@@ -4392,6 +4392,8 @@ from abacus_core.tuning.oos import load_authority
 
 T6A_TEST_PERIOD = False
 T6A_FREEZE_RECORD = None
+if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_SENTINEL") == "1":
+    raise ValueError("ABACUS_6A_FULL=1 cannot be combined with ABACUS_6A_SENTINEL=1")
 if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD", "test") == "test":
     if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
         raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
@@ -5111,12 +5113,12 @@ if t6p_out:
         raise ValueError(f"ABACUS_6A_SCREEN must be 'original' or 'power', not {t6p_screen!r}")
     t6p_clock = time.perf_counter()
     if t6p_screen == "power":
-        from abacus_core.tuning.power_screen import build_power_graph
-        t6p_jobs = [(key, floor) for key in t6p_keys for floor in DF_FLOORS]
-        t6p_records = tuple(parallel_map(
-            lambda job: build_power_graph(t6p_pairs[job[0]], t6p_definitions, floor=job[1]),
-            t6p_jobs, GRAPH_WORKERS,
-        ))
+        from abacus_core.tuning.power_screen import build_power_graphs_for_floors
+        t6p_built = parallel_map(                              # one worker per (horizon, fold): three floors share one raw-pair cache
+            lambda key: build_power_graphs_for_floors(t6p_pairs[key], t6p_definitions),
+            t6p_keys, GRAPH_WORKERS,
+        )
+        t6p_records = tuple(record for group in t6p_built for record in group)
     else:
         # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
         # samples, so those keys are discovered and added before the read-only cache is used.
@@ -5210,7 +5212,7 @@ from abacus_core.tuning.handoff import resolve_arm1_handoff
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
 T6A_CASES = ("cpi_only", "forecast_all")
-if os.environ.get("ABACUS_6A_FULL") == "1":
+if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_SENTINEL") != "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     T6A_ARMS = tuple(arm.strip() for arm in os.environ.get("ABACUS_6A_ARMS", "arm1").split(","))
@@ -5686,10 +5688,16 @@ else:
 # so this cell stays off and does not start the search. Supply the setup-cell globals first.
 import os
 
-from abacus_core.tuning.v2_launch import run_v2_validation
+from abacus_core.tuning.v2_launch import run_v2_sentinel, run_v2_validation  # noqa: E402  # notebook cell imports locally; cell is executed standalone
 from abacus_core.tuning.v2_registry import build_v2_registry
 
-if os.environ.get("ABACUS_6A_NETWORK") == "v2" and os.environ.get("ABACUS_6A_FULL") != "1":
+if os.environ.get("ABACUS_6A_SENTINEL") == "1":
+    t6a_v2_sentinel = run_v2_sentinel(
+        bundle=globals().get("t6p_loaded"),
+        run_root=globals().get("T6A_ROOT"),
+        validation_options=globals().get("v2_validation_options"),
+    )
+elif os.environ.get("ABACUS_6A_NETWORK") == "v2" and os.environ.get("ABACUS_6A_FULL") != "1":
     if "v2_cell_settings" not in globals() or "v2_validation_options" not in globals():
         raise RuntimeError(
             "Set v2_cell_settings and v2_validation_options in a setup cell before enabling v2; "

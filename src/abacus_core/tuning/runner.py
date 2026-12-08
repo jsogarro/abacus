@@ -36,7 +36,7 @@ WHAT DOES NOT PROPAGATE
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -49,6 +49,7 @@ from ..model.fold_fit import (
     fit_one_fold,
     screen_head,
 )
+from ..model.training import TrainingDivergence
 from ..timing import FoldWindow
 from .protocol import Cell
 from .providers import DataProvider
@@ -175,6 +176,7 @@ class ProviderStagedRunner:
             return _incomplete_record(cell, config_id, seed, fold_id)
         return _complete_record(cell, config_id, seed, fold_id, result)
 
+    @overload
     def run_spec(
         self,
         cell: Cell,
@@ -186,7 +188,37 @@ class ProviderStagedRunner:
         neural: NeuralSpec,
         lam: float,
         floor: int,
-    ) -> ResultRecord:
+        with_losses: Literal[False] = False,
+    ) -> ResultRecord: ...
+
+    @overload
+    def run_spec(
+        self,
+        cell: Cell,
+        config_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+        *,
+        head: HeadSpec,
+        neural: NeuralSpec,
+        lam: float,
+        floor: int,
+        with_losses: Literal[True],
+    ) -> tuple[ResultRecord, NDArray[np.float64]]: ...
+
+    def run_spec(  # noqa: PLR0913  # keyword-only fit specification parameters
+        self,
+        cell: Cell,
+        config_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+        *,
+        head: HeadSpec,
+        neural: NeuralSpec,
+        lam: float,
+        floor: int,
+        with_losses: bool = False,
+    ) -> ResultRecord | tuple[ResultRecord, NDArray[np.float64]]:
         """Fit one already-decoded ``NeuralSpec``. Used by the v2 Pass 2 path."""
         if len(folds) != 1:
             raise ContractViolation(
@@ -203,9 +235,48 @@ class ProviderStagedRunner:
             result = fit_one_fold(
                 inputs, head=head, neural=neural, lam=lam, seed=seed, device=self.device,
             )
-        except FloatingPointError:
-            return _incomplete_record(cell, config_id, seed, fold_id)
-        return _complete_record(cell, config_id, seed, fold_id, result)
+        except FloatingPointError as error:
+            record = _incomplete_record(cell, config_id, seed, fold_id)
+            if with_losses:
+                partial = error.losses if isinstance(error, TrainingDivergence) else ()
+                return record, np.asarray(partial, dtype=np.float64)
+            return record
+        record = _complete_record(cell, config_id, seed, fold_id, result)
+        if with_losses:
+            return record, np.asarray(result.losses, dtype=np.float64)
+        return record
+
+    @overload
+    def run_checkpoints(
+        self,
+        cell: Cell,
+        base_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+        *,
+        head: HeadSpec,
+        neural: NeuralSpec,
+        lam: float,
+        floor: int,
+        checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
+        with_losses: Literal[False] = False,
+    ) -> tuple[ResultRecord, ...]: ...
+
+    @overload
+    def run_checkpoints(
+        self,
+        cell: Cell,
+        base_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+        *,
+        head: HeadSpec,
+        neural: NeuralSpec,
+        lam: float,
+        floor: int,
+        checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
+        with_losses: Literal[True],
+    ) -> tuple[tuple[ResultRecord, ...], NDArray[np.float64]]: ...
 
     def run_checkpoints(
         self,
@@ -219,7 +290,8 @@ class ProviderStagedRunner:
         lam: float,
         floor: int,
         checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
-    ) -> tuple[ResultRecord, ...]:
+        with_losses: bool = False,
+    ) -> tuple[ResultRecord, ...] | tuple[tuple[ResultRecord, ...], NDArray[np.float64]]:
         """One 200-epoch fit, one ``ResultRecord`` per checkpoint (DU-020).
 
         A checkpoint the fit reached is complete. A checkpoint after a
@@ -265,7 +337,10 @@ class ProviderStagedRunner:
                     complete=True,
                 )
             )
-        return tuple(records)
+        out = tuple(records)
+        if with_losses:
+            return out, np.asarray(result.losses, dtype=np.float64)
+        return out
 
     def run_head_screen(self, horizon: int, head_id: str) -> HeadScreenRecord:
         """Screen one A.7.1 head profile across every fold at ``horizon``."""

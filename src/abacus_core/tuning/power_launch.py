@@ -10,22 +10,23 @@ does not call them on real folds.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, cast
 
 import pandas as pd
 
 from ..experiment_contracts import ContractViolation, ExperimentRun
-from ..timing import FoldWindow
 from ..model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS
 from ..model.run_specs import RunSpec, budget_hours
-from ..model.walkforward import FitResult as WalkFit, FoldInputs, RunKey, batches_for_shared_inputs
+from ..model.walkforward import FitResult as WalkFit
+from ..model.walkforward import FoldInputs, RunKey, batches_for_shared_inputs
+from ..timing import FoldWindow
 from .bundle import LoadedBundle, code_digest, fold_graph_from_record, load_bundle, write_bundle
 from .candidate_ids import profile_lambda
 from .freeze import (
@@ -39,9 +40,14 @@ from .freeze import (
     write_freeze,
 )
 from .freeze_build import (
-    SELECTION_SEAL_FIELD, build_freeze, selection_receipt_path, selection_seal, write_selection_receipt,
+    SELECTION_SEAL_FIELD,
+    build_freeze,
+    selection_receipt_path,
+    selection_seal,
+    write_selection_receipt,
 )
 from .graph import GraphRecord
+from .job_records import JobRecordStore, device_class_string
 from .power_registry import (
     POWER_SCREEN,
     SCREEN_POLICY,
@@ -60,7 +66,7 @@ from .power_screen import (
     feasibility_mde,
 )
 from .protocol import HORIZONS, VALIDATION_FOLD_IDS, VALIDATION_SEEDS, Cell, scoring_membership
-from .providers import CanonicalInputs, DataProvider, canonical_provider
+from .providers import CanonicalInputs, DataProvider, RealDataProvider, canonical_provider
 from .runner import ProviderStagedRunner
 from .search import ResultRecord, _retain_baseline_plus_best
 from .selection import Evaluation, select_min_mse
@@ -71,7 +77,13 @@ from .v2_launch import (
     _run_v2_search,
     evaluations_from_records,
 )
-from .v2_registry import V2Registry, decode_pass1_id, decode_pass2_id, profile_from_pass2, v2_search_plan
+from .v2_registry import (
+    V2Registry,
+    decode_pass1_id,
+    decode_pass2_id,
+    profile_from_pass2,
+    v2_search_plan,
+)
 
 __all__ = (
     "V11Selection",
@@ -249,6 +261,18 @@ def _v11_profile(candidate_id: str, head_id: str) -> tuple[str, int]:
     return body[len(prefix):], int(floor_text)
 
 
+def _prepare_output_paths(selection_path: str | Path, freeze_path: str | Path) -> tuple[Path, Path]:
+    """Refuse existing selection/receipt/freeze destinations and create their parent dirs."""
+    sel_path = Path(selection_path)
+    frz_path = Path(freeze_path)
+    for destination in (sel_path, selection_receipt_path(sel_path), frz_path):
+        if destination.exists() or destination.is_symlink():
+            raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
+    sel_path.parent.mkdir(parents=True, exist_ok=True)
+    frz_path.parent.mkdir(parents=True, exist_ok=True)
+    return sel_path, frz_path
+
+
 def _commit_recorded_selection(
     document: dict[str, object],
     *,
@@ -262,10 +286,7 @@ def _commit_recorded_selection(
     allow_unregistered_device: bool,
 ) -> FreezeRecord:
     """Seal the selection, write its receipt, then ``build_freeze`` and ``write_freeze``."""
-    path = Path(selection_path)
-    for destination in (path, selection_receipt_path(path), Path(freeze_path)):
-        if destination.exists() or destination.is_symlink():
-            raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
+    path, _freeze = _prepare_output_paths(selection_path, freeze_path)
     document[SELECTION_SEAL_FIELD] = selection_seal(document)
     payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
     path.write_bytes(payload)
@@ -765,6 +786,7 @@ def run_v21_validation(
     benchmarks: Sequence[BenchmarkFreeze] = (),
     allow_unregistered_device: bool = False,
     started_at_utc: str | None = None,
+    record_dir: str | Path | None = None,
 ) -> V21Selection:
     """Pass 1 + Pass 2 at floor 30, then two new floor rows at the Pass 2 winner.
 
@@ -781,6 +803,12 @@ def run_v21_validation(
     provider = _provider_for_power_validation(
         provider, loaded, allow_unregistered_device=allow_unregistered_device,
     )
+    if record_dir is not None and not (
+        isinstance(provider, RealDataProvider) and provider.inputs is loaded.inputs
+    ):
+        raise ContractViolation(
+            "record_dir requires the bundle's canonical provider so stored records match the bundle digest"
+        )
     if expected.variant is None or (expected.variant.network, expected.variant.screen) != ("v2", "power"):
         raise ContractViolation("v2.1 validation requires a power-screen v2 expected context")
     if expected.manifests is None or expected.manifests.code_digest != loaded.manifest.code_digest or (
@@ -813,6 +841,7 @@ def run_v21_validation(
                 if actual_months != registered_months:
                     raise ContractViolation(f"horizon {horizon} fold {fold.fold_id} is not a registered quarter")
             scoring_membership(folds, horizon)
+    _prepare_output_paths(selection_path, freeze_path)
     started = started_at_utc or _utc_now()
     n_folds = {horizon: len(provider.fold_ids(horizon)) for horizon in HORIZONS}
     n_pass2 = _pass2_new_fits(registry, n_folds)
@@ -830,14 +859,35 @@ def run_v21_validation(
         f"pass2_fits={int(budget['pass2_fits'])} floor_cross_fits={int(budget['floor_cross_fits'])} "
         f"hours={budget['hours']:.6g} workers={int(budget['workers'])}"
     )
-    v2 = _run_v2_search(
-        provider, registry, workers=workers, device=device,
-        plan_digest=plan_digest or expected.plan_digest,
-        registry_digest=registry_digest or expected.registry_digest,
-        pass1_epochs=V2_MAX_EPOCHS, checkpoints=V2_EPOCH_CHECKPOINTS,
-        seconds_per_fit=seconds_per_fit,
-        allow_unregistered_device=allow_unregistered_device,
+    store = (
+        None
+        if record_dir is None
+        else JobRecordStore(
+            record_dir,
+            bundle_digest=loaded.manifest.content_digest,
+            code_digest=loaded.manifest.code_digest,
+            device_class=device_class_string(device),
+        )
     )
+    if store is None:
+        v2 = _run_v2_search(
+            provider, registry, workers=workers, device=device,
+            plan_digest=plan_digest or expected.plan_digest,
+            registry_digest=registry_digest or expected.registry_digest,
+            pass1_epochs=V2_MAX_EPOCHS, checkpoints=V2_EPOCH_CHECKPOINTS,
+            seconds_per_fit=seconds_per_fit,
+            allow_unregistered_device=allow_unregistered_device,
+        )
+    else:
+        v2 = _run_v2_search(
+            provider, registry, workers=workers, device=device,
+            plan_digest=plan_digest or expected.plan_digest,
+            registry_digest=registry_digest or expected.registry_digest,
+            pass1_epochs=V2_MAX_EPOCHS, checkpoints=V2_EPOCH_CHECKPOINTS,
+            seconds_per_fit=seconds_per_fit,
+            allow_unregistered_device=allow_unregistered_device,
+            record_store=store,
+        )
     runner = ProviderStagedRunner(provider=provider, device=device)
     floor_cross: dict[tuple[int, str], tuple[ResultRecord, ...]] = {}
     winners: dict[tuple[int, str], str] = {}
@@ -860,9 +910,15 @@ def run_v21_validation(
                         "fit", provider, device, cell, config_id, seed, fold_id,
                         head, neural, lam, floor,
                     ))
-        collected = [result for result in _dispatch(
-            jobs, workers=workers, progress=f"v2.1 floor-cross h={horizon} {case}",
-        )]
+        dispatched = (
+            _dispatch(jobs, workers=workers, progress=f"v2.1 floor-cross h={horizon} {case}")
+            if store is None
+            else _dispatch(
+                jobs, workers=workers, progress=f"v2.1 floor-cross h={horizon} {case}",
+                record_store=store,
+            )
+        )
+        collected = list(dispatched)
         records = tuple(_sorted_records(collected))  # type: ignore[arg-type]
         floor_cross[(horizon, case)] = records
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}

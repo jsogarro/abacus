@@ -24,8 +24,7 @@ def check_device(device: str) -> None:
         raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
 
 
-def _driver_version() -> str | None:
-    """The NVIDIA driver version from NVML, else from ``nvidia-smi``, else None (neither could be read)."""
+def _nvml_driver_version() -> str | None:
     try:
         nvml = importlib.import_module("pynvml")
         nvml.nvmlInit()
@@ -34,14 +33,33 @@ def _driver_version() -> str | None:
         finally:
             nvml.nvmlShutdown()
         return version.decode() if isinstance(version, bytes) else str(version)
-    except Exception:   # best effort: fall through to nvidia-smi, then to None, and the fit goes on
-        pass
+    except Exception:  # noqa: BLE001  # slop-ok: swallowed-exception best-effort NVML lookup; fall back to nvidia-smi
+        return None
+
+
+def _driver_version() -> str | None:
+    """The NVIDIA driver version from NVML, else from ``nvidia-smi``, else None (neither could be read)."""
+    nvml_version = _nvml_driver_version()
+    if nvml_version is not None:
+        return nvml_version
     try:
         done = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
                               capture_output=True, text=True, check=True, timeout=30)
-        return done.stdout.strip().splitlines()[0].strip() or None
-    except Exception:
+        lines = done.stdout.strip().splitlines()
+        return lines[0].strip() or None if lines else None
+    except Exception:  # noqa: BLE001  # slop-ok: swallowed-exception best-effort nvidia-smi lookup; return None on any error
         return None
+
+
+def cuda_device_class(gpu_name: str) -> dict[str, str | None]:
+    """Build the CUDA device-class mapping for a known ``gpu_name`` without touching CUDA."""
+    return {
+        "device": "cuda",
+        "gpu_name": gpu_name,
+        "cuda": torch.version.cuda,
+        "torch": torch.__version__,
+        "driver": _driver_version(),
+    }
 
 
 def device_class(device: str) -> dict[str, str | None]:
@@ -52,8 +70,7 @@ def device_class(device: str) -> dict[str, str | None]:
     check_device(device)
     if device == "cpu":
         return {"device": "cpu", "torch": torch.__version__}
-    return {"device": "cuda", "gpu_name": torch.cuda.get_device_name(0), "cuda": torch.version.cuda,
-            "torch": torch.__version__, "driver": _driver_version()}
+    return cuda_device_class(torch.cuda.get_device_name(0))
 
 
 def require_cuda_ready() -> None:

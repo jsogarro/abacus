@@ -71,3 +71,6 @@ disallow_untyped_calls = false
 init_typed = true
 init_forbid_extra = true
 warn_required_dynamic_aliases = true
+
+[tool.ruff]
+extend-exclude = ["notebook/Abacus_Unified_STGNN_FINAL.py"]
