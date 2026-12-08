@@ -65,6 +65,9 @@ UNRESOLVED_STATUSES = {
     "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
     "destroy_requested", "destroy_uncertain",
 }
+RUNNING_BOX_STATUSES = {
+    "creating", "provisioning", "ready", "start_requested", "start_uncertain",
+}
 STATE_STATUSES = {
     "creating", "create_uncertain", "provisioning", "ready", "readiness_failed",
     "readiness_timeout", "stop_requested", "stop_uncertain", "stopped",
@@ -1128,13 +1131,12 @@ def _parse_user_credit(output: str) -> Decimal:
 
 def _validate_credit_gate_args(
     *,
-    check_credit: bool,
     planned_hours: float | None,
     planned_boxes: int | None,
     pilot_usd: float | None,
     default_planned_hours: float | int,
 ) -> tuple[Decimal, int, Decimal]:
-    if (check_credit or planned_boxes is not None or pilot_usd is not None) and planned_hours is None:
+    if (planned_boxes is not None or pilot_usd is not None) and planned_hours is None:
         raise PlanError("credit gate requires --planned-hours")
     effective_hours = default_planned_hours if planned_hours is None else planned_hours
     if not _is_number(effective_hours) or not math.isfinite(float(effective_hours)) or float(effective_hours) <= 0:
@@ -1149,7 +1151,57 @@ def _validate_credit_gate_args(
 
 
 CREDIT_GATE_USABLE_FRACTION = Decimal("0.85")
-CREDIT_GATE_RESERVE_FRACTION = Decimal("0.15")
+
+
+def _remaining_hours_for_box(state: dict[str, Any], max_hours: float, now: datetime) -> float:
+    deadline = state.get("runtime_deadline")
+    if isinstance(deadline, str):
+        try:
+            return max(0.0, (datetime.fromisoformat(deadline) - now).total_seconds() / 3600.0)
+        except ValueError:
+            pass
+    running_since = state.get("running_since")
+    if isinstance(running_since, str):
+        try:
+            elapsed = max(0.0, (now - datetime.fromisoformat(running_since)).total_seconds() / 3600.0)
+            return max(0.0, max_hours - elapsed)
+        except ValueError:
+            pass
+    return max_hours
+
+
+def _other_running_boxes_remaining_burn(current_state_path: Path, now: datetime) -> Decimal:
+    """Sum hourly * remaining_hours across every other running tracked box state file."""
+    current_resolved = current_state_path.expanduser().resolve(strict=False)
+    search_dirs = {DEFAULT_STATE.expanduser().resolve(strict=False).parent, current_resolved.parent}
+    seen_files: set[Path] = set()
+    total_burn = Decimal(0)
+    for directory in sorted(search_dirs):
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        try:
+            entries = sorted(directory.glob("*.json"))
+        except OSError:
+            continue
+        for candidate in entries:
+            resolved = candidate.resolve(strict=False)
+            if resolved == current_resolved or resolved in seen_files:
+                continue
+            seen_files.add(resolved)
+            try:
+                state = _load_state(candidate)
+            except PlanError:
+                continue
+            if state is None or state.get("status") not in RUNNING_BOX_STATUSES:
+                continue
+            offer = state.get("selected_offer") or {}
+            hourly = offer.get("dph_total_usd_per_hour")
+            max_hours = offer.get("configured_max_runtime_hours")
+            if not _is_number(hourly) or float(hourly) <= 0 or not _is_number(max_hours) or float(max_hours) <= 0:
+                continue
+            remaining = _remaining_hours_for_box(state, float(max_hours), now)
+            total_burn += Decimal(str(hourly)) * Decimal(str(remaining))
+    return total_burn
 
 
 def _check_credit_gate(
@@ -1158,30 +1210,40 @@ def _check_credit_gate(
     planned_hours: Decimal,
     planned_boxes: int,
     pilot_usd: Decimal,
+    state_path: Path,
+    now: datetime,
     binary: str,
     runner: Any,
 ) -> dict[str, Any]:
     credit = _parse_user_credit(_run_cli(binary, ["show", "user", "--raw"], runner=runner))
     hourly = Decimal(str(offer["dph_total"]))
-    projected_spend = hourly * planned_hours * Decimal(planned_boxes) + pilot_usd
+    new_box_spend = hourly * planned_hours * Decimal(planned_boxes) + pilot_usd
+    other_burn = _other_running_boxes_remaining_burn(state_path, now)
+    projected_spend = new_box_spend + other_burn
+    reserve_fraction = Decimal("1") - CREDIT_GATE_USABLE_FRACTION
+    usable_pct = int(CREDIT_GATE_USABLE_FRACTION * Decimal("100"))
+    reserve_pct = int(reserve_fraction * Decimal("100"))
     usable_credit = credit * CREDIT_GATE_USABLE_FRACTION
-    reserve = credit * CREDIT_GATE_RESERVE_FRACTION
+    reserve = credit * reserve_fraction
     passed = projected_spend <= usable_credit
     status = "PASS" if passed else "FAIL"
+    other_note = f", other_running_burn=${other_burn:.2f}" if other_burn > 0 else ""
     print(
-        f"Credit gate {status}: credit=${credit:.2f}, projected_spend=${projected_spend:.2f}, "
-        f"reserve=${reserve:.2f} (15%), usable=${usable_credit:.2f}",
+        f"Credit gate {status}: credit=${credit:.2f}, projected_spend=${projected_spend:.2f}"
+        f"{other_note}, reserve=${reserve:.2f} ({reserve_pct}%), usable=${usable_credit:.2f}",
         file=sys.stderr,
     )
     if not passed:
         raise PlanError(
-            f"credit gate FAIL: projected spend ${projected_spend:.2f} exceeds 85% of account credit "
-            f"${credit:.2f} (usable ${usable_credit:.2f}, reserve ${reserve:.2f}); no rental was attempted"
+            f"credit gate FAIL: projected spend ${projected_spend:.2f}{other_note} exceeds "
+            f"{usable_pct}% of account credit ${credit:.2f} "
+            f"(usable ${usable_credit:.2f}, reserve ${reserve:.2f}); no rental was attempted"
         )
     return {
         "status": "PASS",
         "credit_usd": float(round(credit, 2)),
         "projected_spend_usd": float(round(projected_spend, 2)),
+        "other_running_boxes_burn_usd": float(round(other_burn, 2)),
         "reserve_usd": float(round(reserve, 2)),
         "usable_credit_usd": float(round(usable_credit, 2)),
     }
@@ -1530,10 +1592,9 @@ def run_create(
     offer_id: int,
     *,
     acknowledge_manual_runtime: bool = False,
-    state_file: Path | None = None,
+    state_file: Path = DEFAULT_STATE,
     allow_custom_state_file: bool = False,
     no_price_ceiling: bool = False,
-    check_credit: bool = False,
     planned_hours: float | None = None,
     planned_boxes: int | None = None,
     pilot_usd: float | None = None,
@@ -1543,9 +1604,10 @@ def run_create(
     poll_interval_seconds: int = 10,
     sleeper: Any = time.sleep,
     monotonic: Any = time.monotonic,
-    clock: Any = _utc_now,
+    clock: Any = None,
 ) -> dict[str, Any]:
     """Create at most one matching resource, retaining identity across uncertainty."""
+    clock_fn = _utc_now if clock is None else clock
     if acknowledge_manual_runtime is not True:
         raise PlanError(
             "create requires explicit --acknowledge-manual-runtime: configured runtime and "
@@ -1556,21 +1618,19 @@ def run_create(
         raise PlanError("offer ID must be a positive integer")
     _check_polling(readiness_timeout_seconds, poll_interval_seconds)
     hours_dec, boxes_int, pilot_dec = _validate_credit_gate_args(
-        check_credit=check_credit,
         planned_hours=planned_hours,
         planned_boxes=planned_boxes,
         pilot_usd=pilot_usd,
         default_planned_hours=config["rental"]["max_runtime_hours"],
     )
-    effective_state = DEFAULT_STATE if state_file is None else state_file
-    requested_state = effective_state.expanduser().resolve(strict=False)
+    requested_state = state_file.expanduser().resolve(strict=False)
     account_state = DEFAULT_STATE.expanduser().resolve(strict=False)
     if not allow_custom_state_file and requested_state != account_state:
         raise PlanError(
             "create must use the account-wide default state file; custom state paths can lose "
             "unresolved create requests and allow duplicate rentals"
         )
-    path = _validated_state_path(effective_state)
+    path = _validated_state_path(state_file)
     with _state_lock(path):
         return _run_create_locked(
             config,
@@ -1584,7 +1644,7 @@ def run_create(
             poll_interval_seconds=poll_interval_seconds,
             sleeper=sleeper,
             monotonic=monotonic,
-            clock=clock,
+            clock=clock_fn,
         )
 
 
@@ -1751,6 +1811,8 @@ def _run_create_locked(
             planned_hours=hours_dec,
             planned_boxes=boxes_int,
             pilot_usd=pilot_dec,
+            state_path=state_path,
+            now=clock(),
             binary=binary,
             runner=runner,
         )
@@ -1879,28 +1941,27 @@ def _manual_runtime_note() -> str:
 def run_status(
     config: dict[str, Any],
     *,
-    state_file: Path | None = None,
+    state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     clock: Any = _utc_now,
 ) -> dict[str, Any]:
-    """Report live status and rate for only the recorded instance."""
-    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
-    with _state_lock(path):
-        _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
-        state, instance = _resolve_state_instance(
-            config, path, binary=binary, runner=runner, require_resource_match=False
-        )
-        return {
-            "action": "status",
-            "instance_id": state["instance_id"],
-            "label": state["label"],
-            "actual_status": _status(instance),
-            "listed_hourly_usd": _num(instance, "dph_total"),
-            "requirements_match": _known_state_resource_matches(instance, state),
-            "cost_visibility": _cost_visibility(state, clock()),
-            "billing_note": _manual_runtime_note(),
-        }
+    """Report live status and rate for only the recorded instance (read-only; never blocked by another box's lock)."""
+    path = _validated_state_path(state_file)
+    _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
+    state, instance = _resolve_state_instance(
+        config, path, binary=binary, runner=runner, require_resource_match=False
+    )
+    return {
+        "action": "status",
+        "instance_id": state["instance_id"],
+        "label": state["label"],
+        "actual_status": _status(instance),
+        "listed_hourly_usd": _num(instance, "dph_total"),
+        "requirements_match": _known_state_resource_matches(instance, state),
+        "cost_visibility": _cost_visibility(state, clock()),
+        "billing_note": _manual_runtime_note(),
+    }
 
 
 def run_start(
@@ -1908,7 +1969,7 @@ def run_start(
     *,
     acknowledge_manual_runtime: bool = False,
     confirm_remaining_budget_reviewed: bool = False,
-    state_file: Path | None = None,
+    state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     readiness_timeout_seconds: int = 1200,
@@ -1930,7 +1991,7 @@ def run_start(
             "against an estimate, not your Vast bill; review remaining spend before each restart"
         )
     _check_polling(readiness_timeout_seconds, poll_interval_seconds)
-    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
+    path = _validated_state_path(state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state, instance = _resolve_state_instance(
@@ -2054,13 +2115,13 @@ def run_start(
 def run_stop(
     config: dict[str, Any],
     *,
-    state_file: Path | None = None,
+    state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Stop only the privately recorded resource and explain continuing storage charges."""
-    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
+    path = _validated_state_path(state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state, instance = _resolve_state_instance(
@@ -2152,7 +2213,7 @@ def run_destroy(
     output_dir: Path | None = None,
     run_name: str | None = None,
     box: str | None = None,
-    state_file: Path | None = None,
+    state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
 ) -> dict[str, Any]:
@@ -2163,7 +2224,7 @@ def run_destroy(
         raise PlanError("destroy requires explicit --ack-data-loss acknowledgement")
     if run_name is not None and not SAFE_RUN_NAME.fullmatch(run_name):
         raise PlanError("--run must contain 1-128 safe letters, digits, dots, underscores, or hyphens")
-    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
+    path = _validated_state_path(state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state, instance = _resolve_state_instance(
@@ -2176,12 +2237,15 @@ def run_destroy(
         if state["instance_id"] != instance_id or _instance_id(instance) != instance_id:
             raise PlanError("destroy target must exactly match the recorded instance ID")
         if not force_unverified:
-            if output_dir is None and run_name is None:
+            if output_dir is not None:
+                target_dir = output_dir
+            elif run_name is not None:
+                target_dir = _default_box_output_dir(box) / run_name
+            else:
                 raise PlanError(
                     "destroy refused: pass --output-dir PATH or --run NAME pointing to a VERIFIED output "
                     "directory (or pass --force-unverified in addition to --ack-data-loss)"
                 )
-            target_dir = output_dir if output_dir is not None else (_default_box_output_dir(box) / run_name)  # type: ignore[operator]
             _verify_output_marker(
                 target_dir,
                 expected_instance_id=instance_id,
@@ -2255,13 +2319,13 @@ def run_reconcile(
     *,
     confirm_no_instance_and_no_pending_create_after_review: str | None = None,
     confirm_instance_absent_after_review: int | None = None,
-    state_file: Path | None = None,
+    state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
     clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Review unresolved lifecycle identity without issuing create or destroy."""
-    path = _validated_state_path(DEFAULT_STATE if state_file is None else state_file)
+    path = _validated_state_path(state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
         state = _load_state(path)
@@ -2494,12 +2558,24 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("validate", "plan", "status", "stop"):
         commands.add_parser(name, parents=[common], allow_abbrev=False)
-    create = commands.add_parser("create", parents=[common, polling, acknowledged], allow_abbrev=False)
+    create = commands.add_parser(
+        "create",
+        parents=[common, polling, acknowledged],
+        allow_abbrev=False,
+        help=(
+            f"rent an offer after checking the always-on credit gate "
+            f"(projected spend <= {int(CREDIT_GATE_USABLE_FRACTION * 100)}%% of Vast account credit)"
+        ),
+    )
     create.add_argument("--offer-id", type=_positive_id_argument, required=True)
-    create.add_argument("--check-credit", action="store_true", help="require projected spend <= 85%% of Vast account credit (15%% reserve)")
-    create.add_argument("--planned-hours", type=float, default=None, help="planned hours for the pre-launch credit gate")
-    create.add_argument("--planned-boxes", type=int, default=None, help="number of boxes for the credit gate (default 1)")
-    create.add_argument("--pilot-usd", type=float, default=None, help="pilot spend USD for the credit gate (default 0)")
+    create.add_argument(
+        "--planned-hours",
+        type=float,
+        default=None,
+        help="planned hours for the always-on credit gate (defaults to rental.max_runtime_hours)",
+    )
+    create.add_argument("--planned-boxes", type=int, default=None, help="number of boxes for the always-on credit gate (default 1)")
+    create.add_argument("--pilot-usd", type=float, default=None, help="pilot spend USD for the always-on credit gate (default 0)")
     start = commands.add_parser("start", parents=[common, polling, acknowledged], allow_abbrev=False)
     start.add_argument(
         "--confirm-remaining-budget-reviewed",
@@ -2581,7 +2657,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 state_file=state_file,
                 allow_custom_state_file=is_custom_state,
                 no_price_ceiling=uncapped,
-                check_credit=args.check_credit,
                 planned_hours=args.planned_hours,
                 planned_boxes=args.planned_boxes,
                 pilot_usd=args.pilot_usd,

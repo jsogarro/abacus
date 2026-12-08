@@ -15,8 +15,10 @@ BOX_OUTPUTS_DIR="$OUTPUTS_DIR"
 readonly SAFE_BOX_LABEL='^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'
 readonly SSH_ATTEMPTS="${ABACUS_VAST_SSH_ATTEMPTS:-60}"
 readonly SSH_INTERVAL="${ABACUS_VAST_SSH_INTERVAL:-5}"
+readonly STOP_ATTEMPTS="${ABACUS_VAST_STOP_ATTEMPTS:-60}"
+readonly STOP_INTERVAL="${ABACUS_VAST_STOP_INTERVAL:-10}"
 readonly ORIGIN_URL="https://github.com/jsogarro/abacus.git"
-readonly STAGE_REF="refs/abacus-vast/stage"
+STAGE_REF=""
 readonly SAFE_RUN_NAME='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 # Prints "<regular files> <total bytes>" for a directory; runs here and on the VM.
 readonly SUMMARY_PY='import os,sys
@@ -81,9 +83,41 @@ with open(tmp, "w", encoding="utf-8") as out:
     out.flush()
     os.fsync(out.fileno())
 os.replace(tmp, os.path.join(root, "VERIFIED"))'
+# Exits 0 iff <dir>/VERIFIED is a valid regular manifest stamped for <instance_id> and <run>.
+readonly CHECK_VERIFIED_PY='import os, re, sys
+root, want_inst, want_run = sys.argv[1], sys.argv[2], sys.argv[3]
+marker = os.path.join(root, "VERIFIED")
+if os.path.islink(marker) or not os.path.isfile(marker):
+    sys.exit(1)
+line_re = re.compile(r"^[0-9a-fA-F]{64} [ *]\S.*$")
+inst = run = None
+count = 0
+with open(marker, encoding="utf-8") as stream:
+    for raw in stream.read().splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            hdr = s[1:].strip()
+            if hdr.startswith("instance_id="):
+                if inst is not None:
+                    sys.exit(1)
+                inst = hdr.split("=", 1)[1].strip()
+            elif hdr.startswith("run="):
+                if run is not None:
+                    sys.exit(1)
+                run = hdr.split("=", 1)[1].strip()
+            else:
+                sys.exit(1)
+            continue
+        if not line_re.fullmatch(raw):
+            sys.exit(1)
+        count += 1
+sys.exit(0 if count > 0 and inst == want_inst and run == want_run else 1)'
 
 YES=0
 BUDGET_REVIEWED=0
+PROVISIONAL=0
 BILLING_INSTANCE=""
 HOST=""
 PORT=""
@@ -102,13 +136,14 @@ PILOT_USD=""
 UP_RUN_NAME=""
 SOURCE_TREE=""
 MANAGE_EXTRA_ARGS=()
+REMAINING_ARGS=()
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10)
 if [[ -n "${ABACUS_VAST_SSH_KEY:-}" ]]; then SSH_OPTS+=(-i "$ABACUS_VAST_SSH_KEY"); fi
 
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/vast/session.sh install
-       scripts/vast/session.sh up [--offer-id ID] [--run NAME] [--yes] [--budget-reviewed] [COMMON]
+       scripts/vast/session.sh up [--offer-id ID] [--run NAME] [--provisional] [--yes] [--budget-reviewed] [COMMON]
        scripts/vast/session.sh down [--destroy] [--run NAME | --no-outputs | --force-unverified] [--yes] [COMMON]
        scripts/vast/session.sh fetch --run NAME [COMMON]
        scripts/vast/session.sh costs [COMMON]
@@ -176,7 +211,9 @@ install_cli() {
 cleanup() {
     local status=$?
     if [[ -n "$WORK_DIR" ]]; then rm -rf "$WORK_DIR"; fi
-    git -C "$REPO_ROOT" update-ref -d "$STAGE_REF" >/dev/null 2>&1 || true
+    if [[ -n "$STAGE_REF" ]]; then
+        git -C "$REPO_ROOT" update-ref -d "$STAGE_REF" >/dev/null 2>&1 || true
+    fi
     if (( status != 0 )) && [[ -n "$BILLING_INSTANCE" ]]; then
         cat >&2 <<NOTICE
 
@@ -185,6 +222,30 @@ Instance $BILLING_INSTANCE may still be billing. Rerun "scripts/vast/session.sh 
   scripts/vast/session.sh down --destroy --no-outputs   destroy it and its disk
 NOTICE
     fi
+}
+
+parse_common_args() {
+    REMAINING_ARGS=()
+    while (( $# )); do
+        case "$1" in
+            --box)
+                [[ -n "${2:-}" ]] || die "--box needs a label"
+                BOX_LABEL="$2"; shift 2 ;;
+            --state-file)
+                [[ -n "${2:-}" ]] || die "--state-file needs a path"
+                STATE_FILE_ARG="$2"; shift 2 ;;
+            --max-hourly-usd)
+                [[ -n "${2:-}" ]] || die "--max-hourly-usd needs a value"
+                MAX_HOURLY_ARG="$2"; shift 2 ;;
+            --max-total-usd)
+                [[ -n "${2:-}" ]] || die "--max-total-usd needs a value"
+                MAX_TOTAL_ARG="$2"; shift 2 ;;
+            --no-price-ceiling)
+                NO_PRICE_CEILING=1; shift ;;
+            *)
+                REMAINING_ARGS+=("$1"); shift ;;
+        esac
+    done
 }
 
 finalize_box_and_caps() {
@@ -206,6 +267,7 @@ finalize_box_and_caps() {
         STATE_FILE="$HOME/.abacus/vast/vast-instance.json"
         BOX_OUTPUTS_DIR="$OUTPUTS_DIR"
     fi
+    STAGE_REF="refs/abacus-vast/stage-${BOX_LABEL:-default}-$$"
 
     eff_hourly="${MAX_HOURLY_ARG:-${ABACUS_VAST_MAX_HOURLY_USD:-}}"
     eff_total="${MAX_TOTAL_ARG:-${ABACUS_VAST_MAX_TOTAL_USD:-}}"
@@ -387,7 +449,6 @@ for o in json.loads(sys.argv[1])["offers"]:
     create_args=(
         --offer-id "$id"
         --acknowledge-manual-runtime
-        --check-credit
         --planned-hours "$planned_hours"
     )
     if [[ -n "$PLANNED_BOXES" ]]; then create_args+=(--planned-boxes "$PLANNED_BOXES"); fi
@@ -435,9 +496,9 @@ resume_existing() {
 }
 
 # Send the exact source_sha as a git bundle (no GitHub credentials reach the VM),
-# then verify HEAD == source_sha and ancestry on origin/main before any container starts.
+# then verify HEAD == source_sha and record provenance before any container starts.
 stage_source() {
-    local sha="$1" run_name="$2"
+    local sha="$1" run_name="$2" provisional="$3"
     WORK_DIR="$(mktemp -d)"
     git -C "$REPO_ROOT" update-ref "$STAGE_REF" "$sha"
     git -C "$REPO_ROOT" bundle create "$WORK_DIR/abacus-src.bundle" "$STAGE_REF" >/dev/null 2>&1 \
@@ -445,15 +506,17 @@ stage_source() {
     install -m 600 "$CONFIG" "$WORK_DIR/abacus-instance.json"
     scp "${SSH_OPTS[@]}" -P "$PORT" "$WORK_DIR/abacus-src.bundle" "$WORK_DIR/abacus-instance.json" "$OPERATOR@$HOST:" >/dev/null \
         || die "scp to $OPERATOR@$HOST failed"
-    ssh_as "$OPERATOR" bash -s -- "$sha" "$ORIGIN_URL" "$run_name" <<'REMOTE' > "$WORK_DIR/source-tree" || die "staging the source on the VM failed"
+    ssh_as "$OPERATOR" bash -s -- "$sha" "$ORIGIN_URL" "$run_name" "$STAGE_REF" "$provisional" <<'REMOTE' > "$WORK_DIR/source-tree" || die "staging the source on the VM failed"
 set -euo pipefail
 sha=$1
 origin=$2
 run_name=$3
+stage_ref=$4
+provisional=$5
 src=$HOME/abacus-src
 trap 'rm -f "$HOME/abacus-src.bundle" "$HOME/abacus-instance.json"' EXIT
 [ -d "$src/.git" ] || git init -q "$src"
-git -C "$src" fetch -q "$HOME/abacus-src.bundle" '+refs/abacus-vast/stage:refs/abacus-vast/stage'
+git -C "$src" fetch -q "$HOME/abacus-src.bundle" "+${stage_ref}:${stage_ref}"
 git -C "$src" checkout -q -f --detach "$sha"
 git -C "$src" remote remove origin 2>/dev/null || true
 git -C "$src" remote add origin "$origin"
@@ -474,14 +537,17 @@ mkdir -p "$out_dir"
 python3 -c '
 import json, os, sys
 path = sys.argv[3]
+payload = {"ABACUS_SOURCE_SHA": sys.argv[1], "ABACUS_SOURCE_TREE": sys.argv[2]}
+if sys.argv[4] == "1":
+    payload["provisional"] = True
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as stream:
-    json.dump({"ABACUS_SOURCE_SHA": sys.argv[1], "ABACUS_SOURCE_TREE": sys.argv[2]}, stream, indent=2, sort_keys=True)
+    json.dump(payload, stream, indent=2, sort_keys=True)
     stream.write("\n")
     stream.flush()
     os.fsync(stream.fileno())
 os.replace(tmp, path)
-' "$sha" "$source_tree" "$out_dir/provenance.json"
+' "$sha" "$source_tree" "$out_dir/provenance.json" "$provisional"
 printf '%s\n' "$source_tree"
 REMOTE
     SOURCE_TREE="$(head -n 1 "$WORK_DIR/source-tree")"
@@ -494,20 +560,7 @@ up() {
         case "$1" in
             --yes) YES=1 ;;
             --budget-reviewed) BUDGET_REVIEWED=1 ;;
-            --no-price-ceiling) NO_PRICE_CEILING=1 ;;
-            --check-credit) : ;;
-            --box)
-                [[ -n "${2:-}" ]] || die "--box needs a label"
-                BOX_LABEL="$2"; shift ;;
-            --state-file)
-                [[ -n "${2:-}" ]] || die "--state-file needs a path"
-                STATE_FILE_ARG="$2"; shift ;;
-            --max-hourly-usd)
-                [[ -n "${2:-}" ]] || die "--max-hourly-usd needs a value"
-                MAX_HOURLY_ARG="$2"; shift ;;
-            --max-total-usd)
-                [[ -n "${2:-}" ]] || die "--max-total-usd needs a value"
-                MAX_TOTAL_ARG="$2"; shift ;;
+            --provisional) PROVISIONAL=1 ;;
             --planned-hours)
                 [[ -n "${2:-}" ]] || die "--planned-hours needs a number"
                 PLANNED_HOURS="$2"; shift ;;
@@ -537,10 +590,14 @@ up() {
     [[ "$sha" =~ $FULL_SHA ]] || die "source_sha in $CONFIG must be a full lowercase commit hash"
     git -C "$REPO_ROOT" cat-file -e "$sha^{commit}" 2>/dev/null \
         || die "this checkout does not have source_sha $sha; fetch it (or fix source_sha) before renting"
-    git -C "$REPO_ROOT" fetch -q origin main \
-        || die "could not fetch origin/main locally to verify source_sha $sha"
-    git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" origin/main \
-        || die "source_sha $sha is not an ancestor of origin/main; refusing to rent"
+    if (( PROVISIONAL )); then
+        printf 'PROVISIONAL RUN: skipping origin/main ancestry check for source_sha %s; this run is NOT of record.\n' "$sha" >&2
+    else
+        git -C "$REPO_ROOT" fetch -q origin main \
+            || die "could not fetch origin/main locally to verify source_sha $sha"
+        git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" origin/main \
+            || die "source_sha $sha is not an ancestor of origin/main; refusing to rent"
+    fi
     state_status="$(state_field status)"
     INSTANCE_ID="$(state_field instance_id)"
     if [[ -z "$state_status" || "$state_status" == destroyed ]]; then
@@ -554,7 +611,7 @@ up() {
     resolve_ssh "$INSTANCE_ID"
     wait_for_ssh
     ssh_as root "bash -s -- --operator $OPERATOR" < "$SESSION_DIR/host_prep.sh" || die "host_prep.sh failed"
-    stage_source "$sha" "$run_name"
+    stage_source "$sha" "$run_name" "$PROVISIONAL"
     ssh_as "$OPERATOR" bash -s -- "$sha" "$SOURCE_TREE" <<'REMOTE' || die "setup or preflight failed on the VM"
 set -euo pipefail
 export ABACUS_SOURCE_SHA=$1
@@ -578,8 +635,16 @@ EOF
 }
 
 fetch_outputs() {
-    local run="$1" remote local_summary actual remote_manifest dest_dir="$BOX_OUTPUTS_DIR/$1"
-    [[ ! -e "$dest_dir" ]] || die "$dest_dir already exists; move it or pick another --run"
+    local run="$1" allow_verified="${2:-0}" remote local_summary actual remote_manifest dest_dir="$BOX_OUTPUTS_DIR/$1"
+    if [[ -e "$dest_dir" ]]; then
+        if [[ "$allow_verified" == 1 ]] && [[ -d "$dest_dir" && ! -L "$dest_dir" ]] \
+            && python3 -c "$CHECK_VERIFIED_PY" "$dest_dir" "$INSTANCE_ID" "$run"; then
+            printf 'Outputs for %s in %s are already verified for instance %s; skipping copy.\n' \
+                "$run" "$dest_dir" "$INSTANCE_ID"
+            return 0
+        fi
+        die "$dest_dir already exists; move it or pick another --run"
+    fi
     actual="$(manage status | jget actual_status)" || die "manage.py status failed"
     [[ "$actual" == running ]] || die "the instance is $actual, so its outputs cannot be copied; run 'session.sh up' first"
     resolve_ssh "$INSTANCE_ID"
@@ -588,8 +653,10 @@ fetch_outputs() {
         || die "could not inspect outputs/$run on the VM"
     [[ "${remote%% *}" != 0 ]] || die "outputs/$run on the VM has no files; nothing was copied or stopped"
     mkdir -p "$BOX_OUTPUTS_DIR"
-    scp -r "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/outputs/$run" "$BOX_OUTPUTS_DIR/" >/dev/null \
-        || die "copying outputs/$run failed; the VM was left as it is"
+    if ! scp -r "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/outputs/$run" "$BOX_OUTPUTS_DIR/" >/dev/null; then
+        rm -rf "${dest_dir:?}"
+        die "copying outputs/$run failed; the VM was left as it is"
+    fi
     local_summary="$(python3 -c "$SUMMARY_PY" "$dest_dir")"
     if [[ "$local_summary" != "$remote" ]]; then
         rm -rf "${dest_dir:?}"
@@ -612,19 +679,6 @@ fetch() {
             --run)
                 [[ -n "${2:-}" ]] || { usage; exit 2; }
                 run="$2"; shift ;;
-            --box)
-                [[ -n "${2:-}" ]] || die "--box needs a label"
-                BOX_LABEL="$2"; shift ;;
-            --state-file)
-                [[ -n "${2:-}" ]] || die "--state-file needs a path"
-                STATE_FILE_ARG="$2"; shift ;;
-            --max-hourly-usd)
-                [[ -n "${2:-}" ]] || die "--max-hourly-usd needs a value"
-                MAX_HOURLY_ARG="$2"; shift ;;
-            --max-total-usd)
-                [[ -n "${2:-}" ]] || die "--max-total-usd needs a value"
-                MAX_TOTAL_ARG="$2"; shift ;;
-            --no-price-ceiling) NO_PRICE_CEILING=1 ;;
             *) usage; exit 2 ;;
         esac
         shift
@@ -638,26 +692,13 @@ fetch() {
 }
 
 down() {
-    local destroy=0 run="" nothing=0
+    local destroy=0 run="" nothing=0 stop_out="" stop_actual="" actual="" attempt=1
     while (( $# )); do
         case "$1" in
             --yes) YES=1 ;;
             --destroy) destroy=1 ;;
             --no-outputs) nothing=1 ;;
             --force-unverified) FORCE_UNVERIFIED=1 ;;
-            --box)
-                [[ -n "${2:-}" ]] || die "--box needs a label"
-                BOX_LABEL="$2"; shift ;;
-            --state-file)
-                [[ -n "${2:-}" ]] || die "--state-file needs a path"
-                STATE_FILE_ARG="$2"; shift ;;
-            --max-hourly-usd)
-                [[ -n "${2:-}" ]] || die "--max-hourly-usd needs a value"
-                MAX_HOURLY_ARG="$2"; shift ;;
-            --max-total-usd)
-                [[ -n "${2:-}" ]] || die "--max-total-usd needs a value"
-                MAX_TOTAL_ARG="$2"; shift ;;
-            --no-price-ceiling) NO_PRICE_CEILING=1 ;;
             --run)
                 [[ -n "${2:-}" ]] || die "--run needs a name"
                 run="$2"
@@ -674,7 +715,7 @@ down() {
     fi
     INSTANCE_ID="$(state_field instance_id)"
     [[ -n "$INSTANCE_ID" ]] || die "no recorded instance in $STATE_FILE"
-    if [[ -n "$run" ]]; then fetch_outputs "$run"; fi
+    if [[ -n "$run" ]]; then fetch_outputs "$run" 1; fi
     if (( destroy )); then
         print_costs || true
         confirm "Destroy instance $INSTANCE_ID and everything on its disk?" || die "aborted; nothing was destroyed"
@@ -689,33 +730,30 @@ down() {
         printf 'Instance %s destroyed; billing ended.\n' "$INSTANCE_ID"
         return 0
     fi
-    manage stop >/dev/null || true
-    if [[ "$(state_field status)" != stopped ]]; then
-        manage reconcile >/dev/null || die "could not confirm the stop; check the Vast console for instance $INSTANCE_ID"
+    if stop_out="$(manage stop)"; then
+        stop_actual="$(printf '%s' "$stop_out" | jget actual_status || true)"
+        if [[ "$stop_actual" == stopped ]]; then
+            print_costs
+            return 0
+        fi
     fi
-    print_costs
+    while (( attempt <= STOP_ATTEMPTS )); do
+        manage reconcile >/dev/null 2>&1 || true
+        actual="$(manage status 2>/dev/null | jget actual_status || true)"
+        if [[ "$actual" == stopped ]]; then
+            print_costs
+            return 0
+        fi
+        if (( attempt < STOP_ATTEMPTS )); then
+            sleep "$STOP_INTERVAL"
+        fi
+        attempt=$((attempt + 1))
+    done
+    die "instance $INSTANCE_ID did not stop (status: ${actual:-unknown}); it may still be billing — check the Vast console"
 }
 
 costs() {
-    while (( $# )); do
-        case "$1" in
-            --box)
-                [[ -n "${2:-}" ]] || die "--box needs a label"
-                BOX_LABEL="$2"; shift ;;
-            --state-file)
-                [[ -n "${2:-}" ]] || die "--state-file needs a path"
-                STATE_FILE_ARG="$2"; shift ;;
-            --max-hourly-usd)
-                [[ -n "${2:-}" ]] || die "--max-hourly-usd needs a value"
-                MAX_HOURLY_ARG="$2"; shift ;;
-            --max-total-usd)
-                [[ -n "${2:-}" ]] || die "--max-total-usd needs a value"
-                MAX_TOTAL_ARG="$2"; shift ;;
-            --no-price-ceiling) NO_PRICE_CEILING=1 ;;
-            *) usage; exit 2 ;;
-        esac
-        shift
-    done
+    (( $# == 0 )) || { usage; exit 2; }
     finalize_box_and_caps
     print_costs
 }
@@ -726,25 +764,8 @@ trap 'exit 130' INT
 trap 'exit 129' HUP
 trap 'exit 143' TERM
 
-while (( $# )); do
-    case "$1" in
-        --box)
-            [[ -n "${2:-}" ]] || die "--box needs a label"
-            BOX_LABEL="$2"; shift 2 ;;
-        --state-file)
-            [[ -n "${2:-}" ]] || die "--state-file needs a path"
-            STATE_FILE_ARG="$2"; shift 2 ;;
-        --max-hourly-usd)
-            [[ -n "${2:-}" ]] || die "--max-hourly-usd needs a value"
-            MAX_HOURLY_ARG="$2"; shift 2 ;;
-        --max-total-usd)
-            [[ -n "${2:-}" ]] || die "--max-total-usd needs a value"
-            MAX_TOTAL_ARG="$2"; shift 2 ;;
-        --no-price-ceiling)
-            NO_PRICE_CEILING=1; shift ;;
-        *) break ;;
-    esac
-done
+parse_common_args "$@"
+set -- ${REMAINING_ARGS[@]+"${REMAINING_ARGS[@]}"}
 
 case "${1:-}" in
     install) install_cli ;;

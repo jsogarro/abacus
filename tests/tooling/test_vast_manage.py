@@ -2246,6 +2246,157 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(json.loads(out)["destroyed"])
 
+    def test_destroy_output_dir_accepts_matching_verified_and_refuses_mismatch(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        # --output-dir with mismatched run name in VERIFIED is refused.
+        bad_run_dir = self.tmp / "custom-out" / "run-actual"
+        self.write_verified(bad_run_dir, instance_id=771122, run_name="run-other")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--output-dir", str(bad_run_dir),
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("run", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # --output-dir with mismatched instance_id in VERIFIED is refused.
+        bad_inst_dir = self.tmp / "custom-out" / "run-wrong-inst"
+        self.write_verified(bad_inst_dir, instance_id=888888, run_name="run-wrong-inst")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--output-dir", str(bad_inst_dir),
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("instance", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # --output-dir with matching instance_id and directory-name run succeeds without --run.
+        good_dir = self.tmp / "custom-out" / "run-direct"
+        self.write_verified(good_dir, instance_id=771122, run_name="run-direct")
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--output-dir", str(good_dir),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["destroyed"])
+
+    def test_verify_output_marker_refuses_duplicate_headers(self) -> None:
+        dup_inst = self.outputs_dir / "dup-inst"
+        dup_inst.mkdir(parents=True)
+        (dup_inst / "VERIFIED").write_text(
+            "# instance_id=771122\n# instance_id=771122\n# run=dup-inst\n" + "a" * 64 + "  ./a.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "duplicate instance_id"):
+            vast_manage._verify_output_marker(dup_inst, expected_instance_id=771122, expected_run="dup-inst")
+
+        dup_run = self.outputs_dir / "dup-run"
+        dup_run.mkdir(parents=True)
+        (dup_run / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=dup-run\n# run=dup-run\n" + "a" * 64 + "  ./a.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "duplicate run"):
+            vast_manage._verify_output_marker(dup_run, expected_instance_id=771122, expected_run="dup-run")
+
+    def test_verify_output_marker_refuses_bad_run_name(self) -> None:
+        bad_run = self.outputs_dir / "bad-run"
+        bad_run.mkdir(parents=True)
+        (bad_run / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=../escape\n" + "a" * 64 + "  ./a.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "invalid run name"):
+            vast_manage._verify_output_marker(bad_run, expected_instance_id=771122, expected_run="bad-run")
+
+        config = vast_manage.validate_config(valid_config())
+        with self.assertRaisesRegex(vast_manage.PlanError, "--run"):
+            vast_manage.run_destroy(
+                config, 771122, acknowledge_data_loss=True, run_name="../escape", state_file=self.default_state,
+            )
+
+    def test_verify_output_marker_refuses_malformed_line(self) -> None:
+        bad_line = self.outputs_dir / "bad-line"
+        bad_line.mkdir(parents=True)
+        (bad_line / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=bad-line\nnot-a-sha256  ./timing.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "malformed entry"):
+            vast_manage._verify_output_marker(bad_line, expected_instance_id=771122, expected_run="bad-line")
+
+        bad_hdr = self.outputs_dir / "bad-hdr"
+        bad_hdr.mkdir(parents=True)
+        (bad_hdr / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=bad-hdr\n# extra=1\n" + "a" * 64 + "  ./timing.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "unexpected header"):
+            vast_manage._verify_output_marker(bad_hdr, expected_instance_id=771122, expected_run="bad-hdr")
+
+    def test_verify_output_marker_refuses_empty_manifest(self) -> None:
+        empty_manifest = self.outputs_dir / "headers-only"
+        empty_manifest.mkdir(parents=True)
+        (empty_manifest / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=headers-only\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "no verified files"):
+            vast_manage._verify_output_marker(
+                empty_manifest, expected_instance_id=771122, expected_run="headers-only"
+            )
+
+    def test_session_verify_sha256_py_output_passes_manage_verify_output_marker(self) -> None:
+        # Extract the exact VERIFY_SHA256_PY script from session.sh and run it to test the real cross-script contract.
+        session_text = (ROOT / "scripts/vast/session.sh").read_text(encoding="utf-8")
+        marker_start = "readonly VERIFY_SHA256_PY='"
+        start_idx = session_text.index(marker_start) + len(marker_start)
+        end_idx = session_text.index("'\n# Exits 0 iff", start_idx)
+        verify_script = session_text[start_idx:end_idx]
+
+        run_dir = self.outputs_dir / "run-contract"
+        (run_dir / "nb").mkdir(parents=True)
+        (run_dir / "timing.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (run_dir / "nb" / "out.ipynb").write_text("notebook-bytes", encoding="utf-8")
+
+        import hashlib
+        manifest_lines = []
+        for rel in ("nb/out.ipynb", "timing.json"):
+            digest = hashlib.sha256((run_dir / rel).read_bytes()).hexdigest()
+            manifest_lines.append(f"{digest}  ./{rel}\n")
+
+        proc = subprocess.run(
+            [sys.executable, "-c", verify_script, str(run_dir), "771122", "run-contract"],
+            input="".join(manifest_lines),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((run_dir / "VERIFIED").is_file())
+
+        # manage._verify_output_marker accepts the exact VERIFIED file session.sh produces.
+        vast_manage._verify_output_marker(
+            run_dir, expected_instance_id=771122, expected_run="run-contract"
+        )
+        # And rejects it for any other instance_id or run name.
+        with self.assertRaisesRegex(vast_manage.PlanError, "instance"):
+            vast_manage._verify_output_marker(
+                run_dir, expected_instance_id=888888, expected_run="run-contract"
+            )
+        with self.assertRaisesRegex(vast_manage.PlanError, "run"):
+            vast_manage._verify_output_marker(
+                run_dir, expected_instance_id=771122, expected_run="other-run"
+            )
+
     def test_destroy_allows_force_unverified_only_with_ack_data_loss(self) -> None:
         config = vast_manage.validate_config(valid_config())
         state = vast_manage._state_for_create(config, valid_offer(), status="ready")
@@ -2277,7 +2428,6 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
     def test_credit_gate_requires_planned_hours_when_enabled(self) -> None:
         cli = FakeVastCli(credit=500.0)
         for flags in (
-            ("--check-credit",),
             ("--planned-boxes", "2"),
             ("--pilot-usd", "10"),
         ):
@@ -2289,6 +2439,123 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("--planned-hours", err)
         self.assertEqual(cli.calls, [])
+
+    def test_check_credit_flag_removed(self) -> None:
+        code, _, err = self.run_cli(
+            "create", "--config", str(self.config_path),
+            "--offer-id", "912345", "--acknowledge-manual-runtime", "--check-credit",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments", err)
+
+    def test_status_succeeds_while_another_process_holds_state_lock(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        vast_manage._validated_state_path(self.lock_path)
+
+        # Hold an exclusive flock on DEFAULT_LOCK_PATH from a separate OS process.
+        holder = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+                "os.fchmod(fd, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); print('LOCKED', flush=True); "
+                "sys.stdin.read()",
+                str(self.lock_path),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        def cleanup_holder() -> None:
+            holder.kill()
+            holder.wait()
+            for pipe in (holder.stdin, holder.stdout, holder.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        self.addCleanup(cleanup_holder)
+        assert holder.stdout is not None and holder.stdin is not None
+        self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+
+        try:
+            cli = FakeVastCli()
+            status = vast_manage.run_status(config, state_file=self.default_state, runner=cli)
+            self.assertEqual(status["action"], "status")
+            self.assertEqual(status["actual_status"], "running")
+
+            # Mutating lifecycle calls must still be serialized by the exclusive lock.
+            with self.assertRaisesRegex(vast_manage.PlanError, "another lifecycle operation"):
+                vast_manage.run_stop(config, state_file=self.default_state, runner=cli)
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=10)
+            holder.stdout.close()
+            if holder.stderr is not None:
+                holder.stderr.close()
+
+    def test_credit_gate_includes_other_running_boxes_remaining_burn(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        # Other running box: $10/h with 4h remaining until runtime_deadline -> $40 remaining burn.
+        head_cfg = valid_config()
+        head_cfg["label"] = "head"
+        head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        head_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        head_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated_head = vast_manage.validate_config(
+            head_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        head_state = vast_manage._state_for_create(
+            validated_head, valid_offer(dph_total=10.0), status="ready"
+        )
+        head_state["instance_id"] = 101
+        head_state["created_at"] = (t0 - timedelta(hours=2)).isoformat()
+        head_state["runtime_deadline"] = (t0 + timedelta(hours=4)).isoformat()
+        vast_manage._write_state(self.state_dir / "head.json", head_state)
+
+        # A stopped third box must NOT contribute remaining GPU burn.
+        stopped_cfg = valid_config()
+        stopped_cfg["label"] = "idle"
+        stopped_state = vast_manage._state_for_create(
+            vast_manage.validate_config(stopped_cfg), valid_offer(dph_total=10.0), status="stopped"
+        )
+        stopped_state["instance_id"] = 103
+        stopped_state["runtime_deadline"] = (t0 + timedelta(hours=10)).isoformat()
+        vast_manage._write_state(self.state_dir / "idle.json", stopped_state)
+
+        # New spare box: $10/h * 5h = $50.00 + $40.00 other running burn = $90.00 total projected.
+        # Credit $100.00 -> usable $85.00 < $90.00 -> MUST REFUSE (would have passed without head's burn!).
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli_low = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli_low), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, _, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("FAIL", err)
+        self.assertIn("90.00", err)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_low.calls))
+
+        # Credit $106.00 -> usable $90.10 >= $90.00 -> PASSES.
+        cli_ok = FakeVastCli(offers=[offer], credit=106.00)
+        with self.patch_cli(cli_ok), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertIn("PASS", err_ok)
+        self.assertIn("90.00", err_ok)
+        self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 40.0)
 
     def test_credit_gate_refuses_above_85_percent_and_prints_fail_and_reserve(self) -> None:
         # Offer $10/h * 4h * 2 boxes + $6 pilot = $86.00 projected = 0.86 * $100 credit -> FAIL (reserve $15.00).
@@ -2351,6 +2618,8 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertIn("30.00", err)
         self.assertIn("PASS", err)
         self.assertTrue(json.loads(out)["created"])
+        # Remove box-2x state before testing the independent single-box defaults scenario.
+        (self.state_dir / "box-2x.json").unlink()
 
         # Defaults (--planned-boxes 1, --pilot-usd 0): 10 * 5 = $50 <= 0.85 * $120 ($102 usable, $18 reserve) -> PASS.
         cli2 = FakeVastCli(offers=[offer], credit=120.00)
