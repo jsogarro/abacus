@@ -1203,16 +1203,40 @@ class JointExecutionCellsTest(unittest.TestCase):
     def test_6a_always_builds_aux(self):
         import ast
 
+        from abacus_core.model.run_specs import enumerate_runs
+
         for cell_id in (SMOKE_CELL_ID, EXE_CELL_ID):
             with self.subTest(cell=cell_id):
                 tree = ast.parse(cell_source(cell_id))
                 calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == HELPER]
                 (keyword,) = [k for k in calls[0].keywords if k.arg == "auxiliary"]
                 self.assertIsInstance(keyword.value, (ast.Call, ast.Subscript))      # the labels themselves: never None, never conditional
+        smoke_guards = [
+            n for n in ast.walk(ast.parse(cell_source(SMOKE_CELL_ID)))
+            if isinstance(n, ast.If)
+            and any(
+                isinstance(c, ast.Call) and getattr(c.func, "id", "") in {"first_release_levels", "build_auxiliary_labels"}
+                for c in ast.walk(n)
+            )
+        ]
+        self.assertEqual(smoke_guards, [])                                           # smoke cell always builds t6a_aux and aux labels, even under sentinel
         guards = [n for n in ast.walk(ast.parse(cell_source(EXE_CELL_ID))) if isinstance(n, ast.If)
                   and any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "build_auxiliary_labels"
                           for c in ast.walk(n))]
-        self.assertEqual([ast.unparse(g.test) for g in guards], ["os.environ.get('ABACUS_6A_FULL') == '1'"])
+        self.assertEqual(
+            [ast.unparse(g.test) for g in guards],
+            ["os.environ.get('ABACUS_6A_FULL') == '1' and os.environ.get('ABACUS_6A_SENTINEL') != '1'"],
+        )
+
+        # With ABACUS_6A_SENTINEL=1, the 6a.EXE full-run branch is skipped while t6a_aux stays built.
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        seen, _, namespace, printed = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1", **FROZEN}, matrix)
+        self.assertIsNone(seen.specs)
+        self.assertEqual(seen.frames, [])
+        self.assertEqual(seen.built, [])
+        self.assertEqual(seen.aux_calls, [])
+        self.assertIn("6a.EXE: skipped", printed)
+        self.assertIsNotNone(namespace["t6a_aux"])
 
     def test_6a_aux_labels_built_before_the_fork(self):
         from abacus_core.model.run_specs import enumerate_runs
