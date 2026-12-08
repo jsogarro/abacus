@@ -510,11 +510,27 @@ def _collect_with_progress(
     return collected
 
 
+def _run_v2_job_recorded(
+    job: tuple[object, ...],
+) -> tuple[object, NDArray[np.float64], int | None, str | None, int]:
+    """Top-level spawn target returning ``(result, train_loss, gpu_index, gpu_uuid, worker_pid)``."""
+    from ..model.walkforward import _worker_gpu_metadata
+
+    result, train_loss = _run_v2_job_with_losses(job)
+    gpu_index, gpu_uuid = _worker_gpu_metadata(str(job[2]))
+    return result, train_loss, gpu_index, gpu_uuid, os.getpid()
+
+
 def _collect_recorded(
     results: list[object],
     pending_indices: Sequence[int],
     pending_meta: Sequence[tuple[str, dict[str, object]]],
-    outcomes: Generator[tuple[object, NDArray[np.float64]], None, None],
+    outcomes: Generator[
+        tuple[object, NDArray[np.float64]]
+        | tuple[object, NDArray[np.float64], int | None, str | None, int],
+        None,
+        None,
+    ],
     *,
     record_store: JobRecordStore,
     progress: str | None,
@@ -523,10 +539,23 @@ def _collect_recorded(
     total: int,
 ) -> int:
     with closing(outcomes):
-        for idx, (key, identity), (job_result, train_loss) in zip(
+        for idx, (key, identity), outcome in zip(
             pending_indices, pending_meta, outcomes, strict=True,
         ):
-            record_store.save(key, identity, job_result, train_loss)
+            if len(outcome) == 5:
+                job_result, train_loss, gpu_index, gpu_uuid, worker_pid = outcome
+            else:
+                job_result, train_loss = outcome
+                gpu_index, gpu_uuid, worker_pid = None, None, None
+            record_store.save(
+                key,
+                identity,
+                job_result,
+                train_loss,
+                gpu_index=gpu_index,
+                gpu_uuid=gpu_uuid,
+                worker_pid=worker_pid,
+            )
             results[idx] = job_result
             done += 1
             if progress is not None:
@@ -600,7 +629,7 @@ def _dispatch(
                 results,
                 pending_indices,
                 pending_meta,
-                (_run_v2_job_with_losses(job) for job in pending_jobs),
+                (_run_v2_job_recorded(job) for job in pending_jobs),
                 record_store=record_store,
                 progress=progress,
                 label=label,
@@ -612,9 +641,9 @@ def _dispatch(
             payload_jobs, shared_provider = _shared_provider_payload(pending_jobs)
             with cuda_determinism(device):
                 outcomes = (
-                    _map_spawned(_run_v2_job_with_losses, payload_jobs, workers, shared=shared_provider)
+                    _map_spawned(_run_v2_job_recorded, payload_jobs, workers, shared=shared_provider)
                     if shared_provider is not None
-                    else _map_spawned(_run_v2_job_with_losses, payload_jobs, workers)
+                    else _map_spawned(_run_v2_job_recorded, payload_jobs, workers)
                 )
                 done = _collect_recorded(
                     results,
@@ -800,13 +829,23 @@ def _run_v2_search(
     )
 
 
+def _default_sentinel_seeds() -> tuple[int, ...]:
+    from ..model.walkforward import _worker_gpu_ids
+
+    gpu_ids = _worker_gpu_ids()
+    n_gpus = len(gpu_ids) if gpu_ids is not None else 0
+    # 4 base configs x len(seeds) + 1 floor-cross fit >= 2 * n_gpus, with at least 2 seeds (9 jobs).
+    n_seeds = max(2, math.ceil(max(0, 2 * n_gpus - 1) / 4))
+    return tuple(range(n_seeds))
+
+
 def sentinel_jobs(
     provider: DataProvider,
     *,
     device: str = "cuda",
     horizon: int = 1,
     fold_id: int | None = None,
-    seeds: Sequence[int] = (0, 1),
+    seeds: Sequence[int] | None = None,
     epochs: int = 20,
     head: HeadSpec | None = None,
 ) -> tuple[tuple[object, ...], ...]:
@@ -814,8 +853,9 @@ def sentinel_jobs(
 
     Covers both depths (1, 2), both supervision cases (``cpi_only``, ``forecast_all``),
     both dropouts (0.0, 0.1), both job kinds (``checkpoints``, ``fit``), and one
-    floor-cross fit (``df_floor=15`` vs baseline ``30``). With default ``seeds=(0, 1)``
-    this yields 9 jobs so an 8-GPU box exercises every GPU.
+    floor-cross fit (``df_floor=15`` vs baseline ``30``). When ``seeds`` is omitted,
+    defaults to enough seeds so ``len(jobs) >= 2 * len(ABACUS_WORKER_GPUS)`` (minimum
+    ``(0, 1)`` -> 9 jobs; 8 GPUs -> ``(0, 1, 2, 3)`` -> 17 jobs).
     """
     from ..model.device import check_device
 
@@ -826,7 +866,7 @@ def sentinel_jobs(
     chosen_fold = fold_ids[0] if fold_id is None else fold_id
     if chosen_fold not in fold_ids:
         raise ContractViolation(f"sentinel fold {chosen_fold} is not available at horizon {horizon}")
-    seed_tuple = tuple(seeds)
+    seed_tuple = _default_sentinel_seeds() if seeds is None else tuple(seeds)
     if not seed_tuple or any(type(s) is not int or s < 0 for s in seed_tuple):
         raise ContractViolation("sentinel_jobs requires non-empty non-negative integer seeds")
     resolved_head = HeadSpec(3, 12) if head is None else head
@@ -892,9 +932,12 @@ def run_v2_sentinel(
 
     Used by the notebook's ``t6a-v2-run`` cell when ``ABACUS_6A_SENTINEL=1`` so the
     unattended execution path can prove D-111 MPS byte-identity without running the full matrix.
+    Requires a fresh (absent or empty) ``sentinel-records`` directory and a bundle whose
+    ``code_digest`` matches the running source tree.
     """
     from ..model.device import check_device
-    from .bundle import LoadedBundle, load_bundle
+    from ..model.walkforward import _worker_gpu_ids
+    from .bundle import LoadedBundle, code_digest, load_bundle
 
     opts = validation_options or {}
     loaded = bundle if bundle is not None else opts.get("bundle")
@@ -907,6 +950,9 @@ def run_v2_sentinel(
             "ABACUS_6A_SENTINEL=1 requires a LoadedBundle via ABACUS_6A_BUNDLE, "
             "ABACUS_6A_SENTINEL_BUNDLE, or v2_validation_options['bundle']"
         )
+    project_root = Path(__file__).resolve().parents[3]
+    if code_digest(project_root) != loaded.manifest.code_digest:
+        raise ContractViolation("the v2 bundle was built from another source tree")
 
     out_root_raw: object = run_root
     if out_root_raw is None:
@@ -921,6 +967,12 @@ def run_v2_sentinel(
             "or v2_validation_options['selection_path']"
         )
     record_dir = Path(str(out_root_raw)) / "sentinel-records"
+    if record_dir.is_symlink() or (
+        record_dir.exists() and (not record_dir.is_dir() or any(record_dir.iterdir()))
+    ):
+        raise ContractViolation(
+            f"{record_dir} already exists and is non-empty; sentinel requires a fresh directory"
+        )
 
     if device is not None:
         resolved_device = device
@@ -930,6 +982,8 @@ def run_v2_sentinel(
         resolved_device = os.environ.get("ABACUS_6A_DEVICE", "cuda")
     check_device(resolved_device)
 
+    gpu_ids = _worker_gpu_ids()
+    default_workers = max(V2_DEFAULT_WORKERS, len(gpu_ids) if gpu_ids is not None else 0)
     if workers is not None:
         resolved_workers = workers
     elif "workers" in opts and isinstance(opts["workers"], int):
@@ -937,7 +991,7 @@ def run_v2_sentinel(
     elif os.environ.get("ABACUS_6A_WORKERS"):
         resolved_workers = int(os.environ["ABACUS_6A_WORKERS"])
     else:
-        resolved_workers = V2_DEFAULT_WORKERS
+        resolved_workers = default_workers
     _workers(resolved_workers)
 
     provider = canonical_provider(loaded.inputs)
