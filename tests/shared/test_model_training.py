@@ -356,11 +356,13 @@ class SingleSyncEpochTests(unittest.TestCase):
 
                             with self.assertRaises(TrainingDivergence) as ctx:
                                 runner([m, head], step, opt, epochs=6)
-                            params = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
-                            outcomes.append((ctx.exception, params, initial))
+                            all_params = [*m.parameters(), *head.parameters()]
+                            params = [p.detach().clone() for p in all_params]
+                            grads = [None if p.grad is None else p.grad.detach().clone() for p in all_params]
+                            outcomes.append((ctx.exception, params, grads, initial))
 
-                        expected_err, expected_params, _ = outcomes[0]
-                        actual_err, actual_params, initial_params = outcomes[1]
+                        expected_err, expected_params, expected_grads, _ = outcomes[0]
+                        actual_err, actual_params, actual_grads, initial_params = outcomes[1]
                         self.assertIs(type(actual_err), TrainingDivergence)
                         self.assertEqual(str(actual_err), "non-finite training loss")
                         self.assertEqual(str(actual_err), str(expected_err))
@@ -370,6 +372,12 @@ class SingleSyncEpochTests(unittest.TestCase):
                         self.assertEqual(_float_bits(actual_err.losses), _float_bits(expected_err.losses))
                         for a, b in zip(actual_params, expected_params):
                             self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+                        for g_actual, g_expected in zip(actual_grads, expected_grads):
+                            if g_expected is None:
+                                self.assertIsNone(g_actual)
+                            else:
+                                self.assertIsNotNone(g_actual)
+                                self.assertTrue(torch.equal(g_actual.view(torch.int32), g_expected.view(torch.int32)))
 
                         if fail_epoch == 1:
                             for a, b in zip(actual_params, initial_params):
@@ -398,6 +406,18 @@ class SingleSyncEpochTests(unittest.TestCase):
             self.assertEqual(str(ctx.exception), "non-finite training loss")
             self.assertEqual(ctx.exception.epoch, 2)
             self.assertEqual(len(ctx.exception.losses), 1)
+            self.assertTrue(all(p.grad is None for p in [*m.parameters(), *head.parameters()]))
+
+            # A finite tensor without requires_grad must still raise the reference loop's exact RuntimeError.
+            gradless_errors = []
+            for runner in (_reference_fit_fixed_epochs, fit_fixed_epochs):
+                m_g, head_g, _ = setup(seed=5)
+                opt_g = make_optimizer(m_g, linear_heads=[head_g])
+                with self.assertRaises(RuntimeError) as ctx_g:
+                    runner([m_g, head_g], lambda: torch.tensor(1.0), opt_g, epochs=1)
+                gradless_errors.append(ctx_g.exception)
+            self.assertIs(type(gradless_errors[1]), type(gradless_errors[0]))
+            self.assertEqual(str(gradless_errors[1]), str(gradless_errors[0]))
 
     def test_non_finite_gradient_divergence_matches_reference(self):
         with _deterministic_cpu():
