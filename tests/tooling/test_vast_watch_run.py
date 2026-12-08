@@ -82,6 +82,9 @@ class ClassifyTests(unittest.TestCase):
             ("RuntimeError: CUDA_ERROR_MPS_CONNECTION_FAILED\n", "CUDA_ERROR_MPS"),
             ("RuntimeError: CUDA error: all CUDA-capable devices are busy or unavailable\n",
              "all CUDA-capable devices are busy"),
+            ("error: MPS daemon failed to start on GPU 0\n", "MPS daemon failed to start"),
+            ("error: MPS control socket /tmp/nvidia-mps-0/control did not appear within 30s\n",
+             "MPS control socket"),
         )
         for tail, expected_cause in cases:
             self.assertEqual(watch.classify({"exit_code": 1}, tail), "infra", tail)
@@ -400,6 +403,34 @@ class ProbeScriptTests(unittest.TestCase):
             self.assertIsNotNone(custom_age)
             self.assertLess(custom_age, 60.0)
 
+    def test_probe_reports_run_log_exists_and_container_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            before = self.run_probe(home)
+            self.assertFalse(before["run_log_exists"])
+            self.assertFalse(before["container_exists"])
+
+            run = home / "abacus/outputs/run-1"
+            run.mkdir(parents=True)
+            (run / "run.log").write_text("", encoding="utf-8")
+            with_log = self.run_probe(home)
+            self.assertTrue(with_log["run_log_exists"])
+            self.assertFalse(with_log["container_exists"])
+
+            (home / "bin").mkdir()
+            docker = home / "bin" / "docker"
+            # Exited container: `docker ps -a -q` returns id, `docker ps -q` does not.
+            docker.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = ps ] && [ "$2" = -a ]; then echo abc123; exit 0; fi\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            docker.chmod(0o755)
+            with_exited = self.run_probe(home, "bin")
+            self.assertFalse(with_exited["alive"])
+            self.assertTrue(with_exited["container_exists"])
+
 
 class BoxTests(unittest.TestCase):
     def runner(self, stdout: str, code: int = 0):
@@ -624,6 +655,178 @@ class BoxTests(unittest.TestCase):
                 ok2, detail2 = box.mps_check("run-1")
                 self.assertFalse(ok2)
                 self.assertIn("missing nvidia-cuda-mps-server", detail2)
+
+
+class LaunchConfirmTests(unittest.TestCase):
+    """Box.launch confirms startup by probing after launch SSH regardless of SSH exit code."""
+
+    def _make_box_and_runner(
+        self,
+        tmp: Path,
+        *,
+        launch_rc: int,
+        probes: list[dict[str, Any] | None],
+        status_payload: dict[str, Any] | None = None,
+    ) -> tuple[Any, list[str], list[float]]:
+        state = tmp / "state.json"
+        state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
+        launch_cmds: list[str] = []
+        sleeps: list[float] = []
+        queue = list(probes)
+        status_json = json.dumps(
+            status_payload
+            or {
+                "actual_status": "running",
+                "listed_hourly_usd": 2.0,
+                "cost_visibility": {"estimated_spend_usd": 10.0},
+            }
+        )
+
+        def runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if "ssh-url" in command:
+                return subprocess.CompletedProcess(command, 0, "ssh://root@203.0.113.7:2222\n", "")
+            if any(part.endswith("manage.py") for part in command):
+                return subprocess.CompletedProcess(command, 0, status_json, "")
+            if any(part.endswith("session.sh") for part in command) and "fetch" in command:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[0] == "ssh" and kwargs.get("input") == watch.PROBE_PY:
+                item = queue.pop(0) if queue else None
+                if item is None:
+                    return subprocess.CompletedProcess(command, 255, "", "ssh unreachable")
+                return subprocess.CompletedProcess(command, 0, json.dumps(item), "")
+            if command[0] == "ssh" and "serve_notebook.py" in command[-1]:
+                launch_cmds.append(command[-1])
+                return subprocess.CompletedProcess(command, launch_rc, "", "ssh dropped" if launch_rc else "")
+            if command[0] == "vastai":
+                return subprocess.CompletedProcess(command, 1, "", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        box = watch.Box(runner, sleep=sleeps.append)
+        return (box, state), launch_cmds, sleeps
+
+    def _probe_dict(
+        self,
+        *,
+        alive: bool = False,
+        run_log_exists: bool = False,
+        container_exists: bool = False,
+        timing: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "timing": timing,
+            "log_size": 10 if (alive or timing is not None) else 0,
+            "tail": "",
+            "alive": alive,
+            "cpu_seconds": 0.0,
+            "heartbeat_age_seconds": 5.0 if alive else None,
+            "run_log_exists": run_log_exists,
+            "container_exists": container_exists,
+        }
+
+    def test_launch_rc_255_confirmed_by_probe_watches_run_to_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            probes: list[dict[str, Any] | None] = [
+                self._probe_dict(),  # pre-launch check: nothing exists
+                None,  # first confirm probe after rc 255: SSH blip
+                self._probe_dict(alive=True, run_log_exists=True, container_exists=True),  # confirmed!
+                self._probe_dict(alive=True, run_log_exists=True, container_exists=True),  # wait poll 1
+                self._probe_dict(timing=OK, run_log_exists=True, container_exists=True),  # wait poll 2: done
+            ]
+            (box, state), launch_cmds, box_sleeps = self._make_box_and_runner(tmp_path, launch_rc=255, probes=probes)
+            alerts: list[str] = []
+            now = [0.0]
+
+            def wsleep(sec: float) -> None:
+                now[0] += sec
+
+            with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                watcher = watch.Watcher(
+                    run="run-1", env={"ABACUS_6A_WORKERS": "4"}, max_hours=5.0, box=box,
+                    log_path=tmp_path / "watch.md", outputs_dir=tmp_path,
+                    fixer=lambda *_: None, set_sha=lambda *_: tmp_path / "bak",
+                    notifier=alerts.append, sleep=wsleep, clock=lambda: now[0], interval=120.0,
+                )
+                outcome = watcher.loop()
+
+            self.assertEqual(outcome, "success")
+            self.assertEqual(len(launch_cmds), 1)
+            self.assertEqual(box_sleeps, [watch.LAUNCH_CONFIRM_DELAYS[0]])
+            log = (tmp_path / "watch.md").read_text(encoding="utf-8")
+            self.assertIn("launched `run-1`", log)
+            self.assertNotIn("could not launch", log)
+
+    def test_launch_rc_255_with_nothing_started_reports_could_not_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            not_started = self._probe_dict()
+            probes: list[dict[str, Any] | None] = [not_started] * (len(watch.LAUNCH_CONFIRM_DELAYS) + 2)
+            (box, state), launch_cmds, box_sleeps = self._make_box_and_runner(tmp_path, launch_rc=255, probes=probes)
+            alerts: list[str] = []
+
+            with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                watcher = watch.Watcher(
+                    run="run-1", env={"ABACUS_6A_WORKERS": "4"}, max_hours=5.0, box=box,
+                    log_path=tmp_path / "watch.md", outputs_dir=tmp_path,
+                    fixer=lambda *_: None, set_sha=lambda *_: tmp_path / "bak",
+                    notifier=alerts.append, sleep=lambda _: None, clock=lambda: 0.0, interval=120.0,
+                )
+                outcome = watcher.loop()
+
+            self.assertEqual(outcome, "halt")
+            self.assertEqual(len(launch_cmds), 1)
+            self.assertEqual(tuple(box_sleeps), watch.LAUNCH_CONFIRM_DELAYS)
+            self.assertGreaterEqual(sum(box_sleeps), 90.0)
+            self.assertLessEqual(sum(box_sleeps), 180.0)
+            log = (tmp_path / "watch.md").read_text(encoding="utf-8")
+            self.assertIn("could not launch `run-1`", log)
+            self.assertTrue(any("could not launch `run-1`" in a for a in alerts))
+
+    def test_launch_rc_0_still_confirms_via_probe_and_accepts_run_log_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # rc 0 with only run.log present -> confirmed started
+            probes_ok: list[dict[str, Any] | None] = [
+                self._probe_dict(),
+                self._probe_dict(run_log_exists=True),
+            ]
+            (box_ok, state_ok), cmds_ok, _ = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_ok)
+            with unittest.mock.patch.object(watch, "STATE_FILE", state_ok):
+                self.assertTrue(box_ok.launch("run-1", {}, 5.0))
+            self.assertEqual(len(cmds_ok), 1)
+
+            # rc 0 with nothing started across all retries -> not launched
+            probes_fail: list[dict[str, Any] | None] = [self._probe_dict()] * (len(watch.LAUNCH_CONFIRM_DELAYS) + 2)
+            (box_fail, state_fail), cmds_fail, sleeps_fail = self._make_box_and_runner(
+                tmp_path, launch_rc=0, probes=probes_fail
+            )
+            with unittest.mock.patch.object(watch, "STATE_FILE", state_fail):
+                self.assertFalse(box_fail.launch("run-1", {}, 5.0))
+            self.assertEqual(len(cmds_fail), 1)
+            self.assertEqual(tuple(sleeps_fail), watch.LAUNCH_CONFIRM_DELAYS)
+
+    def test_launch_never_relaunches_while_container_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Running container already exists -> adopt without issuing launch_script
+            probes_alive: list[dict[str, Any] | None] = [
+                self._probe_dict(alive=True, container_exists=True, run_log_exists=True),
+            ]
+            (box_a, state_a), cmds_a, sleeps_a = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_alive)
+            with unittest.mock.patch.object(watch, "STATE_FILE", state_a):
+                self.assertTrue(box_a.launch("run-1", {}, 5.0))
+            self.assertEqual(cmds_a, [])
+            self.assertEqual(sleeps_a, [])
+
+            # Exited container already exists -> refuse without issuing launch_script
+            probes_dead: list[dict[str, Any] | None] = [
+                self._probe_dict(alive=False, container_exists=True),
+            ]
+            (box_d, state_d), cmds_d, sleeps_d = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_dead)
+            with unittest.mock.patch.object(watch, "STATE_FILE", state_d):
+                self.assertFalse(box_d.launch("run-1", {}, 5.0))
+            self.assertEqual(cmds_d, [])
+            self.assertEqual(sleeps_d, [])
 
 
 class BoxFailureTests(unittest.TestCase):
@@ -997,6 +1200,60 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(box.restage_provisional, [False])
         self.assertEqual(box.launched[1][0], "run-1-retry1")
 
+    def test_transient_probe_and_status_failure_recovers_without_relaunch(self) -> None:
+        # Both probe() and status() fail once (actual=None) then recover on the next poll:
+        # must treat unknown status as a single miss, never restage or launch a duplicate run.
+        box = FakeBox([[running(1), None, running(2), done(OK)]])
+        status_calls = [0]
+        original_status = box.status
+
+        def flaky_status():
+            status_calls[0] += 1
+            if 2 <= status_calls[0] <= 5:  # all tries of spend() during the single probe miss fail
+                return {}
+            return original_status()
+
+        box.status = flaky_status
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertEqual([run for run, _ in box.launched], ["run-1"])
+        self.assertNotIn("restage", box.calls)
+
+    def test_persistent_unknown_status_halts_without_launching_second_run(self) -> None:
+        # Even if spend is still known (or recovers right after wait() returns "unknown"),
+        # loop() must halt instead of restaging beside a box never shown dead.
+        box = FakeBox([[running(1)] + [None] * watch.UNREACHABLE_LIMIT])
+        status_calls = [0]
+        original_status = box.status
+
+        def unknown_actual_status():
+            status_calls[0] += 1
+            if status_calls[0] >= 2:
+                return {"actual_status": None, "spend_usd": 10.0, "hourly_usd": 2.0}
+            return original_status()
+
+        box.status = unknown_actual_status
+        self.assertEqual(self.make(box).loop(), "halt")
+        self.assertEqual([run for run, _ in box.launched], ["run-1"])
+        self.assertNotIn("restage", box.calls)
+        self.assertIn("unreachable with unknown box status", (self.tmp / "watch.md").read_text(encoding="utf-8"))
+
+    def test_infra_restart_of_provisional_autofix_run_keeps_provisional_flag(self) -> None:
+        # Attempt 1 fails in code -> autofix restages with provisional=True -> attempt 2 hits
+        # stopped box -> infra restart MUST also pass provisional=True and keep PROVISIONAL alert.
+        box = FakeBox([[done({"exit_code": 1}, TRACEBACK)], [running(1), None], [done(OK)]])
+        original_probe = box.probe
+
+        def probe(run, heartbeat_file=None):
+            step = original_probe(run, heartbeat_file)
+            if step is None:
+                box.actual = "stopped"
+            return step
+
+        box.probe = probe
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertEqual(box.restage_provisional, [True, True])
+        self.assertIn("PROVISIONAL", self.alerts[-1])
+
     def test_unknown_spend_never_launches(self) -> None:
         box = FakeBox([[done(OK)]], spend=None)
         self.assertEqual(self.make(box).loop(), "halt")
@@ -1268,6 +1525,37 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(watcher.loop(), "success")
         self.assertEqual(box.launched_mps, [True, True])
         self.assertFalse(any("MPS disabled" in m for m in self.alerts), self.alerts)
+
+    def test_mps_failure_past_budget_ceiling_halts_without_fallback_relaunch(self) -> None:
+        mps_err = [done({"exit_code": 1}, "RuntimeError: CUDA_ERROR_MPS_CONNECTION_FAILED\n")]
+        box = FakeBox([mps_err, [done(OK)]])
+        watcher = self.make(box, extra_usd=0.0, mps=True)  # ceiling = 10 + 10 = $20; attempt_worst = $10
+        original = box.status
+
+        def status():
+            value = original()
+            value["spend_usd"] = 15.0 if box.launched else 10.0  # $15 + $10 > $20 ceiling
+            return value
+
+        box.status = status
+        self.assertEqual(watcher.loop(), "halt")
+        self.assertEqual(len(box.launched), 1)
+        self.assertFalse(any("MPS disabled" in m for m in self.alerts), self.alerts)
+
+    def test_mps_daemon_start_failure_takes_mps_fallback_not_autofix(self) -> None:
+        for tail, expected_cause in (
+            ("error: MPS daemon failed to start on GPU 0\n", "MPS daemon failed to start"),
+            ("error: MPS control socket /tmp/nvidia-mps-0/control did not appear within 30s\n", "MPS control socket"),
+        ):
+            box = FakeBox([[done({"exit_code": 1}, tail)], [done(OK)]])
+            watcher = self.make(box, mps=True)
+            self.assertEqual(watcher.loop(), "success", tail)
+            self.assertEqual(self.fixes, [], tail)
+            self.assertEqual(box.launched_mps, [True, False], tail)
+            self.assertTrue(
+                any(f"MPS disabled after {expected_cause}; relaunching without MPS" in m for m in self.alerts),
+                self.alerts,
+            )
 
 
 class AlertTests(unittest.TestCase):
