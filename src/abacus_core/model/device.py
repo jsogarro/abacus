@@ -24,23 +24,37 @@ def check_device(device: str) -> None:
         raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
 
 
-def _driver_version() -> str | None:
-    """The NVIDIA driver version from NVML, else from ``nvidia-smi``, else None (neither could be read)."""
+def _nvml_driver_version() -> str | None:
     try:
         nvml = importlib.import_module("pynvml")
+    except ImportError:
+        return None
+    raw_err = getattr(nvml, "NVMLError", RuntimeError)
+    nvml_err: type[BaseException] = (
+        raw_err if isinstance(raw_err, type) and issubclass(raw_err, BaseException) else RuntimeError
+    )
+    try:
         nvml.nvmlInit()
         try:
             version = nvml.nvmlSystemGetDriverVersion()
         finally:
             nvml.nvmlShutdown()
         return version.decode() if isinstance(version, bytes) else str(version)
-    except Exception:   # best effort: fall through to nvidia-smi, then to None, and the fit goes on
-        pass
+    except (nvml_err, OSError, RuntimeError, AttributeError, UnicodeDecodeError):
+        return None
+
+
+def _driver_version() -> str | None:
+    """The NVIDIA driver version from NVML, else from ``nvidia-smi``, else None (neither could be read)."""
+    nvml_version = _nvml_driver_version()
+    if nvml_version is not None:
+        return nvml_version
     try:
         done = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
                               capture_output=True, text=True, check=True, timeout=30)
-        return done.stdout.strip().splitlines()[0].strip() or None
-    except Exception:
+        lines = done.stdout.strip().splitlines()
+        return lines[0].strip() or None if lines else None
+    except (OSError, subprocess.SubprocessError):
         return None
 
 

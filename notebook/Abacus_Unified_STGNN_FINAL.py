@@ -5688,7 +5688,7 @@ else:
 # so this cell stays off and does not start the search. Supply the setup-cell globals first.
 import os
 
-from abacus_core.tuning.v2_launch import run_v2_sentinel, run_v2_validation
+from abacus_core.tuning.v2_launch import run_v2_sentinel, run_v2_validation  # noqa: E402  # notebook cell imports locally; cell is executed standalone
 from abacus_core.tuning.v2_registry import build_v2_registry
 
 if os.environ.get("ABACUS_6A_SENTINEL") == "1":

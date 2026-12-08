@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -1324,7 +1324,7 @@ class LifecycleTests(unittest.TestCase):
 
     # --- post-create cost visibility and failure messaging ---
 
-    T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
     def ready_state(self, **extra: object) -> dict[str, object]:
         state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
@@ -1953,43 +1953,80 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         code, _, _ = self.run_cli("status", "--config", str(self.config_path), "--box", "../escape")
         self.assertEqual(code, 2)
 
-    def test_two_box_labels_write_two_files_and_never_mix(self) -> None:
-        live_inventory: list[dict[str, object]] = []
-        next_ids = iter((101, 202))
-        base_offer = valid_offer()
+    @staticmethod
+    def _static_inventory_reply(
+        args: list[str],
+        live_inventory: list[dict[str, object]],
+        base_offer: dict[str, object],
+    ) -> str | None:
+        replies = {
+            ("--version",): "vastai 1.11.0\n",
+            ("show", "ssh-keys", "--raw"): json.dumps([{"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}]),
+            ("show", "user", "--raw"): json.dumps({"credit": 500.0}),
+            ("show", "instances", "--raw"): json.dumps(live_inventory),
+        }
+        if tuple(args) in replies:
+            return replies[tuple(args)]
+        if args[:2] == ["search", "offers"]:
+            return json.dumps([base_offer])
+        return None
 
+    @staticmethod
+    def _mutate_inventory_reply(
+        args: list[str],
+        live_inventory: list[dict[str, object]],
+        next_ids: object,
+        *,
+        allow_stop_destroy: bool,
+    ) -> str | None:
+        if args[:2] == ["create", "instance"]:
+            label = args[args.index("--label") + 1]
+            new_id = next(next_ids)  # type: ignore[call-overload]
+            live_inventory.append(valid_instance(new_id, label=label, actual_status="running"))
+            return json.dumps({"success": True, "new_contract": new_id})
+        if len(args) == 4 and args[:2] == ["show", "instance"] and args[3] == "--raw":
+            inst_id = int(args[2])
+            inst = next(item for item in live_inventory if item["id"] == inst_id)
+            return json.dumps(inst)
+        if allow_stop_destroy and args[:2] == ["stop", "instance"]:
+            inst_id = int(args[2])
+            for item in live_inventory:
+                if item["id"] == inst_id:
+                    item["actual_status"] = "stopped"
+            return '{"success": true}'
+        if allow_stop_destroy and args[:2] == ["destroy", "instance"]:
+            inst_id = int(args[2])
+            live_inventory[:] = [item for item in live_inventory if item["id"] != inst_id]
+            return '{"success": true}'
+        return None
+
+    @classmethod
+    def _inventory_runner(
+        cls,
+        live_inventory: list[dict[str, object]],
+        base_offer: dict[str, object],
+        next_ids: object,
+        *,
+        allow_stop_destroy: bool = False,
+    ) -> object:
         def fake_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             args = command[1:]
-            if args == ["--version"]:
-                return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
-            if args == ["show", "ssh-keys", "--raw"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps([{"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}]), "")
-            if args == ["show", "user", "--raw"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps({"credit": 500.0}), "")
-            if args == ["show", "instances", "--raw"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps(live_inventory), "")
-            if args[:2] == ["search", "offers"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps([base_offer]), "")
-            if args[:2] == ["create", "instance"]:
-                label = args[args.index("--label") + 1]
-                new_id = next(next_ids)
-                live_inventory.append(valid_instance(new_id, label=label, actual_status="running"))
-                return subprocess.CompletedProcess(command, 0, json.dumps({"success": True, "new_contract": new_id}), "")
-            if len(args) == 4 and args[:2] == ["show", "instance"] and args[3] == "--raw":
-                inst_id = int(args[2])
-                inst = next(item for item in live_inventory if item["id"] == inst_id)
-                return subprocess.CompletedProcess(command, 0, json.dumps(inst), "")
-            if args[:2] == ["stop", "instance"]:
-                inst_id = int(args[2])
-                for item in live_inventory:
-                    if item["id"] == inst_id:
-                        item["actual_status"] = "stopped"
-                return subprocess.CompletedProcess(command, 0, '{"success": true}', "")
-            if args[:2] == ["destroy", "instance"]:
-                inst_id = int(args[2])
-                live_inventory[:] = [item for item in live_inventory if item["id"] != inst_id]
-                return subprocess.CompletedProcess(command, 0, '{"success": true}', "")
-            raise AssertionError(f"unexpected command: {command}")
+            body = cls._static_inventory_reply(args, live_inventory, base_offer)
+            if body is None:
+                body = cls._mutate_inventory_reply(
+                    args, live_inventory, next_ids, allow_stop_destroy=allow_stop_destroy,
+                )
+            if body is None:
+                raise AssertionError(f"unexpected command: {command}")
+            return subprocess.CompletedProcess(command, 0, body, "")
+
+        return fake_runner
+
+    def test_two_box_labels_write_two_files_and_never_mix(self) -> None:
+        live_inventory: list[dict[str, object]] = []
+        fake_runner = self._inventory_runner(
+            live_inventory, valid_offer(), iter((101, 202)), allow_stop_destroy=True,
+        )
 
         with self.patch_cli(fake_runner):
             c1, out1, err1 = self.run_cli(
@@ -2041,29 +2078,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
     def test_state_file_without_box_derives_label_from_stem_and_never_adopts_head_box(self) -> None:
         head_instance = valid_instance(101, label="abacus-gpu", actual_status="running")
         live_inventory: list[dict[str, object]] = [head_instance]
-        base_offer = valid_offer()
-
-        def fake_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-            args = command[1:]
-            if args == ["--version"]:
-                return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
-            if args == ["show", "ssh-keys", "--raw"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps([{"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}]), "")
-            if args == ["show", "user", "--raw"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps({"credit": 500.0}), "")
-            if args == ["show", "instances", "--raw"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps(live_inventory), "")
-            if args[:2] == ["search", "offers"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps([base_offer]), "")
-            if args[:2] == ["create", "instance"]:
-                label = args[args.index("--label") + 1]
-                live_inventory.append(valid_instance(202, label=label, actual_status="running"))
-                return subprocess.CompletedProcess(command, 0, json.dumps({"success": True, "new_contract": 202}), "")
-            if len(args) == 4 and args[:2] == ["show", "instance"] and args[3] == "--raw":
-                inst_id = int(args[2])
-                inst = next(item for item in live_inventory if item["id"] == inst_id)
-                return subprocess.CompletedProcess(command, 0, json.dumps(inst), "")
-            raise AssertionError(f"unexpected command: {command}")
+        fake_runner = self._inventory_runner(live_inventory, valid_offer(), iter((202,)))
 
         spare_path = self.tmp / "spare-box.json"
         colliding_path = self.tmp / "abacus-gpu.json"
@@ -2595,7 +2610,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 holder.stderr.close()
 
     def test_credit_gate_includes_other_running_boxes_remaining_burn(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         # Other running box: $10/h with 4h remaining until runtime_deadline -> $40 remaining burn.
         head_cfg = valid_config()
         head_cfg["label"] = "head"
@@ -2656,7 +2671,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 40.0)
 
     def test_credit_gate_counts_overdue_ready_box_with_conservative_floor(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         head_cfg = valid_config()
         head_cfg["label"] = "overdue"
         head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
@@ -2703,7 +2718,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 60.0)
 
     def test_credit_gate_counts_uncertain_and_failed_readiness_boxes_with_conservative_floor(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         offer = valid_offer(id=912345, dph_total=10.0)
         uncertain_statuses = (
             "stop_uncertain",
@@ -2765,7 +2780,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                     box_path.unlink(missing_ok=True)
 
     def test_credit_gate_uses_running_since_fallback_when_deadline_missing(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         legacy_cfg = valid_config()
         legacy_cfg["label"] = "legacy"
         legacy_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
@@ -2814,7 +2829,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertIn("other_running_burn=$60.00", err2)
 
     def test_credit_gate_scans_default_state_dir_when_creating_with_custom_state_file(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         # Running box lives in DEFAULT_STATE.parent (~/.abacus/vast/head.json): 4h * $10/h = $40 remaining burn.
         head_cfg = valid_config()
         head_cfg["label"] = "head"

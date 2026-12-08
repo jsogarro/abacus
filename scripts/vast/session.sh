@@ -680,11 +680,13 @@ fetch_outputs() {
         [[ "$actual" == running ]] || die "cannot verify $dest_dir against the VM because instance $INSTANCE_ID is $actual; start it or pass --force-unverified"
         resolve_ssh "$INSTANCE_ID"
         wait_for_ssh
+        # shellcheck disable=SC2016  # $HOME must expand on the remote VM, not locally
         remote_manifest="$(ssh_as "$OPERATOR" 'cd "$HOME/abacus/outputs/'"$run"'" && find . -type f ! -name VERIFIED -exec sha256sum {} + | LC_ALL=C sort -k 2')" \
             || die "could not compute SHA-256 manifest for outputs/$run on the VM"
         if [[ -f "$dest_dir/provenance.json" ]] && ! grep -q '  \./provenance\.json$' <<< "$remote_manifest"; then
             prov_sha="$(extract_run_source_sha "$dest_dir")"
             if [[ -n "$prov_sha" ]]; then
+                # shellcheck disable=SC2016  # $HOME must expand on the remote VM, not locally
                 prov_line="$(ssh_as "$OPERATOR" 'p="$HOME/abacus/provenance/'"$prov_sha"'.json"; if [ -f "$p" ]; then set -- $(sha256sum "$p"); printf "%s  ./provenance.json\n" "$1"; fi')" \
                     || die "could not inspect provenance/$prov_sha.json on the VM"
                 if [[ -n "$prov_line" ]]; then
@@ -716,6 +718,7 @@ fetch_outputs() {
     if [[ "$local_summary" != "$remote" ]]; then
         die "copy mismatch for $run (VM: $remote files/bytes, local: $local_summary); nothing was stopped or destroyed"
     fi
+    # shellcheck disable=SC2016  # $HOME must expand on the remote VM, not locally
     remote_manifest="$(ssh_as "$OPERATOR" 'cd "$HOME/abacus/outputs/'"$run"'" && find . -type f ! -name VERIFIED -exec sha256sum {} + | LC_ALL=C sort -k 2')" \
         || die "could not compute SHA-256 manifest for outputs/$run on the VM"
     prov_sha="$(extract_run_source_sha "$stage_run")"
@@ -724,6 +727,7 @@ fetch_outputs() {
             printf 'warning: no source_sha in timing.json or run.log for %s; provenance is missing\n' "$run" >&2
             prov_status="missing"
         else
+            # shellcheck disable=SC2016  # $HOME must expand on the remote VM, not locally
             prov_line="$(ssh_as "$OPERATOR" 'p="$HOME/abacus/provenance/'"$prov_sha"'.json"; if [ -f "$p" ]; then set -- $(sha256sum "$p"); printf "%s  ./provenance.json\n" "$1"; fi')" \
                 || die "could not inspect provenance/$prov_sha.json on the VM"
             if [[ -n "$prov_line" ]]; then

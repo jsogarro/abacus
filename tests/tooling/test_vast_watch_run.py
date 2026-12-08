@@ -154,7 +154,7 @@ class LaunchAndArgumentTests(unittest.TestCase):
             {
                 "ABACUS_6A_FULL": "1",
                 "ABACUS_WORKER_GPUS": "0,1,2,3",
-                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
             },
         )
         for bad in (
@@ -225,7 +225,7 @@ class LaunchAndArgumentTests(unittest.TestCase):
                 "--run", "run-1", "--max-hours", "4", "--interval", "60",
                 "--hc-target", "t2xy", "--heartbeat-file", "outputs/{run}/records/heartbeat.json",
                 "--heartbeat-grace-minutes", "15",
-                "--sync-dir", "/tmp/custom-sync",
+                "--sync-dir", "/tmp/custom-sync",  # noqa: S108  # literal /tmp fixture path, never opened
                 "--mps", "--no-mps-fallback",
             ])
             self.assertEqual(rc, 0)
@@ -233,7 +233,7 @@ class LaunchAndArgumentTests(unittest.TestCase):
             self.assertEqual(captured["hc_target"], "t2xy")
             self.assertEqual(captured["heartbeat_file"], "outputs/{run}/records/heartbeat.json")
             self.assertEqual(captured["heartbeat_grace_minutes"], 15.0)
-            self.assertEqual(captured["sync_dir"], Path("/tmp/custom-sync"))
+            self.assertEqual(captured["sync_dir"], Path("/tmp/custom-sync"))  # noqa: S108  # literal /tmp fixture path, never opened
             self.assertTrue(captured["mps"])
             self.assertFalse(captured["mps_fallback"])
 
@@ -363,13 +363,13 @@ class LaunchAndArgumentTests(unittest.TestCase):
             unittest.mock.patch.object(watch, "Watcher", DummyWatcher),
             unittest.mock.patch.object(watch, "configured_total_cap", return_value=None),
             unittest.mock.patch.object(watch, "configured_max_runtime_hours", return_value=None),
-            unittest.mock.patch.dict(os.environ, {"ABACUS_VAST_OUTPUTS": "/tmp/custom-vast-out"}),
+            unittest.mock.patch.dict(os.environ, {"ABACUS_VAST_OUTPUTS": "/tmp/custom-vast-out"}),  # noqa: S108  # literal /tmp fixture path, never opened
         ):
             rc = watch.main(["--run", "run-1", "--max-hours", "4", "--box", "spare"])
             self.assertEqual(rc, 0)
-            self.assertEqual(captured["outputs_dir"], Path("/tmp/custom-vast-out/spare"))
-            self.assertEqual(captured["sync_dir"], Path("/tmp/custom-vast-out/sync/spare"))
-            self.assertEqual(captured["log_path"], Path("/tmp/custom-vast-out/spare/run-1.watch.md"))
+            self.assertEqual(captured["outputs_dir"], Path("/tmp/custom-vast-out/spare"))  # noqa: S108  # literal /tmp fixture path, never opened
+            self.assertEqual(captured["sync_dir"], Path("/tmp/custom-vast-out/sync/spare"))  # noqa: S108  # literal /tmp fixture path, never opened
+            self.assertEqual(captured["log_path"], Path("/tmp/custom-vast-out/spare/run-1.watch.md"))  # noqa: S108  # literal /tmp fixture path, never opened
 
             for bad_workers in ("ABACUS_6A_WORKERS=abc", "ABACUS_6A_WORKERS=0", "ABACUS_6A_WORKERS=-2"):
                 with self.assertRaises(SystemExit) as cm:
@@ -707,7 +707,7 @@ class BoxTests(unittest.TestCase):
             seen.append((command, kwargs.get("env")))
             return subprocess.CompletedProcess(command, 0, "{}", "")
 
-        custom_cfg = Path("/tmp/instance.spare.json")
+        custom_cfg = Path("/tmp/instance.spare.json")  # noqa: S108  # literal /tmp fixture path, never opened
         box = watch.Box(runner, box="spare")
         box.config = custom_cfg
         box.status()
@@ -731,14 +731,14 @@ class BoxTests(unittest.TestCase):
             state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
             with (
                 unittest.mock.patch.object(watch, "STATE_FILE", state),
-                unittest.mock.patch.dict(os.environ, {"ABACUS_VAST_SSH_KEY": "/tmp/vast_id_ed25519"}),
+                unittest.mock.patch.dict(os.environ, {"ABACUS_VAST_SSH_KEY": "/tmp/vast_id_ed25519"}),  # noqa: S108  # literal /tmp fixture path, never opened
             ):
                 box = watch.Box(runner)
                 box.host, box.port = "203.0.113.7", "2222"
                 box.ssh("true")
                 ssh_cmd = seen[-1]
                 self.assertIn("-i", ssh_cmd)
-                self.assertEqual(ssh_cmd[ssh_cmd.index("-i") + 1], "/tmp/vast_id_ed25519")
+                self.assertEqual(ssh_cmd[ssh_cmd.index("-i") + 1], "/tmp/vast_id_ed25519")  # noqa: S108  # literal /tmp fixture path, never opened
 
                 seen.clear()
                 box.sync("run-1", Path(tmp) / "sync")
@@ -809,28 +809,30 @@ class LaunchConfirmTests(unittest.TestCase):
         )
 
         def runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            result = subprocess.CompletedProcess(command, 0, "", "")
             if "ssh-url" in command:
-                return subprocess.CompletedProcess(command, 0, "ssh://root@203.0.113.7:2222\n", "")
-            if any(part.endswith("manage.py") for part in command):
-                return subprocess.CompletedProcess(command, 0, status_json, "")
-            if any(part.endswith("session.sh") for part in command) and "fetch" in command:
-                return subprocess.CompletedProcess(command, 0, "", "")
-            if command[0] == "ssh" and kwargs.get("input") == watch.PROBE_PY:
+                result = subprocess.CompletedProcess(command, 0, "ssh://root@203.0.113.7:2222\n", "")
+            elif any(part.endswith("manage.py") for part in command):
+                result = subprocess.CompletedProcess(command, 0, status_json, "")
+            elif any(part.endswith("session.sh") for part in command) and "fetch" in command:
+                result = subprocess.CompletedProcess(command, 0, "", "")
+            elif command[0] == "ssh" and kwargs.get("input") == watch.PROBE_PY:
                 item = queue.pop(0) if queue else None
-                if item is None:
-                    return subprocess.CompletedProcess(command, 255, "", "ssh unreachable")
-                return subprocess.CompletedProcess(command, 0, json.dumps(item), "")
-            if command[0] == "ssh" and kwargs.get("input") == getattr(watch, "WRITE_LAUNCH_META_PY", object()):
+                result = (
+                    subprocess.CompletedProcess(command, 255, "", "ssh unreachable")
+                    if item is None
+                    else subprocess.CompletedProcess(command, 0, json.dumps(item), "")
+                )
+            elif command[0] == "ssh" and kwargs.get("input") == getattr(watch, "WRITE_LAUNCH_META_PY", object()):
                 # Remote cmd is: python3 - <run> <json>
                 parts = shlex.split(command[-1])
                 written_meta.append(json.loads(parts[-1]))
-                return subprocess.CompletedProcess(command, 0, "", "")
-            if command[0] == "ssh" and "serve_notebook.py" in command[-1]:
+            elif command[0] == "ssh" and "serve_notebook.py" in command[-1]:
                 launch_cmds.append(command[-1])
-                return subprocess.CompletedProcess(command, launch_rc, "", "ssh dropped" if launch_rc else "")
-            if command[0] == "vastai":
-                return subprocess.CompletedProcess(command, 1, "", "")
-            return subprocess.CompletedProcess(command, 0, "", "")
+                result = subprocess.CompletedProcess(command, launch_rc, "", "ssh dropped" if launch_rc else "")
+            elif command[0] == "vastai":
+                result = subprocess.CompletedProcess(command, 1, "", "")
+            return result
 
         box = watch.Box(runner, sleep=sleeps.append)
         box._test_written_meta = written_meta  # type: ignore[attr-defined]
@@ -1169,8 +1171,7 @@ class FakeBox:
 
     def probe(self, run: str, heartbeat_file: str | None = None, records_root: str | None = None):
         self.probe_calls.append((run, heartbeat_file, records_root))
-        step = self.script.pop(0) if self.script else watch.Probe(OK, 1, "", False)
-        return step
+        return self.script.pop(0) if self.script else watch.Probe(OK, 1, "", False)
 
     def sync(self, run: str, local_dir: Path, *, live: bool = False) -> Any:
         return watch.SyncResult(ok=True, files_checked=0)
@@ -1275,7 +1276,7 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual([run for run, _ in box.launched], ["run-1", "run-1-retry1"])
         for _, launched_env in box.launched:
             self.assertEqual(launched_env["ABACUS_WORKER_GPUS"], "0,1,2,3")
-            self.assertEqual(launched_env["ABACUS_MPS_PIPE_PREFIX"], "/tmp/nvidia-mps-")
+            self.assertEqual(launched_env["ABACUS_MPS_PIPE_PREFIX"], "/tmp/nvidia-mps-")  # noqa: S108  # literal /tmp fixture path, never opened
         self.assertEqual(box.launched[1][1]["ABACUS_6A_WORKERS"], "4")
         script = watch.launch_script("run-1-retry1", box.launched[1][1], 5.0)
         self.assertIn("ABACUS_WORKER_GPUS=0,1,2,3", script)
@@ -1563,7 +1564,7 @@ class WatcherTests(unittest.TestCase):
 
     def test_default_watcher_poll_interval_is_120s(self) -> None:
         box = FakeBox([[done(OK)]])
-        watcher = watch.Watcher(run="run-1", env={}, max_hours=1.0, box=box, log_path=Path("/tmp/w.md"))
+        watcher = watch.Watcher(run="run-1", env={}, max_hours=1.0, box=box, log_path=Path("/tmp/w.md"))  # noqa: S108  # literal /tmp fixture path, never opened
         self.assertEqual(watcher.interval, 120.0)
 
     def test_stale_heartbeat_raises_alarm_and_never_autofixes(self) -> None:
@@ -1943,7 +1944,7 @@ class WatcherTests(unittest.TestCase):
         box = FakeBox([mps_err, killed, [done(OK)]])
         watcher = self.make(
             box,
-            env={"ABACUS_6A_WORKERS": "4", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},
+            env={"ABACUS_6A_WORKERS": "4", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},  # noqa: S108  # literal /tmp fixture path, never opened
             mps=True,
             hc_target="t2xy",
             hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
@@ -2023,7 +2024,7 @@ class WatcherTests(unittest.TestCase):
                 box = FakeBox([[done({"exit_code": 1}, tail)], [done(OK)]])
                 watcher = self.make(
                     box,
-                    env={"ABACUS_6A_WORKERS": "4", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},
+                    env={"ABACUS_6A_WORKERS": "4", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},  # noqa: S108  # literal /tmp fixture path, never opened
                     mps=True,
                 )
                 self.assertEqual(watcher.loop(), "success")
@@ -2060,6 +2061,39 @@ class AlertTests(unittest.TestCase):
 
 
 class SyncTests(unittest.TestCase):
+    @staticmethod
+    def _rsync_copy_tree(src_root: Path, dst_root: Path, excludes: list[str]) -> None:
+        for src in src_root.rglob("*"):
+            if not src.is_file() or any(fnmatch.fnmatch(src.name, pat) for pat in excludes):
+                continue
+            dst = dst_root / src.relative_to(src_root)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_file():
+                s_st, d_st = src.stat(), dst.stat()
+                if s_st.st_size == d_st.st_size and int(s_st.st_mtime) == int(d_st.st_mtime):
+                    continue
+            shutil.copy2(src, dst)
+
+    @classmethod
+    def _fake_rsync(cls, command: list[str], fake_home: Path) -> subprocess.CompletedProcess[str]:
+        excludes = [command[idx + 1] for idx, arg in enumerate(command) if arg == "--exclude" and idx + 1 < len(command)]
+        src_spec, dst_spec = command[-2], command[-1]
+        src_root = fake_home / src_spec.split(":", 1)[1].rstrip("/")
+        dst_root = Path(dst_spec.rstrip("/"))
+        dst_root.mkdir(parents=True, exist_ok=True)
+        if not src_root.is_dir():
+            return subprocess.CompletedProcess(command, 23, "", "source missing")
+        cls._rsync_copy_tree(src_root, dst_root, excludes)
+        if "--delete" in command:
+            for dst in list(dst_root.rglob("*")):
+                if (
+                    dst.is_file()
+                    and not any(fnmatch.fnmatch(dst.name, pat) for pat in excludes)
+                    and not (src_root / dst.relative_to(dst_root)).is_file()
+                ):
+                    dst.unlink()
+        return subprocess.CompletedProcess(command, 0, "", "")
+
     def _make_fake_remote_runner(self, fake_home: Path):
         """Simulate vastai ssh-url, rsync -a (size+mtime skip, --exclude), and real remote sh/sha256sum."""
         def runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -2067,39 +2101,7 @@ class SyncTests(unittest.TestCase):
             if exe == "vastai" or "ssh-url" in command:
                 return subprocess.CompletedProcess(command, 0, "ssh://root@203.0.113.7:2222\n", "")
             if exe == "rsync":
-                excludes: list[str] = []
-                for idx, arg in enumerate(command):
-                    if arg == "--exclude" and idx + 1 < len(command):
-                        excludes.append(command[idx + 1])
-                src_spec, dst_spec = command[-2], command[-1]
-                remote_rel = src_spec.split(":", 1)[1].rstrip("/")
-                src_root = fake_home / remote_rel
-                dst_root = Path(dst_spec.rstrip("/"))
-                dst_root.mkdir(parents=True, exist_ok=True)
-                if not src_root.is_dir():
-                    return subprocess.CompletedProcess(command, 23, "", "source missing")
-                for src in src_root.rglob("*"):
-                    if not src.is_file():
-                        continue
-                    if any(fnmatch.fnmatch(src.name, pat) for pat in excludes):
-                        continue
-                    rel = src.relative_to(src_root)
-                    dst = dst_root / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    if dst.is_file():
-                        s_st, d_st = src.stat(), dst.stat()
-                        if s_st.st_size == d_st.st_size and int(s_st.st_mtime) == int(d_st.st_mtime):
-                            continue
-                    shutil.copy2(src, dst)
-                if "--delete" in command:
-                    for dst in list(dst_root.rglob("*")):
-                        if not dst.is_file():
-                            continue
-                        if any(fnmatch.fnmatch(dst.name, pat) for pat in excludes):
-                            continue
-                        if not (src_root / dst.relative_to(dst_root)).is_file():
-                            dst.unlink()
-                return subprocess.CompletedProcess(command, 0, "", "")
+                return self._fake_rsync(command, fake_home)
             if exe == "ssh":
                 remote_cmd = command[-1]
                 env = {**os.environ, "HOME": str(fake_home)}

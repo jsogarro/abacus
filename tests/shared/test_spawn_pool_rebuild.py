@@ -14,6 +14,7 @@ from unittest import mock
 
 import torch
 from _spawn_probe import run_pool_script
+
 from abacus_core.model import walkforward
 
 _run_pool_script = functools.partial(run_pool_script, timeout=120, deterministic=True)
@@ -108,19 +109,19 @@ print(json.dumps({{
     "probe_calls": probe_calls,
 }}))
 """,
-                env={"ABACUS_WORKER_GPUS": "2,5", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},
+                env={"ABACUS_WORKER_GPUS": "2,5", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},  # noqa: S108  # literal /tmp fixture path, never opened
             )
             self.assertEqual(done.returncode, 0, done.stderr[-2000:])
             out = json.loads(done.stdout.strip().splitlines()[-1])
             results = out["results"]
             self.assertEqual([r[0] for r in results], out["clean"])
             self.assertEqual([r[0] for r in results], [0, 10, 20, 30, 40, 50])
-            self.assertEqual(out["probe_calls"], [[["2", "5"], "/tmp/nvidia-mps-"]])
+            self.assertEqual(out["probe_calls"], [[["2", "5"], "/tmp/nvidia-mps-"]])  # noqa: S108  # literal /tmp fixture path, never opened
             # Shared payload and GPU/MPS pinning survive the rebuild on every item.
             for row in results:
                 self.assertEqual(row[2], {"tag": "rebuild-shared", "vals": [1, 2, 3]})
                 self.assertEqual(row[3], "0")
-                self.assertIn(row[4], ("/tmp/nvidia-mps-2", "/tmp/nvidia-mps-5"))
+                self.assertIn(row[4], ("/tmp/nvidia-mps-2", "/tmp/nvidia-mps-5"))  # noqa: S108  # literal /tmp fixture path, never opened
             # Earlier-yielded items (0 and 1) must NOT be refitted.
             counts = _call_counts(state_dir, 6)
             self.assertEqual(counts[0], 1, f"item 0 refitted: {counts}")
@@ -470,7 +471,7 @@ print(json.dumps({{"ok": ok, "parent_pid": os.getpid()}}))
                 pids = [r["pid"] for r in records]
                 self.assertEqual(len(set(pids)), len(expected_probed))
                 self.assertNotIn(out["parent_pid"], pids)
-                self.assertTrue(all(r["mps_pipe_prefix"] == "/tmp/nvidia-mps-" for r in records))
+                self.assertTrue(all(r["mps_pipe_prefix"] == "/tmp/nvidia-mps-" for r in records))  # noqa: S108  # literal /tmp fixture path, never opened
 
     def test_bad_non_first_gpu_fails_probe_and_does_not_burn_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as probe_tmp:
@@ -506,7 +507,6 @@ print(json.dumps({{"raised": raised}}))
 
     def test_broken_process_pool_with_failed_probe_names_failed_gpu_in_reraised_error(self) -> None:
         with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as probe_tmp:
-            state_dir = Path(state_tmp)
             done = _run_pool_script(
                 f"""
 state_dir = Path({state_tmp!r})
@@ -566,15 +566,15 @@ class CudaProbeLifecycleTests(unittest.TestCase):
         ok, procs, calls = self._run_with_fake_procs(
             [([False], 0), ([False], 0)],
             gpu_ids=("2", "5"),
-            mps_pipe_prefix="/tmp/nvidia-mps-",
+            mps_pipe_prefix="/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
             timeout=15.0,
         )
         self.assertTrue(ok)
         self.assertEqual(
             calls,
             [
-                (walkforward._run_cuda_probe_child, ("2", "/tmp/nvidia-mps-")),
-                (walkforward._run_cuda_probe_child, ("5", "/tmp/nvidia-mps-")),
+                (walkforward._run_cuda_probe_child, ("2", "/tmp/nvidia-mps-")),  # noqa: S108  # literal /tmp fixture path, never opened
+                (walkforward._run_cuda_probe_child, ("5", "/tmp/nvidia-mps-")),  # noqa: S108  # literal /tmp fixture path, never opened
             ],
         )
         for proc in procs:
@@ -623,15 +623,18 @@ class CudaProbeLifecycleTests(unittest.TestCase):
             raise _Exited(code)
 
         for label, gpu_id, mps_prefix, expected_visible, expected_pipe, expected_target in (
-            ("pinned_gpu_mps", "3", "/tmp/nvidia-mps-", "0", "/tmp/nvidia-mps-3", "GPU 3"),
+            ("pinned_gpu_mps", "3", "/tmp/nvidia-mps-", "0", "/tmp/nvidia-mps-3", "GPU 3"),  # noqa: S108  # literal /tmp fixture path, never opened
             ("pinned_gpu_no_mps", "3", None, "3", None, "GPU 3"),
             ("default_gpu", None, None, None, None, "GPU default"),
         ):
             with self.subTest(case=label, mode="success"):
                 seen_env: list[tuple[str | None, str | None, str | None]] = []
 
-                def fake_probe(_: int) -> float:
-                    seen_env.append((
+                def fake_probe(
+                    _: int,
+                    env_log: list[tuple[str | None, str | None, str | None]] = seen_env,
+                ) -> float:
+                    env_log.append((
                         os.environ.get("CUDA_VISIBLE_DEVICES"),
                         os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
                         os.environ.get("CUDA_DEVICE_ORDER"),
@@ -643,13 +646,15 @@ class CudaProbeLifecycleTests(unittest.TestCase):
                     if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
                 }
                 stderr_buf = io.StringIO()
-                with mock.patch.dict(os.environ, clean_env, clear=True), \
-                        mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
-                        mock.patch.object(walkforward, "_cuda_probe", side_effect=fake_probe), \
-                        mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit), \
-                        redirect_stderr(stderr_buf):
-                    with self.assertRaises(_Exited) as caught:
-                        walkforward._run_cuda_probe_child(gpu_id, mps_prefix)
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(torch.cuda, "is_initialized", return_value=False),
+                    mock.patch.object(walkforward, "_cuda_probe", side_effect=fake_probe),
+                    mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit),
+                    redirect_stderr(stderr_buf),
+                    self.assertRaises(_Exited) as caught,
+                ):
+                    walkforward._run_cuda_probe_child(gpu_id, mps_prefix)
                 self.assertEqual(caught.exception.code, 0)
                 self.assertEqual(seen_env, [(expected_visible, expected_pipe, "PCI_BUS_ID")])
                 self.assertEqual(stderr_buf.getvalue(), "")
@@ -660,18 +665,78 @@ class CudaProbeLifecycleTests(unittest.TestCase):
                     if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
                 }
                 stderr_buf = io.StringIO()
-                with mock.patch.dict(os.environ, clean_env, clear=True), \
-                        mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
-                        mock.patch.object(walkforward, "_cuda_probe", side_effect=RuntimeError("driver reset\nline2")), \
-                        mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit), \
-                        redirect_stderr(stderr_buf):
-                    with self.assertRaises(_Exited) as caught:
-                        walkforward._run_cuda_probe_child(gpu_id, mps_prefix)
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(torch.cuda, "is_initialized", return_value=False),
+                    mock.patch.object(walkforward, "_cuda_probe", side_effect=RuntimeError("driver reset\nline2")),
+                    mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit),
+                    redirect_stderr(stderr_buf),
+                    self.assertRaises(_Exited) as caught,
+                ):
+                    walkforward._run_cuda_probe_child(gpu_id, mps_prefix)
                 self.assertEqual(caught.exception.code, 1)
                 lines = stderr_buf.getvalue().splitlines()
                 self.assertEqual(len(lines), 1, stderr_buf.getvalue())
                 self.assertIn(expected_target, lines[0])
                 self.assertIn("RuntimeError: driver reset", lines[0])
+
+    def test_probe_child_wrong_result_exits_one_and_logs_expected_value(self) -> None:
+        class _Exited(BaseException):
+            def __init__(self, code: int) -> None:
+                self.code = code
+
+        def fake_exit(code: int) -> None:
+            raise _Exited(code)
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
+        }
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(torch.cuda, "is_initialized", return_value=False),
+            mock.patch.object(walkforward, "_cuda_probe", return_value=1.0),
+            mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit),
+            redirect_stderr(stderr_buf),
+            self.assertRaises(_Exited) as caught,
+        ):
+            walkforward._run_cuda_probe_child("3", None)
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(
+            stderr_buf.getvalue().splitlines(),
+            ["CUDA probe failed on GPU 3: RuntimeError: CUDA probe returned 1.0, expected 2.0"],
+        )
+
+    def test_real_spawned_probe_child_exits_one_within_timeout_and_logs_exact_line(self) -> None:
+        done = run_pool_script(
+            """
+import multiprocessing
+ctx = multiprocessing.get_context("spawn")
+proc = ctx.Process(target=walkforward._run_cuda_probe_child, args=("999", None))
+proc.start()
+proc.join(timeout=20.0)
+alive = proc.is_alive()
+if alive:
+    proc.kill()
+    proc.join(timeout=5.0)
+print(json.dumps({"alive": alive, "exitcode": proc.exitcode}))
+""",
+            timeout=30,
+            deterministic=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertFalse(out["alive"])
+        self.assertEqual(out["exitcode"], 1)
+        probe_lines = [
+            line for line in done.stderr.splitlines() if "CUDA probe failed on GPU 999:" in line
+        ]
+        self.assertEqual(len(probe_lines), 1, done.stderr)
+        self.assertRegex(
+            probe_lines[0],
+            r"^CUDA probe failed on GPU 999: (?:RuntimeError|AssertionError): \S+",
+        )
 
 
 if __name__ == "__main__":

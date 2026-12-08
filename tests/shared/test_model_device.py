@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 import torch
+from _spawn_probe import run_pool_script
 from abacus_core.model import device as device_path
 from abacus_core.model import walkforward
 from abacus_core.model.artefacts import prereg_digest, read_fit, write_fit
@@ -107,6 +108,35 @@ class DeviceClassTests(unittest.TestCase):
             self.assertEqual(device_path._driver_version(), "570.86")
         self.assertEqual(Nvml.calls, ["init", "shutdown"])
         with mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError):
+            self.assertIsNone(device_path._driver_version())
+
+    def test_driver_version_falls_back_from_nvml_error_to_nvidia_smi_and_handles_empty_output(self):
+        class FakeNvmlError(Exception):
+            pass
+
+        class FailingNvml:
+            NVMLError = FakeNvmlError
+            nvmlInit = staticmethod(lambda: (_ for _ in ()).throw(FakeNvmlError("no nvml")))
+            nvmlShutdown = staticmethod(lambda: None)
+
+        smi_ok = subprocess.CompletedProcess([], 0, "580.12\n", "")
+        with (
+            mock.patch.object(device_path.importlib, "import_module", return_value=FailingNvml),
+            mock.patch.object(device_path.subprocess, "run", return_value=smi_ok),
+        ):
+            self.assertEqual(device_path._driver_version(), "580.12")
+
+        smi_empty = subprocess.CompletedProcess([], 0, "\n", "")
+        with (
+            mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError),
+            mock.patch.object(device_path.subprocess, "run", return_value=smi_empty),
+        ):
+            self.assertIsNone(device_path._driver_version())
+
+        with (
+            mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError),
+            mock.patch.object(device_path.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")),
+        ):
             self.assertIsNone(device_path._driver_version())
 
     def test_an_unknown_device_has_no_class(self):
@@ -237,9 +267,6 @@ class SpawnedWorkerTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
                 walkforward._init_spawned_worker(dataclasses.replace(settings, env={**settings.env, name: "other"}))
         self.assertEqual(walkforward._worker_settings(), settings)
-
-
-from _spawn_probe import run_pool_script
 
 
 def alive(pid: int) -> bool:

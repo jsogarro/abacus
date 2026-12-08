@@ -377,11 +377,11 @@ print(json.dumps(rows))
 
     def test_worker_gpus_round_robin_and_mps_pipe_across_gpu_counts_and_non_multiples(self) -> None:
         cases: tuple[tuple[str, str, str | None, int, list[str]], ...] = (
-            ("2_gpus_4_workers_with_mps", "2,5", "/tmp/nvidia-mps-", 4, ["2", "2", "5", "5"]),
+            ("2_gpus_4_workers_with_mps", "2,5", "/tmp/nvidia-mps-", 4, ["2", "2", "5", "5"]),  # noqa: S108  # literal /tmp fixture path, never opened
             ("2_gpus_3_workers_without_mps", "1,3", None, 3, ["1", "1", "3"]),
-            ("1_gpu_3_workers", "0", "/tmp/nvidia-mps-", 3, ["0", "0", "0"]),
-            ("4_gpus_6_workers", "0,1,2,3", "/tmp/nvidia-mps-", 6, ["0", "0", "1", "1", "2", "3"]),
-            ("8_gpus_10_workers", "0,1,2,3,4,5,6,7", "/tmp/nvidia-mps-", 10, ["0", "0", "1", "1", "2", "3", "4", "5", "6", "7"]),
+            ("1_gpu_3_workers", "0", "/tmp/nvidia-mps-", 3, ["0", "0", "0"]),  # noqa: S108  # literal /tmp fixture path, never opened
+            ("4_gpus_6_workers", "0,1,2,3", "/tmp/nvidia-mps-", 6, ["0", "0", "1", "1", "2", "3"]),  # noqa: S108  # literal /tmp fixture path, never opened
+            ("8_gpus_10_workers", "0,1,2,3,4,5,6,7", "/tmp/nvidia-mps-", 10, ["0", "0", "1", "1", "2", "3", "4", "5", "6", "7"]),  # noqa: S108  # literal /tmp fixture path, never opened
         )
         for label, gpus, mps_prefix, workers, expected_ids in cases:
             with self.subTest(case=label):
@@ -517,12 +517,12 @@ print(json.dumps(rows))
                 settings,
                 os.getpid(),
                 gpu_queue,  # type: ignore[arg-type]
-                "/tmp/nvidia-mps-",
+                "/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
                 None,
             )
             self.assertIsNone(walkforward._init_error)
             self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "0")
-            self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")
+            self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")  # noqa: S108  # literal /tmp fixture path, never opened
             self.assertEqual(os.environ.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
             self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "GPU-phys-3333-uuid"))
             # Uncached _worker_gpu_metadata also cross-checks and returns the canonical GPU-<lower> form.
@@ -533,7 +533,7 @@ print(json.dumps(rows))
             with mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(uuid=None)):
                 self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "GPU-phys-3333-uuid"))
 
-        self.assertEqual(events[0], ("0", "/tmp/nvidia-mps-3", "PCI_BUS_ID"))
+        self.assertEqual(events[0], ("0", "/tmp/nvidia-mps-3", "PCI_BUS_ID"))  # noqa: S108  # literal /tmp fixture path, never opened
         self.assertGreaterEqual(smi_run.call_count, 3)
         for call in smi_run.call_args_list:
             cmd = call.args[0]
@@ -567,7 +567,7 @@ print(json.dumps(rows))
                 settings,
                 os.getpid(),
                 gpu_queue,  # type: ignore[arg-type]
-                "/tmp/nvidia-mps-",
+                "/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
                 None,
             )
             self.assertEqual(walkforward._init_error, expected_msg)
@@ -602,8 +602,8 @@ print(json.dumps(rows))
                 "preset_pipe_disagrees_with_prefix",
                 {
                     "ABACUS_WORKER_GPUS": "0",
-                    "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
-                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",
+                    "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",  # noqa: S108  # literal /tmp fixture path, never opened
                 },
                 1,
                 [0.0],
@@ -613,7 +613,7 @@ print(json.dumps(rows))
                 "preset_pipe_disagrees_without_prefix",
                 {
                     "ABACUS_WORKER_GPUS": "0",
-                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",  # noqa: S108  # literal /tmp fixture path, never opened
                 },
                 1,
                 [0.0],
@@ -623,7 +623,7 @@ print(json.dumps(rows))
                 "prefix_ending_in_digit_produces_wrong_id",
                 {
                     "ABACUS_WORKER_GPUS": "0",
-                    "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-1",
+                    "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-1",  # noqa: S108  # literal /tmp fixture path, never opened
                 },
                 1,
                 [0.0],
@@ -633,7 +633,7 @@ print(json.dumps(rows))
                 "preset_pipe_without_numeric_suffix",
                 {
                     "ABACUS_WORKER_GPUS": "0",
-                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps",
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps",  # noqa: S108  # literal /tmp fixture path, never opened
                 },
                 1,
                 [0.0],
@@ -643,7 +643,7 @@ print(json.dumps(rows))
                 "second_worker_mismatches_single_preset_pipe",
                 {
                     "ABACUS_WORKER_GPUS": "0,1",
-                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-0",
+                    "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-0",  # noqa: S108  # literal /tmp fixture path, never opened
                 },
                 2,
                 [0.3, 0.3],
@@ -668,7 +668,7 @@ except Exception as error:
         for label, env in (
             ("non_digit", {"ABACUS_WORKER_GPUS": "0,abc"}),
             ("empty_entry", {"ABACUS_WORKER_GPUS": "0,,1"}),
-            ("mps_prefix_without_gpus", {"ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}),
+            ("mps_prefix_without_gpus", {"ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}),  # noqa: S108  # literal /tmp fixture path, never opened
         ):
             with self.subTest(case=label):
                 done = _run_pool_script(
@@ -800,10 +800,12 @@ print(json.dumps(rows))
         self.assertIsNone(captured[0]["mps_pipe_prefix"])
 
         # 2. workers=1 + device="cuda" + ABACUS_MPS_PIPE_PREFIX alone -> enters spawn path and refuses.
-        with mock.patch.dict(os.environ, {**clean_env, "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}, clear=True), \
-                mock.patch.object(walkforward, "_spawn_reruns_main", return_value=False):
-            with self.assertRaisesRegex(ValueError, "ABACUS_MPS_PIPE_PREFIX"):
-                walkforward.run_matrix([spec()], lambda key: inputs(key[0], key[1]), workers=1, device="cuda")
+        with (
+            mock.patch.dict(os.environ, {**clean_env, "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}, clear=True),  # noqa: S108  # literal /tmp fixture path, never opened
+            mock.patch.object(walkforward, "_spawn_reruns_main", return_value=False),
+            self.assertRaisesRegex(ValueError, "ABACUS_MPS_PIPE_PREFIX"),
+        ):
+            walkforward.run_matrix([spec()], lambda key: inputs(key[0], key[1]), workers=1, device="cuda")
 
         # 3. workers=1 + device="cuda" with neither env var set -> stays on map_forked (no spawn).
         with mock.patch.dict(os.environ, clean_env, clear=True), \

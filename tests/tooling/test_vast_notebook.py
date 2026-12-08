@@ -726,15 +726,16 @@ class VastHardeningTests(unittest.TestCase):
                 "_WORKER_GPUS_ENV", "_MPS_PIPE_PREFIX_ENV",
                 "_mps_pipe_prefix", "_pipe_dir_matches_gpu", "_pin_worker_gpu",
             }
-            selected: list[ast.stmt] = []
-            for node in tree.body:
-                if isinstance(node, ast.FunctionDef) and node.name in wanted:
-                    selected.append(node)
-                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted:
-                    selected.append(node)
+            selected: list[ast.stmt] = [
+                node for node in tree.body
+                if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+                or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted)
+            ]
             fake_torch = type("FakeTorch", (), {"cuda": type("FakeCuda", (), {"is_initialized": staticmethod(lambda: False)})()})()
             ns: dict[str, object] = {"os": os, "re": re, "torch": fake_torch, "Final": object}
-            exec(compile(ast.Module(body=selected, type_ignores=[]), str(walkforward_path), "exec"), ns)
+            exec(  # noqa: S102  # fallback executes selected AST nodes from walkforward.py when torch is absent
+                compile(ast.Module(body=selected, type_ignores=[]), str(walkforward_path), "exec"), ns,
+            )
             mps_env_name = ns["_MPS_PIPE_PREFIX_ENV"]
             mps_pipe_prefix_fn = ns["_mps_pipe_prefix"]
             pin_worker_gpu_fn = ns["_pin_worker_gpu"]
@@ -800,13 +801,13 @@ class VastHardeningTests(unittest.TestCase):
 
         env_mps = {
             "ABACUS_WORKER_GPUS": "0,1,2,3",
-            "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+            "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
             "UNAPPROVED_VAR": "secret",
         }
         with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
                 mock.patch.dict(MODULE.os.environ, env_mps, clear=True):
             self.assertEqual(MODULE.forwarded_settings(), {
-                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
                 "ABACUS_WORKER_GPUS": "0,1,2,3",
             })
             # With --mps (mps=True), both vars reach the container.
@@ -826,12 +827,11 @@ class VastHardeningTests(unittest.TestCase):
                 ("execute_command", lambda: MODULE.execute_command(self.root, "run-1")),
                 ("detached_command", lambda: MODULE.detached_command(self.root, "abacus-v21")),
             ):
-                with self.subTest(caller=label):
-                    with self.assertRaisesRegex(MODULE.NotebookError, "--mps"):
-                        fn()
+                with self.subTest(caller=label), self.assertRaisesRegex(MODULE.NotebookError, "--mps"):
+                    fn()
 
     def test_mps_launch_sets_mps_pipe_prefix_and_refuses_mismatch(self) -> None:
-        self.assertEqual(MODULE.MPS_PIPE_PREFIX, "/tmp/nvidia-mps-")
+        self.assertEqual(MODULE.MPS_PIPE_PREFIX, "/tmp/nvidia-mps-")  # noqa: S108  # literal /tmp fixture path, never opened
         with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
                 mock.patch.dict(MODULE.os.environ, {}, clear=True):
             command = MODULE.detached_command(self.root, "abacus-v21", mps=True)
@@ -841,7 +841,7 @@ class VastHardeningTests(unittest.TestCase):
 
         # Matching caller value is accepted once without duplication.
         with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
-                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}, clear=True):
+                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}, clear=True):  # noqa: S108  # literal /tmp fixture path, never opened
             command = MODULE.detached_command(self.root, "abacus-v21", mps=True)
         opts = command[:command.index("abacus-gpu:test")]
         envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
@@ -851,14 +851,18 @@ class VastHardeningTests(unittest.TestCase):
         )
 
         # Mismatched caller value is refused before launch.
-        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
-                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/other-mps-"}, clear=True):
-            with self.assertRaisesRegex(MODULE.NotebookError, "ABACUS_MPS_PIPE_PREFIX"):
-                MODULE.detached_command(self.root, "abacus-v21", mps=True)
+        with (
+            mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()),
+            mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/other-mps-"}, clear=True),  # noqa: S108  # literal /tmp fixture path, never opened
+            self.assertRaisesRegex(MODULE.NotebookError, "ABACUS_MPS_PIPE_PREFIX"),
+        ):
+            MODULE.detached_command(self.root, "abacus-v21", mps=True)
 
-        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()) as run, \
-                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/other-mps-"}, clear=True), \
-                contextlib.redirect_stderr(__import__("io").StringIO()) as err:
+        with (
+            mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()) as run,
+            mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/other-mps-"}, clear=True),  # noqa: S108  # literal /tmp fixture path, never opened
+            contextlib.redirect_stderr(__import__("io").StringIO()) as err,
+        ):
             code = MODULE.main(["launch", "--root", str(self.root), "--name", "abacus-v21", "--mps", "--gpus", "2"])
         self.assertEqual(code, 1)
         self.assertIn("ABACUS_MPS_PIPE_PREFIX", err.getvalue())
@@ -1046,11 +1050,13 @@ class VastMpsExecuteTests(unittest.TestCase):
         self.assertIn("ABACUS_WORKER_GPUS=2,5", c_envs)
         self.assertIn("ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-", c_envs)
 
-        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
-                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev), \
-                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/wrong-"}, clear=True):
-            with self.assertRaisesRegex(MODULE.NotebookError, "ABACUS_MPS_PIPE_PREFIX"):
-                MODULE.execute_command(self.root, "run-mps", mps=True)
+        with (
+            mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()),
+            mock.patch.object(MODULE, "DEV_DIR", self.fake_dev),
+            mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/wrong-"}, clear=True),  # noqa: S108  # literal /tmp fixture path, never opened
+            self.assertRaisesRegex(MODULE.NotebookError, "ABACUS_MPS_PIPE_PREFIX"),
+        ):
+            MODULE.execute_command(self.root, "run-mps", mps=True)
 
     def _make_entry_harness(
         self,

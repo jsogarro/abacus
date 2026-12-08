@@ -46,8 +46,8 @@ VAST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = VAST_DIR.parents[1]
 if str(VAST_DIR) not in sys.path:
     sys.path.insert(0, str(VAST_DIR))
-import manage as _vast_manage
-import serve_notebook as _serve_notebook
+import manage as _vast_manage  # noqa: E402  # sibling script imported after adding VAST_DIR to sys.path
+import serve_notebook as _serve_notebook  # noqa: E402  # sibling script imported after adding VAST_DIR to sys.path
 
 CONFIG = Path(os.environ.get("ABACUS_VAST_CONFIG", REPO_ROOT / "infra" / "vast" / "instance.json"))
 STATE_FILE = Path.home() / ".abacus" / "vast" / "vast-instance.json"
@@ -410,6 +410,19 @@ class SyncResult:
     error: str | None = None
 
 
+def _format_sync_failure(result: SyncResult) -> str:
+    parts: list[str] = []
+    if result.error:
+        parts.append(result.error)
+    if result.missing:
+        parts.append(f"missing={','.join(result.missing[:5])}")
+    if result.mismatched:
+        parts.append(f"mismatched={','.join(result.mismatched[:5])}")
+    if result.extra:
+        parts.append(f"extra={','.join(result.extra[:5])}")
+    return "; ".join(parts) or "verification failed"
+
+
 @dataclass(frozen=True)
 class CreditStatus:
     credit_usd: float
@@ -527,7 +540,7 @@ def remote_manifest_command(run: str, *, live: bool = False) -> str:
 class Box:
     """The real VM, reached through session.sh, manage.py, vastai and ssh."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  # keyword-only CLI/box configuration parameters
         self,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         *,
@@ -705,6 +718,34 @@ class Box:
         cmd = f"python3 - {shlex.quote(run)} {shlex.quote(json.dumps(metadata, sort_keys=True))}"
         return self.ssh(cmd, stdin=WRITE_LAUNCH_META_PY, timeout=60).returncode == 0
 
+    def _check_existing_launch(self, run: str, existing: Probe, expected: dict[str, Any]) -> bool | None:
+        if existing.alive:
+            mismatch = launch_meta_mismatch(existing.launch_meta, expected)
+            if mismatch is not None:
+                self.last_launch_error = mismatch
+                print(f"error: {mismatch}", file=sys.stderr)  # noqa: T201  # operator CLI error to stderr
+                return False
+            self.last_launch_adopted = True
+            return True
+        if existing.run_log_exists or existing.timing is not None:
+            self.last_launch_error = f"outputs/{run}: run dir already exists"
+            print(f"error: {self.last_launch_error}", file=sys.stderr)  # noqa: T201  # operator CLI error to stderr
+            return False
+        if existing.container_exists:
+            return False
+        return None
+
+    def _confirm_launch_started(self, run: str, expected: dict[str, Any]) -> bool:
+        for delay in (None, *self.launch_confirm_delays):
+            if delay is not None:
+                self.sleep(delay)
+            confirmed = self.probe(run)
+            if confirmed is not None and confirmed.started:
+                if not self._write_launch_metadata(run, expected):
+                    print(f"warning: could not write outputs/{run}/launch.json", file=sys.stderr)  # noqa: T201  # operator CLI warning to stderr
+                return True
+        return False
+
     def launch(self, run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> bool:
         self.last_launch_error = None
         self.last_launch_adopted = False
@@ -713,36 +754,13 @@ class Box:
         expected = launch_metadata(env, max_hours, mps=mps, source_sha=self._configured_source_sha())
         existing = self.probe(run)
         if existing is not None:
-            if existing.alive:
-                mismatch = launch_meta_mismatch(existing.launch_meta, expected)
-                if mismatch is not None:
-                    self.last_launch_error = mismatch
-                    print(f"error: {mismatch}", file=sys.stderr)
-                    return False
-                self.last_launch_adopted = True
-                return True
-            if existing.run_log_exists or existing.timing is not None:
-                self.last_launch_error = f"outputs/{run}: run dir already exists"
-                print(f"error: {self.last_launch_error}", file=sys.stderr)
-                return False
-            if existing.container_exists:
-                return False
+            outcome = self._check_existing_launch(run, existing, expected)
+            if outcome is not None:
+                return outcome
         # Confirm startup by probing regardless of the launch SSH exit code: a dropped SSH session
         # can return non-zero even after serve_notebook started remotely. Never re-run launch_script.
         self.ssh(launch_script(run, env, max_hours, mps=mps))
-        confirmed = self.probe(run)
-        if confirmed is not None and confirmed.started:
-            if not self._write_launch_metadata(run, expected):
-                print(f"warning: could not write outputs/{run}/launch.json", file=sys.stderr)
-            return True
-        for delay in self.launch_confirm_delays:
-            self.sleep(delay)
-            confirmed = self.probe(run)
-            if confirmed is not None and confirmed.started:
-                if not self._write_launch_metadata(run, expected):
-                    print(f"warning: could not write outputs/{run}/launch.json", file=sys.stderr)
-                return True
-        return False
+        return self._confirm_launch_started(run, expected)
 
     def mps_check(self, run: str) -> tuple[bool, str]:
         if not self.resolve():
@@ -867,8 +885,8 @@ def set_source_sha(sha: str, run: str, *, box: str | None = None, config: Path |
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
-    os.chmod(partial, 0o600)
-    os.replace(partial, target)
+    partial.chmod(0o600)
+    partial.replace(target)
     return target
 
 
@@ -1066,16 +1084,7 @@ class Watcher:
             self._sync_alarmed = False
             self.event(f"sync `{self.attempt}` OK ({result.files_checked} files verified)")
             return True
-        parts: list[str] = []
-        if result.error:
-            parts.append(result.error)
-        if result.missing:
-            parts.append(f"missing={','.join(result.missing[:5])}")
-        if result.mismatched:
-            parts.append(f"mismatched={','.join(result.mismatched[:5])}")
-        if result.extra:
-            parts.append(f"extra={','.join(result.extra[:5])}")
-        detail = "; ".join(parts) or "verification failed"
+        detail = _format_sync_failure(result)
         if not live or not self._sync_alarmed:
             self._sync_alarmed = True
             self.alarm(f"sync `{self.attempt}` MISMATCH ({detail})")
