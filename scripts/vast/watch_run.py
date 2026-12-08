@@ -69,8 +69,6 @@ MPS_PATTERNS = (
     "MPS daemon failed to start",
     "MPS control socket",
 )
-# Match standalone "MPS" so env var names like ABACUS_MPS_PIPE_PREFIX do not false-positive.
-_MPS_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])MPS(?![A-Za-z0-9_])")
 CUDA_WORKER_INFRA_PATTERNS = (
     "CUDA probe failed on GPU",
     "Worker GPU setup failed",
@@ -106,7 +104,7 @@ CREDIT_CRIT_HOURS = 1.0
 HELPER_RETRY_BACKOFFS = (30.0, 60.0, 120.0)
 LAUNCH_CONFIRM_DELAYS = (5.0, 10.0, 15.0, 20.0, 30.0, 40.0)  # ~2 min bounded startup confirmation
 SYNC_EXCLUDES = (".*.tmp", "*.partial")
-LIVE_VERIFY_EXCLUDES = ("nvidia-smi.csv", "*.log", "heartbeat.json")
+LIVE_VERIFY_EXCLUDES = ("nvidia-smi.csv", "*.log", "heartbeat.json", "*.ipynb")
 _MANIFEST_LINE = re.compile(r"([0-9a-fA-F]{64}) [ \*](.+)")
 
 
@@ -197,7 +195,6 @@ def classify(timing: dict[str, Any], tail: str, *, stalled: bool = False) -> str
     if (
         any(pattern in tail for pattern in INFRA_PATTERNS)
         or _NVML_TOKEN_RE.search(tail) is not None
-        or _MPS_TOKEN_RE.search(tail) is not None
     ):
         return "infra"
     return "code"
@@ -212,8 +209,6 @@ def mps_failure_cause(tail: str, *, under_mps: bool = False) -> str | None:
     for pattern in MPS_PATTERNS:
         if pattern in tail:
             return pattern
-    if _MPS_TOKEN_RE.search(tail) is not None:
-        return "MPS"
     if under_mps:
         for pattern in CUDA_WORKER_INFRA_PATTERNS:
             if pattern in tail:
@@ -919,6 +914,7 @@ def configured_total_cap(
     *,
     no_price_ceiling: bool = False,
     environ: Mapping[str, str] | None = None,
+    require_config: bool = False,
 ) -> float | None:
     """Resolve total spend cap with precedence: flag > ABACUS_VAST_MAX_TOTAL_USD > config."""
     env = os.environ if environ is None else environ
@@ -929,9 +925,16 @@ def configured_total_cap(
             raw = env_val
     if raw is not None:
         return parse_cap_value(raw, flag_name="--max-total-usd", no_price_ceiling=no_price_ceiling)
+    if no_price_ceiling:
+        return None
     try:
         return float(json.loads(CONFIG.read_text(encoding="utf-8"))["rental"]["max_total_usd"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        if require_config:
+            raise ValueError(
+                f"cannot read rental.max_total_usd from {CONFIG} ({error}); "
+                "pass --max-total-usd, set ABACUS_VAST_MAX_TOTAL_USD, or pass --no-price-ceiling"
+            ) from error
         return None
 
 
@@ -1053,6 +1056,12 @@ class Watcher:
         if self.sync_dir is None:
             return True
         result: SyncResult = self.box.sync(self.attempt, self.sync_dir / self.attempt, live=live)
+        if not live and not result.ok:
+            for delay in self.retry_backoffs:
+                self.sleep(delay)
+                result = self.box.sync(self.attempt, self.sync_dir / self.attempt, live=False)
+                if result.ok:
+                    break
         if result.ok:
             self._sync_alarmed = False
             self.event(f"sync `{self.attempt}` OK ({result.files_checked} files verified)")
@@ -1292,8 +1301,11 @@ class Watcher:
                     self.alarm(f"`{self.attempt}` succeeded{label}; {copied}; box left up{self.note}")
                     return "halt"
                 if not self._last_sync_ok:
-                    self.alarm(f"`{self.attempt}` succeeded{label}, but final off-box sync failed; box left up{self.note}")
-                    return "halt"
+                    self.alarm(
+                        f"`{self.attempt}` succeeded{label}; {copied}, but final off-box sync failed; "
+                        f"box left up{self.note}"
+                    )
+                    return "success"
                 self.event(f"`{self.attempt}` succeeded{label}; {copied}; box left up{self.note}", alert=True)
                 return "success"
             if action == "halt":
@@ -1417,18 +1429,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--run must be 1-48 letters, digits, dots, underscores or hyphens")
     if args.box is not None and not SAFE_BOX_LABEL.fullmatch(args.box):
         parser.error("--box must contain 1-63 letters, digits, dots, underscores, or hyphens")
-    if args.max_hours <= 0:
-        parser.error("--max-hours must be positive")
-    if args.interval <= 0:
-        parser.error("--interval must be positive")
-    if args.heartbeat_max_age_minutes <= 0:
-        parser.error("--heartbeat-max-age-minutes must be positive")
-    if args.heartbeat_grace_minutes <= 0:
-        parser.error("--heartbeat-grace-minutes must be positive")
-    if args.mps_check_delay_seconds <= 0:
-        parser.error("--mps-check-delay-seconds must be positive")
-    if args.mps_check_deadline_seconds <= 0:
-        parser.error("--mps-check-deadline-seconds must be positive")
+    for flag, value in (
+        ("--max-hours", args.max_hours),
+        ("--interval", args.interval),
+        ("--stall-minutes", args.stall_minutes),
+        ("--heartbeat-max-age-minutes", args.heartbeat_max_age_minutes),
+        ("--heartbeat-grace-minutes", args.heartbeat_grace_minutes),
+        ("--mps-check-delay-seconds", args.mps_check_delay_seconds),
+        ("--mps-check-deadline-seconds", args.mps_check_deadline_seconds),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            parser.error(f"{flag} must be a finite positive number")
+    if not math.isfinite(args.extra_usd) or args.extra_usd < 0:
+        parser.error("--extra-usd must be a finite non-negative number")
     eff_hourly = args.max_hourly_usd if args.max_hourly_usd is not None else (os.environ.get(ENV_MAX_HOURLY_USD, "").strip() or None)
     eff_total = args.max_total_usd if args.max_total_usd is not None else (os.environ.get(ENV_MAX_TOTAL_USD, "").strip() or None)
     max_runtime = None if args.allow_over_max_runtime else configured_max_runtime_hours()
@@ -1440,7 +1453,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         env = parse_env(args.env)
         validate_workers_env(env)
-        total_cap = configured_total_cap(max_total_usd=eff_total, no_price_ceiling=args.no_price_ceiling)
+        total_cap = configured_total_cap(
+            max_total_usd=eff_total, no_price_ceiling=args.no_price_ceiling, require_config=True
+        )
         hourly_cap = configured_hourly_cap(max_hourly_usd=eff_hourly, no_price_ceiling=args.no_price_ceiling)
     except (argparse.ArgumentTypeError, ValueError) as error:
         parser.error(str(error))
