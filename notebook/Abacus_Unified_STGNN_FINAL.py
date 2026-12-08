@@ -5210,7 +5210,7 @@ from abacus_core.tuning.handoff import resolve_arm1_handoff
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
 T6A_CASES = ("cpi_only", "forecast_all")
-if os.environ.get("ABACUS_6A_FULL") == "1":
+if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_SENTINEL") != "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     T6A_ARMS = tuple(arm.strip() for arm in os.environ.get("ABACUS_6A_ARMS", "arm1").split(","))
@@ -5686,10 +5686,16 @@ else:
 # so this cell stays off and does not start the search. Supply the setup-cell globals first.
 import os
 
-from abacus_core.tuning.v2_launch import run_v2_validation
+from abacus_core.tuning.v2_launch import run_v2_sentinel, run_v2_validation
 from abacus_core.tuning.v2_registry import build_v2_registry
 
-if os.environ.get("ABACUS_6A_NETWORK") == "v2" and os.environ.get("ABACUS_6A_FULL") != "1":
+if os.environ.get("ABACUS_6A_SENTINEL") == "1":
+    t6a_v2_sentinel = run_v2_sentinel(
+        bundle=globals().get("t6p_loaded"),
+        run_root=globals().get("T6A_ROOT"),
+        validation_options=globals().get("v2_validation_options"),
+    )
+elif os.environ.get("ABACUS_6A_NETWORK") == "v2" and os.environ.get("ABACUS_6A_FULL") != "1":
     if "v2_cell_settings" not in globals() or "v2_validation_options" not in globals():
         raise RuntimeError(
             "Set v2_cell_settings and v2_validation_options in a setup cell before enabling v2; "
