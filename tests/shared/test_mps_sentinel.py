@@ -528,6 +528,25 @@ with tempfile.TemporaryDirectory() as tmp:
             self.assertIn("-i", smi_run.call_args.args[0])
             self.assertIn("5", smi_run.call_args.args[0])
 
+        # RuntimeError from torch.cuda.get_device_properties falls back to nvidia-smi.
+        with mock.patch.object(walkforward, "_worker_gpu_id", "5"), \
+                mock.patch.object(walkforward, "_worker_gpu_uuid", None), \
+                mock.patch("torch.cuda.is_available", return_value=True), \
+                mock.patch("torch.cuda.get_device_properties", side_effect=RuntimeError("cuda query failed")), \
+                mock.patch("abacus_core.model.walkforward.subprocess.run", return_value=fake_smi) as smi_run:
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (5, "ccc-ddd-5"))
+            smi_run.assert_called_once()
+
+        # Unrelated errors must propagate rather than silently falling back.
+        with mock.patch.object(walkforward, "_worker_gpu_id", "5"), \
+                mock.patch.object(walkforward, "_worker_gpu_uuid", None), \
+                mock.patch("torch.cuda.is_available", return_value=True), \
+                mock.patch("torch.cuda.get_device_properties", side_effect=KeyError("unexpected")), \
+                mock.patch("abacus_core.model.walkforward.subprocess.run", return_value=fake_smi) as smi_run:
+            with self.assertRaises(KeyError):
+                walkforward._worker_gpu_metadata("cuda")
+            smi_run.assert_not_called()
+
 
 class JobRecordCompareTests(unittest.TestCase):
     def _write_fixture_dirs(self, dir_a: Path, dir_b: Path) -> list[tuple[str, dict[str, object], object, np.ndarray]]:

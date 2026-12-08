@@ -1121,7 +1121,6 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual(s3["done"], 5)
         self.assertEqual(s3["cumulative_done"], 5)
 
-        # Next cell accumulates cumulative_done.
         now[0] = 136.0
         writer.cell_start(cell="Pass 2 h=1 cpi_only", done=1, total=3)
         s4 = snapshot()

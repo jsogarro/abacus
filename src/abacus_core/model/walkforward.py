@@ -864,7 +864,7 @@ def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
                 text = str(raw_uuid).strip()
                 if text:
                     uuid_str = text
-        except Exception:
+        except (RuntimeError, AssertionError, AttributeError):
             uuid_str = None
     if uuid_str is None:
         uuid_str = _query_gpu_uuid_nvidia_smi(gpu_ref)
