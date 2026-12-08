@@ -159,9 +159,11 @@ def fit_fixed_epochs(
         # Single device->host sync per epoch: loss value plus both finiteness flags together.
         epoch_loss, loss_ok, grads_ok = torch.stack((loss_value, loss_finite, grads_finite)).tolist()
         if not loss_ok:
+            optimizer.zero_grad(set_to_none=True)  # match main: backward never left grads on a non-finite loss
             raise TrainingDivergence("non-finite training loss", completed, losses)
         if not loss.requires_grad:
-            torch.autograd.backward(loss)      # keep PyTorch's error on a finite gradless loss
+            # Deferred past the finiteness check so a gradless finite loss keeps main's exact RuntimeError.
+            torch.autograd.backward(loss)
         if not grads_ok:
             raise TrainingDivergence("non-finite training gradient", completed, losses)
         optimizer.step()
