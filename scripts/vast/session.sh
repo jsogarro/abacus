@@ -107,6 +107,23 @@ except (manage.PlanError, ValueError) as error:
 ' "$SESSION_DIR" "$dir" "$inst" "$run" "$with_remote"
 }
 
+validate_config_for_vm() {
+    python3 -B -c '
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import manage
+try:
+    manage.validate_config(manage.load_config(pathlib.Path(sys.argv[2])))
+except manage.PlanError as error:
+    print(
+        f"error: {sys.argv[2]} would fail VM setup/preflight validation: {error} "
+        "(keep instance.json within default ceilings and pass --max-hourly-usd/--max-total-usd for per-run overrides)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+' "$SESSION_DIR" "$CONFIG"
+}
+
 extract_run_source_sha() {
     local dir="$1"
     python3 -B -c '
@@ -607,6 +624,7 @@ up() {
     [[ "$sha" =~ $FULL_SHA ]] || die "source_sha in $CONFIG must be a full lowercase commit hash"
     git -C "$REPO_ROOT" cat-file -e "$sha^{commit}" 2>/dev/null \
         || die "this checkout does not have source_sha $sha; fetch it (or fix source_sha) before renting"
+    validate_config_for_vm || exit 1
     if (( PROVISIONAL )); then
         printf 'PROVISIONAL RUN: skipping origin/main ancestry check for source_sha %s; this run is NOT of record.\n' "$sha" >&2
     else
