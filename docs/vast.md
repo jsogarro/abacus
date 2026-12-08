@@ -174,9 +174,22 @@ pass two proofs recorded in the run's `proofs.log`: (1) **G2-MPS** under full
 multi-GPU load for at least 5 minutes — every GPU's mean utilisation is at
 least 50% and none is below 0.5× the box mean, one `nvidia-cuda-mps-server`
 runs per GPU, workers report distinct evenly spread GPU UUIDs, and a worker
-with a mismatched GPU/pipe pair is refused; and (2) the **9-job sentinel** dev
-subset run under MPS produces job records byte-identical to `main` without MPS
-on one GPU. Each job record carries `mps: true/false` for the audit.
+with a mismatched GPU/pipe pair is refused; and (2) the **sentinel** dev
+subset run under MPS produces job records whose float differences from a
+no-MPS sentinel are no larger than the no-MPS run-to-run differences measured
+across three no-MPS sentinel runs on the same box and commit, all three pairs
+(labels, masks, completeness, NaN positions, and keys identical), verified with:
+
+```bash
+python -m abacus_core.tuning.job_records compare <no-mps-1>/sentinel-records <mps>/sentinel-records \
+  --tolerance-from <no-mps-1>/sentinel-records <no-mps-2>/sentinel-records \
+  --tolerance-from <no-mps-1>/sentinel-records <no-mps-3>/sentinel-records \
+  --tolerance-from <no-mps-2>/sentinel-records <no-mps-3>/sentinel-records \
+  --require-mps-differ --require-gpus <N>
+```
+
+Each job record carries `mps: true/false` (plus worker GPU and MPS pipe
+metadata) for the audit.
 
 **Watcher flags (`scripts/vast/watch_run.py`).** Required: `--run NAME` and
 `--max-hours H` (add `--allow-over-max-runtime` to exceed

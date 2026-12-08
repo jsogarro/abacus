@@ -1033,6 +1033,359 @@ class JobRecordCompareTests(unittest.TestCase):
             self.assertEqual(len(manifest["expected_keys"]), 9)
             self.assertEqual(len(set(manifest["expected_keys"])), 9)
 
+    def test_compare_tolerance_from_passes_within_control_bound_and_reports_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl_a = root / "no-mps-1"
+            ctrl_b = root / "no-mps-2"
+            mps_dir = root / "mps"
+            entries = _sample_record_pair()
+            pred_bound = 5.0e-7
+            loss_bound = 1.2e-7
+
+            for idx, (key, identity, rec_obj, loss) in enumerate(entries):
+                write_job_record(
+                    ctrl_a, key, identity, rec_obj, loss,
+                    mps=False, gpu_index=idx, gpu_uuid=f"uuid-{idx}",
+                )
+                if isinstance(rec_obj, ResultRecord):
+                    ctrl_rec: object = ResultRecord(
+                        cell=rec_obj.cell,
+                        config_id=rec_obj.config_id,
+                        seed=rec_obj.seed,
+                        folds=rec_obj.folds,
+                        predictions=rec_obj.predictions + np.array([pred_bound, 0.0, 0.0], dtype=np.float64),
+                        labels=rec_obj.labels.copy(),
+                        mask=rec_obj.mask.copy(),
+                        complete=rec_obj.complete,
+                    )
+                    mps_rec: object = ResultRecord(
+                        cell=rec_obj.cell,
+                        config_id=rec_obj.config_id,
+                        seed=rec_obj.seed,
+                        folds=rec_obj.folds,
+                        predictions=rec_obj.predictions + np.array([4.0e-7, 0.0, 0.0], dtype=np.float64),
+                        labels=rec_obj.labels.copy(),
+                        mask=rec_obj.mask.copy(),
+                        complete=rec_obj.complete,
+                    )
+                else:
+                    ctrl_rec = rec_obj
+                    mps_rec = rec_obj
+                ctrl_loss = loss.copy()
+                ctrl_loss[0] += loss_bound if idx == 1 else 0.0
+                mps_loss = loss.copy()
+                mps_loss[0] += 1.0e-7 if idx == 1 else 0.0
+                write_job_record(
+                    ctrl_b, key, identity, ctrl_rec, ctrl_loss,
+                    mps=False, gpu_index=idx, gpu_uuid=f"uuid-{idx}",
+                )
+                write_job_record(
+                    mps_dir, key, identity, mps_rec, mps_loss,
+                    mps=True, gpu_index=idx, gpu_uuid=f"uuid-{idx}",
+                    mps_pipe=f"/tmp/nvidia-mps-{idx}", mps_pipe_live=True,
+                )
+
+            manifest = root / "expected.json"
+            manifest.write_text(
+                json.dumps({"schema": "abacus-sentinel-manifest-v1", "expected_keys": [e[0] for e in entries]}) + "\n",
+                encoding="utf-8",
+            )
+
+            # Default byte-identical mode still fails on the float diff.
+            self.assertFalse(job_records.compare_record_dirs(ctrl_a, mps_dir).ok)
+
+            # Tolerance mode passes when reusing ctrl_a as DIR_A (the 3-run shakedown layout) with all gates active.
+            report = job_records.compare_record_dirs(
+                ctrl_a,
+                mps_dir,
+                tolerance_from=(ctrl_a, ctrl_b),
+                require_mps_differ=True,
+                require_gpus=2,
+                expect_jobs=manifest,
+            )
+            self.assertTrue(report.ok, report.mismatches)
+            self.assertTrue(report.tolerance_mode)
+            by_field = {row.field_path: row for row in report.field_tolerances}
+            self.assertIn("result.predictions", by_field)
+            self.assertIn("train_loss", by_field)
+            self.assertAlmostEqual(by_field["result.predictions"].control_bound, pred_bound, places=15)
+            self.assertAlmostEqual(by_field["result.predictions"].measured_diff, 4.0e-7, places=15)
+            self.assertEqual(by_field["result.predictions"].measured_key, entries[1][0])
+            self.assertAlmostEqual(by_field["train_loss"].control_bound, loss_bound, places=15)
+            self.assertAlmostEqual(by_field["train_loss"].measured_diff, 1.0e-7, places=15)
+            self.assertEqual(by_field["train_loss"].measured_key, entries[1][0])
+
+            cli = self._run_cli(
+                ctrl_a, mps_dir,
+                "--tolerance-from", str(ctrl_a), str(ctrl_b),
+                "--require-mps-differ", "--require-gpus", "2",
+                "--expect-jobs", str(manifest),
+            )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertNotIn("bit-for-bit", cli.stdout)
+            self.assertIn("result.predictions", cli.stdout)
+            self.assertIn("train_loss", cli.stdout)
+            self.assertIn(entries[1][0], cli.stdout)
+
+    def test_compare_tolerance_from_fails_when_exceeding_bound_by_one_float32_ulp(self) -> None:
+        for field_name in ("predictions", "train_loss"):
+            with self.subTest(field=field_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ctrl_a, ctrl_b, dir_b = root / "ctrl-a", root / "ctrl-b", root / "dir-b"
+                entries = _sample_record_pair()
+                bound = 5.0e-7
+                over_bound = bound + float(np.spacing(np.float32(bound)))
+                self.assertGreater(over_bound, bound)
+
+                for key, identity, rec_obj, loss in entries:
+                    write_job_record(ctrl_a, key, identity, rec_obj, loss, mps=False)
+                    if isinstance(rec_obj, ResultRecord):
+                        ctrl_preds = rec_obj.predictions.copy()
+                        b_preds = rec_obj.predictions.copy()
+                        ctrl_loss = loss.copy()
+                        b_loss = loss.copy()
+                        if field_name == "predictions":
+                            ctrl_preds[0] += bound
+                            b_preds[0] += over_bound
+                        else:
+                            ctrl_loss[0] += bound
+                            b_loss[0] += over_bound
+                        ctrl_rec: object = ResultRecord(
+                            cell=rec_obj.cell, config_id=rec_obj.config_id, seed=rec_obj.seed,
+                            folds=rec_obj.folds, predictions=ctrl_preds,
+                            labels=rec_obj.labels.copy(), mask=rec_obj.mask.copy(), complete=rec_obj.complete,
+                        )
+                        b_rec: object = ResultRecord(
+                            cell=rec_obj.cell, config_id=rec_obj.config_id, seed=rec_obj.seed,
+                            folds=rec_obj.folds, predictions=b_preds,
+                            labels=rec_obj.labels.copy(), mask=rec_obj.mask.copy(), complete=rec_obj.complete,
+                        )
+                    else:
+                        ctrl_rec, b_rec = rec_obj, rec_obj
+                        ctrl_loss, b_loss = loss, loss
+                    write_job_record(ctrl_b, key, identity, ctrl_rec, ctrl_loss, mps=False)
+                    write_job_record(dir_b, key, identity, b_rec, b_loss, mps=False)
+
+                report = job_records.compare_record_dirs(ctrl_a, dir_b, tolerance_from=(ctrl_a, ctrl_b))
+                self.assertFalse(report.ok)
+                self.assertTrue(any(k == entries[1][0] for k, _ in report.mismatches))
+                cli = self._run_cli(ctrl_a, dir_b, "--tolerance-from", str(ctrl_a), str(ctrl_b))
+                self.assertEqual(cli.returncode, 1)
+                self.assertIn(entries[1][0], cli.stderr)
+                self.assertIn("control_bound", cli.stderr)
+
+    def test_compare_tolerance_from_keeps_labels_masks_ints_and_nan_positions_exact(self) -> None:
+        # Matching NaN positions pass while finite entries stay within bound; any label/mask/int/NaN/dtype mismatch fails.
+        for mode in ("matching_nan", "nan_mismatch", "label_tiny_diff", "mask_flip", "int_field_diff", "dtype_mismatch"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ctrl_a, ctrl_b, dir_b = root / "ctrl-a", root / "ctrl-b", root / "dir-b"
+                key, identity, rec_obj, loss = _sample_record_pair()[1]
+                assert isinstance(rec_obj, ResultRecord)
+
+                base_preds = rec_obj.predictions.copy()
+                if mode in ("matching_nan", "nan_mismatch"):
+                    base_preds[0] = np.nan
+                base_rec = ResultRecord(
+                    cell=rec_obj.cell, config_id=rec_obj.config_id, seed=rec_obj.seed,
+                    folds=rec_obj.folds, predictions=base_preds,
+                    labels=rec_obj.labels.copy(), mask=rec_obj.mask.copy(), complete=True,
+                )
+                ctrl_preds = base_preds.copy()
+                ctrl_preds[1] += 1.0e-2
+                ctrl_rec = ResultRecord(
+                    cell=rec_obj.cell, config_id=rec_obj.config_id, seed=rec_obj.seed,
+                    folds=rec_obj.folds, predictions=ctrl_preds,
+                    labels=rec_obj.labels.copy(), mask=rec_obj.mask.copy(), complete=True,
+                )
+
+                b_preds = base_preds.copy()
+                b_preds[1] += 5.0e-3
+                b_labels = rec_obj.labels.copy()
+                b_mask = rec_obj.mask.copy()
+                b_seed = rec_obj.seed
+                if mode == "nan_mismatch":
+                    b_preds[0] = 0.4
+                elif mode == "label_tiny_diff":
+                    b_labels[0] += 1.0e-12
+                elif mode == "mask_flip":
+                    b_mask[0] = not b_mask[0]
+                elif mode == "int_field_diff":
+                    b_seed = 1
+                elif mode == "dtype_mismatch":
+                    b_preds = b_preds.astype(np.float32)  # type: ignore[assignment]
+                b_rec = ResultRecord(
+                    cell=rec_obj.cell, config_id=rec_obj.config_id, seed=b_seed,
+                    folds=rec_obj.folds, predictions=b_preds,
+                    labels=b_labels, mask=b_mask, complete=True,
+                )
+
+                write_job_record(ctrl_a, key, identity, base_rec, loss, mps=False)
+                write_job_record(ctrl_b, key, identity, ctrl_rec, loss + 1.0e-2, mps=False)
+                write_job_record(dir_b, key, identity, b_rec, loss + 5.0e-3, mps=False)
+
+                report = job_records.compare_record_dirs(ctrl_a, dir_b, tolerance_from=(ctrl_a, ctrl_b))
+                self.assertNotIn("result.labels", {ft.field_path for ft in report.field_tolerances})
+                if mode == "matching_nan":
+                    self.assertTrue(report.ok, report.mismatches)
+                else:
+                    self.assertFalse(report.ok)
+                    self.assertTrue(any(k == key for k, _ in report.mismatches))
+                    if mode == "label_tiny_diff":
+                        self.assertTrue(any("exact array bytes differ" in msg for _, msg in report.mismatches))
+
+        # Even if the control pair itself differed in labels, labels are never tolerance-bounded.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl_a, ctrl_b, dir_b = root / "ctrl-a", root / "ctrl-b", root / "dir-b"
+            key, identity, rec_obj, loss = _sample_record_pair()[1]
+            assert isinstance(rec_obj, ResultRecord)
+            ctrl_b_rec = ResultRecord(
+                cell=rec_obj.cell, config_id=rec_obj.config_id, seed=rec_obj.seed,
+                folds=rec_obj.folds, predictions=rec_obj.predictions.copy(),
+                labels=rec_obj.labels + 1.0e-6, mask=rec_obj.mask.copy(), complete=True,
+            )
+            dir_b_rec = ResultRecord(
+                cell=rec_obj.cell, config_id=rec_obj.config_id, seed=rec_obj.seed,
+                folds=rec_obj.folds, predictions=rec_obj.predictions.copy(),
+                labels=rec_obj.labels + 1.0e-9, mask=rec_obj.mask.copy(), complete=True,
+            )
+            write_job_record(ctrl_a, key, identity, rec_obj, loss, mps=False)
+            write_job_record(ctrl_b, key, identity, ctrl_b_rec, loss, mps=False)
+            write_job_record(dir_b, key, identity, dir_b_rec, loss, mps=False)
+            rep = job_records.compare_record_dirs(ctrl_a, dir_b, tolerance_from=(ctrl_a, ctrl_b))
+            self.assertFalse(rep.ok)
+            self.assertTrue(any(k == "<control>" and "result.labels" in msg for k, msg in rep.mismatches))
+
+    def test_compare_tolerance_from_rejects_zero_bound_diff_and_control_key_mismatch(self) -> None:
+        # 1. Zero control bound + any 1-bit float diff in DIR_B fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl_a, ctrl_b, dir_b = root / "ctrl-a", root / "ctrl-b", root / "dir-b"
+            entries = _sample_record_pair()
+            for key, identity, rec_obj, loss in entries:
+                write_job_record(ctrl_a, key, identity, rec_obj, loss, mps=False)
+                write_job_record(ctrl_b, key, identity, rec_obj, loss, mps=False)
+            write_job_record(dir_b, *entries[0])
+            fit_key, fit_id, fit_rec, fit_loss = entries[1]
+            assert isinstance(fit_rec, ResultRecord)
+            bumped_rec = ResultRecord(
+                cell=fit_rec.cell, config_id=fit_rec.config_id, seed=fit_rec.seed,
+                folds=fit_rec.folds, predictions=_flip_one_float64_bit(fit_rec.predictions),
+                labels=fit_rec.labels.copy(), mask=fit_rec.mask.copy(), complete=True,
+            )
+            write_job_record(dir_b, fit_key, fit_id, bumped_rec, fit_loss, mps=False)
+
+            rep = job_records.compare_record_dirs(ctrl_a, dir_b, tolerance_from=(ctrl_a, ctrl_b))
+            self.assertFalse(rep.ok)
+            self.assertTrue(any(k == fit_key for k, _ in rep.mismatches))
+
+            # Same resolved dir passed twice as control pair is refused.
+            same_ctrl = job_records.compare_record_dirs(ctrl_a, ctrl_b, tolerance_from=(ctrl_a, ctrl_a))
+            self.assertFalse(same_ctrl.ok)
+            self.assertTrue(any(k == "<control>" for k, _ in same_ctrl.mismatches))
+
+        # 2. Control pair missing a key that DIR_A/DIR_B hold fails and names the key.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dir_a, dir_b, ctrl_a, ctrl_b = root / "a", root / "b", root / "ca", root / "cb"
+            entries = self._write_fixture_dirs(dir_a, dir_b)
+            self._write_fixture_dirs(ctrl_a, ctrl_b)
+            dropped = entries[1][0]
+            (ctrl_b / f"{dropped}.pkl").unlink()
+
+            rep = job_records.compare_record_dirs(dir_a, dir_b, tolerance_from=(ctrl_a, ctrl_b))
+            self.assertFalse(rep.ok)
+            self.assertTrue(any(k == "<control>" and dropped in reason for k, reason in rep.mismatches))
+            cli = self._run_cli(dir_a, dir_b, "--tolerance-from", str(ctrl_a), str(ctrl_b))
+            self.assertEqual(cli.returncode, 1)
+            self.assertIn(dropped, cli.stderr)
+
+    def test_compare_tolerance_from_repeatable_takes_max_over_pairs_and_names_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl_1, ctrl_2, ctrl_3, mps_dir = root / "c1", root / "c2", root / "c3", root / "mps"
+            entries = _sample_record_pair()
+            fit_key = entries[1][0]
+
+            for key, identity, rec_obj, loss in entries:
+                write_job_record(ctrl_1, key, identity, rec_obj, loss, mps=False)
+                if isinstance(rec_obj, ResultRecord):
+                    def bumped(dp: float) -> ResultRecord:
+                        preds = rec_obj.predictions.copy()
+                        preds[0] += dp
+                        return ResultRecord(
+                            cell=rec_obj.cell, config_id=rec_obj.config_id, seed=rec_obj.seed,
+                            folds=rec_obj.folds, predictions=preds,
+                            labels=rec_obj.labels.copy(), mask=rec_obj.mask.copy(), complete=True,
+                        )
+
+                    # Pair 1 (c1 vs c2): pred diff 3e-7, loss diff 6e-8.
+                    # Pair 2 (c1 vs c3): pred diff 6e-7, loss diff 1.2e-7 (widens bound).
+                    # MPS diff (c1 vs mps): pred diff 4.5e-7, loss diff 9e-8 (between pair 1 and pair 2).
+                    write_job_record(ctrl_2, key, identity, bumped(3.0e-7), loss + np.array([6.0e-8] + [0.0] * 19), mps=False)
+                    write_job_record(ctrl_3, key, identity, bumped(6.0e-7), loss + np.array([1.2e-7] + [0.0] * 19), mps=False)
+                    write_job_record(
+                        mps_dir, key, identity, bumped(4.5e-7), loss + np.array([9.0e-8] + [0.0] * 19),
+                        mps=True, gpu_index=0, gpu_uuid="uuid-0", mps_pipe="/tmp/nvidia-mps-0", mps_pipe_live=True,
+                    )
+                else:
+                    write_job_record(ctrl_2, key, identity, rec_obj, loss, mps=False)
+                    write_job_record(ctrl_3, key, identity, rec_obj, loss, mps=False)
+                    write_job_record(
+                        mps_dir, key, identity, rec_obj, loss,
+                        mps=True, gpu_index=0, gpu_uuid="uuid-0", mps_pipe="/tmp/nvidia-mps-0", mps_pipe_live=True,
+                    )
+
+            # With 1st pair alone: FAILS (4.5e-7 > 3.0e-7 and 9.0e-8 > 6.0e-8).
+            rep_one = job_records.compare_record_dirs(
+                ctrl_1, mps_dir, tolerance_from=(ctrl_1, ctrl_2), require_mps_differ=True,
+            )
+            self.assertFalse(rep_one.ok)
+            cli_one = self._run_cli(
+                ctrl_1, mps_dir, "--tolerance-from", str(ctrl_1), str(ctrl_2), "--require-mps-differ",
+            )
+            self.assertEqual(cli_one.returncode, 1)
+
+            # With BOTH pairs (2nd pair widens bound): PASSES and names both pairs + bound source.
+            rep_two = job_records.compare_record_dirs(
+                ctrl_1, mps_dir,
+                tolerance_from=((ctrl_1, ctrl_2), (ctrl_1, ctrl_3)),
+                require_mps_differ=True,
+            )
+            self.assertTrue(rep_two.ok, rep_two.mismatches)
+            self.assertEqual(len(rep_two.control_pairs), 2)
+            by_field = {row.field_path: row for row in rep_two.field_tolerances}
+            self.assertAlmostEqual(by_field["result.predictions"].control_bound, 6.0e-7, places=15)
+            self.assertIn(str(ctrl_3), str(by_field["result.predictions"].control_source))
+            self.assertAlmostEqual(by_field["train_loss"].control_bound, 1.2e-7, places=15)
+            self.assertIn(str(ctrl_3), str(by_field["train_loss"].control_source))
+
+            # CLI with all three pairs (AB, AC, BC) passes and prints every pair + overall bound source.
+            cli_three = self._run_cli(
+                ctrl_1, mps_dir,
+                "--tolerance-from", str(ctrl_1), str(ctrl_2),
+                "--tolerance-from", str(ctrl_1), str(ctrl_3),
+                "--tolerance-from", str(ctrl_2), str(ctrl_3),
+                "--require-mps-differ",
+            )
+            self.assertEqual(cli_three.returncode, 0, cli_three.stderr)
+            self.assertNotIn("bit-for-bit", cli_three.stdout)
+            self.assertIn("control[1]", cli_three.stdout)
+            self.assertIn("control[2]", cli_three.stdout)
+            self.assertIn("control[3]", cli_three.stdout)
+            self.assertIn(str(ctrl_3), cli_three.stdout)
+            self.assertIn(fit_key, cli_three.stdout)
+
+            # Dropping a key from the 2nd control pair fails and names the missing key.
+            (ctrl_3 / f"{fit_key}.pkl").unlink()
+            rep_bad_ctrl2 = job_records.compare_record_dirs(
+                ctrl_1, mps_dir, tolerance_from=((ctrl_1, ctrl_2), (ctrl_1, ctrl_3)),
+            )
+            self.assertFalse(rep_bad_ctrl2.ok)
+            self.assertTrue(any(k == "<control>" and fit_key in reason for k, reason in rep_bad_ctrl2.mismatches))
+
 
 if __name__ == "__main__":
     unittest.main()
