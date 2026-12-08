@@ -837,6 +837,40 @@ def _query_gpu_uuid_nvidia_smi(gpu_ref: str) -> str | None:
     return None
 
 
+def _normalize_gpu_uuid(raw: str) -> str:
+    text = raw.strip()
+    if text[:4].upper() == "GPU-":
+        text = text[4:]
+    return text.lower()
+
+
+def _resolve_worker_gpu_uuid(gpu_ref: str, *, mps_active: bool) -> str | None:
+    """Read the actual GPU UUID from torch; under MPS cross-check against ``nvidia-smi -i <gpu_ref>``."""
+    actual: str | None = None
+    if torch.cuda.is_available():
+        try:
+            raw_uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
+            if raw_uuid is not None:
+                text = str(raw_uuid).strip()
+                if text:
+                    actual = text
+        except (RuntimeError, AssertionError, AttributeError):
+            actual = None
+    if actual is None:
+        return _query_gpu_uuid_nvidia_smi(gpu_ref)
+    if mps_active:
+        expected = _query_gpu_uuid_nvidia_smi(gpu_ref)
+        if expected is not None:
+            actual_norm = _normalize_gpu_uuid(actual)
+            expected_norm = _normalize_gpu_uuid(expected)
+            if actual_norm != expected_norm:
+                raise WorkerSetupError(
+                    f"worker on GPU {gpu_ref} reports UUID {actual_norm}, expected {expected_norm}"
+                )
+            return expected
+    return _normalize_gpu_uuid(actual)
+
+
 def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
     """Return ``(gpu_index, gpu_uuid)`` for this worker after pinning, or ``(None, None)`` on CPU."""
     global _worker_gpu_uuid
@@ -859,18 +893,7 @@ def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
     if _worker_gpu_id is not None and _worker_gpu_uuid is not None:
         return gpu_index, _worker_gpu_uuid
     mps_active = bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip())
-    uuid_str: str | None = _query_gpu_uuid_nvidia_smi(gpu_ref) if mps_active else None
-    if uuid_str is None and torch.cuda.is_available():
-        try:
-            raw_uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
-            if raw_uuid is not None:
-                text = str(raw_uuid).strip()
-                if text:
-                    uuid_str = text
-        except (RuntimeError, AssertionError, AttributeError):
-            uuid_str = None
-    if uuid_str is None and not mps_active:
-        uuid_str = _query_gpu_uuid_nvidia_smi(gpu_ref)
+    uuid_str = _resolve_worker_gpu_uuid(gpu_ref, mps_active=mps_active)
     if _worker_gpu_id is not None and uuid_str is not None:
         _worker_gpu_uuid = uuid_str
     return gpu_index, uuid_str
@@ -903,9 +926,7 @@ def _start_spawned_worker(
         _init_spawned_worker(settings)
         if gpu_id is not None and torch.cuda.is_available():
             mps_active = mps_pipe_prefix is not None or bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip())
-            uuid = _query_gpu_uuid_nvidia_smi(gpu_id) if mps_active else None
-            if uuid is None:
-                uuid = str(torch.cuda.get_device_properties(0).uuid).strip() or None
+            uuid = _resolve_worker_gpu_uuid(gpu_id, mps_active=mps_active)
             _worker_gpu_uuid = uuid
             if uuid is not None:
                 print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)
