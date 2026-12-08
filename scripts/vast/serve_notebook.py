@@ -162,6 +162,10 @@ def _runtime_env_args(*, include_6a: bool = False, mps: bool = False, dev_dir: P
             detected = default_worker_gpus(dev_dir)
             if detected:
                 env["ABACUS_WORKER_GPUS"] = ",".join(detected)
+    elif "ABACUS_MPS_PIPE_PREFIX" in env:
+        raise NotebookError(
+            "ABACUS_MPS_PIPE_PREFIX is set without --mps; pass --mps or unset ABACUS_MPS_PIPE_PREFIX"
+        )
     if include_6a:
         env.update({
             key: value
@@ -302,10 +306,13 @@ def mps_entry_script(
         "    pipe_dir=\"${PREFIX}${i}\"\n"
         "    log_dir=\"${LOG_PREFIX}${i}\"\n"
         "    mkdir -p \"$pipe_dir\" \"$log_dir\"\n"
-        "    CUDA_VISIBLE_DEVICES=\"$i\" "
+        "    if ! CUDA_VISIBLE_DEVICES=\"$i\" "
         "CUDA_MPS_PIPE_DIRECTORY=\"$pipe_dir\" "
         "CUDA_MPS_LOG_DIRECTORY=\"$log_dir\" "
-        "nvidia-cuda-mps-control -d\n"
+        "nvidia-cuda-mps-control -d; then\n"
+        "        echo \"error: MPS daemon failed to start on GPU $i\" >&2\n"
+        "        exit 1\n"
+        "    fi\n"
         "    STARTED=\"${STARTED:+${STARTED} }${i}\"\n"
         "done\n"
         "for i in $STARTED; do\n"
