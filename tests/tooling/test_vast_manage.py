@@ -2397,6 +2397,35 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 run_dir, expected_instance_id=771122, expected_run="other-run"
             )
 
+        # Contract with provenance: missing header emitted by session.sh's VERIFY_SHA256_PY.
+        miss_dir = self.outputs_dir / "run-contract-missing-prov"
+        miss_dir.mkdir(parents=True)
+        (miss_dir / "timing.json").write_text('{"ok": true}\n', encoding="utf-8")
+        miss_digest = hashlib.sha256((miss_dir / "timing.json").read_bytes()).hexdigest()
+        proc_miss = subprocess.run(
+            [sys.executable, "-c", verify_script, str(miss_dir), "771122", "run-contract-missing-prov", "missing"],
+            input=f"{miss_digest}  ./timing.json\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_miss.returncode, 0, proc_miss.stderr)
+        self.assertIn("# provenance: missing\n", (miss_dir / "VERIFIED").read_text(encoding="utf-8"))
+        vast_manage._verify_output_marker(
+            miss_dir, expected_instance_id=771122, expected_run="run-contract-missing-prov"
+        )
+        # Duplicate provenance header is still refused.
+        dup_prov = self.outputs_dir / "run-dup-prov"
+        dup_prov.mkdir(parents=True)
+        (dup_prov / "VERIFIED").write_text(
+            f"# instance_id=771122\n# run=run-dup-prov\n# provenance: missing\n# provenance: missing\n{miss_digest}  ./timing.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "duplicate provenance"):
+            vast_manage._verify_output_marker(
+                dup_prov, expected_instance_id=771122, expected_run="run-dup-prov"
+            )
+
     def test_destroy_allows_force_unverified_only_with_ack_data_loss(self) -> None:
         config = vast_manage.validate_config(valid_config())
         state = vast_manage._state_for_create(config, valid_offer(), status="ready")

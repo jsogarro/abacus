@@ -74,7 +74,9 @@ mismatched = sorted(k for k in set(remote) & set(local) if remote[k] != local[k]
 if missing or extra or mismatched:
     print(f"sha256 mismatch: missing={missing} extra={extra} mismatched={mismatched}", file=sys.stderr)
     sys.exit(1)
-canonical = f"# instance_id={sys.argv[2]}\n# run={sys.argv[3]}\n" + "".join(
+prov_status = sys.argv[4] if len(sys.argv) > 4 else ""
+extra_hdr = "# provenance: missing\n" if prov_status == "missing" else ""
+canonical = f"# instance_id={sys.argv[2]}\n# run={sys.argv[3]}\n{extra_hdr}" + "".join(
     f"{local[k]}  ./{k}\n" for k in sorted(local)
 )
 tmp = os.path.join(root, ".VERIFIED.tmp")
@@ -92,6 +94,7 @@ if os.path.islink(marker) or not os.path.isfile(marker):
     sys.exit(1)
 line_re = re.compile(r"^([0-9a-fA-F]{64}) [ *](\S.*)$")
 inst = run = None
+prov_seen = False
 expected = {}
 try:
     with open(marker, encoding="utf-8") as stream:
@@ -112,6 +115,10 @@ for raw in raw_lines:
             if run is not None:
                 sys.exit(1)
             run = hdr.split("=", 1)[1].strip()
+        elif hdr == "provenance: missing":
+            if prov_seen:
+                sys.exit(1)
+            prov_seen = True
         else:
             sys.exit(1)
         continue
@@ -669,7 +676,7 @@ EOF
 }
 
 fetch_outputs() {
-    local run="$1" allow_verified="${2:-0}" remote local_summary actual remote_manifest prov_sha prov_line stage_run dest_dir="$BOX_OUTPUTS_DIR/$1"
+    local run="$1" allow_verified="${2:-0}" remote local_summary actual remote_manifest prov_sha prov_line prov_status="present" stage_run dest_dir="$BOX_OUTPUTS_DIR/$1"
     if [[ -e "$dest_dir" ]]; then
         if [[ "$allow_verified" == 1 ]] && [[ -d "$dest_dir" && ! -L "$dest_dir" ]] \
             && python3 -c "$CHECK_VERIFIED_PY" "$dest_dir" "$INSTANCE_ID" "$run"; then
@@ -700,26 +707,42 @@ fetch_outputs() {
         || die "could not compute SHA-256 manifest for outputs/$run on the VM"
     prov_sha="$(python3 -c '
 import json, re, sys
-pat = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
-for path in sys.argv[1:]:
-    try:
-        val = json.loads(open(path, encoding="utf-8").read()).get("source_sha", "")
-    except Exception:
-        continue
-    if isinstance(val, str) and pat.fullmatch(val):
-        print(val)
-        break
-' "$stage_run/timing.json" "$CONFIG" 2>/dev/null || true)"
-    if [[ -n "$prov_sha" && ! -e "$stage_run/provenance.json" ]]; then
-        prov_line="$(ssh_as "$OPERATOR" 'p="$HOME/abacus/provenance/'"$prov_sha"'.json"; if [ -f "$p" ]; then set -- $(sha256sum "$p"); printf "%s  ./provenance.json\n" "$1"; fi')" \
-            || die "could not inspect provenance/$prov_sha.json on the VM"
-        if [[ -n "$prov_line" ]]; then
-            scp "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/provenance/$prov_sha.json" "$stage_run/provenance.json" >/dev/null \
-                || die "copying provenance/$prov_sha.json failed; the VM was left as it is"
-            remote_manifest="${remote_manifest}"$'\n'"${prov_line}"
+sha_re = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+log_re = re.compile(r"\b(?:ABACUS_SOURCE_SHA|ABACUS_CODE_COMMIT|source_sha)\s*[=:]\s*([0-9a-f]{40}|[0-9a-f]{64})\b")
+timing_path, log_path = sys.argv[1], sys.argv[2]
+try:
+    val = json.loads(open(timing_path, encoding="utf-8").read()).get("source_sha", "")
+except Exception:
+    val = ""
+if isinstance(val, str) and sha_re.fullmatch(val):
+    print(val)
+    sys.exit(0)
+try:
+    log_text = open(log_path, encoding="utf-8", errors="replace").read()
+except OSError:
+    log_text = ""
+match = log_re.search(log_text)
+if match is not None:
+    print(match.group(1))
+' "$stage_run/timing.json" "$stage_run/run.log" 2>/dev/null || true)"
+    if [[ ! -e "$stage_run/provenance.json" ]]; then
+        if [[ -z "$prov_sha" ]]; then
+            printf 'warning: no source_sha in timing.json or run.log for %s; provenance is missing\n' "$run" >&2
+            prov_status="missing"
+        else
+            prov_line="$(ssh_as "$OPERATOR" 'p="$HOME/abacus/provenance/'"$prov_sha"'.json"; if [ -f "$p" ]; then set -- $(sha256sum "$p"); printf "%s  ./provenance.json\n" "$1"; fi')" \
+                || die "could not inspect provenance/$prov_sha.json on the VM"
+            if [[ -n "$prov_line" ]]; then
+                scp "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/provenance/$prov_sha.json" "$stage_run/provenance.json" >/dev/null \
+                    || die "copying provenance/$prov_sha.json failed; the VM was left as it is"
+                remote_manifest="${remote_manifest}"$'\n'"${prov_line}"
+            else
+                printf 'warning: provenance/%s.json is missing on the VM for %s; continuing without provenance\n' "$prov_sha" "$run" >&2
+                prov_status="missing"
+            fi
         fi
     fi
-    if ! printf '%s\n' "$remote_manifest" | python3 -c "$VERIFY_SHA256_PY" "$stage_run" "$INSTANCE_ID" "$run"; then
+    if ! printf '%s\n' "$remote_manifest" | python3 -c "$VERIFY_SHA256_PY" "$stage_run" "$INSTANCE_ID" "$run" "$prov_status"; then
         die "SHA-256 verification failed for $run; no VERIFIED marker written; nothing was stopped or destroyed"
     fi
     mv "$stage_run" "$dest_dir"

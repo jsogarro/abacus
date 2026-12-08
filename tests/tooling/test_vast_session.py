@@ -826,7 +826,64 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
         prov = json.loads(local_prov.read_text(encoding="utf-8"))
         self.assertEqual(prov["ABACUS_SOURCE_SHA"], SHA)
         self.assertEqual(prov["ABACUS_SOURCE_TREE"], self.EXPECTED_TREE)
-        self.assertIn("./provenance.json", (self.outputs / "v21-run/VERIFIED").read_text(encoding="utf-8"))
+        verified_text = (self.outputs / "v21-run/VERIFIED").read_text(encoding="utf-8")
+        self.assertIn("./provenance.json", verified_text)
+        self.assertNotIn("provenance: missing", verified_text)
+
+    def test_fetch_warns_and_marks_provenance_missing_when_vm_provenance_absent(self) -> None:
+        # timing.json names SHA, but ~/abacus/provenance/<SHA>.json does not exist on the VM.
+        self.remote_run("v21-noprov", {"timing.json": json.dumps({"source_sha": SHA}), "nb/out.ipynb": "ok"})
+        fetched = self.session("fetch", "--run", "v21-noprov")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertIn("warning", fetched.stderr.lower())
+        self.assertIn("provenance", fetched.stderr.lower())
+        self.assertFalse((self.outputs / "v21-noprov/provenance.json").exists())
+        verified_text = (self.outputs / "v21-noprov/VERIFIED").read_text(encoding="utf-8")
+        self.assertIn("provenance: missing", verified_text)
+
+        # Already-verified skip in down --destroy --run still accepts a VERIFIED manifest with provenance: missing.
+        self.log.write_text("", encoding="utf-8")
+        destroyed = self.session("down", "--destroy", "--run", "v21-noprov", "--yes")
+        self.assertEqual(destroyed.returncode, 0, destroyed.stderr)
+        self.assertEqual(self.called("scp"), [])
+        self.assertEqual(len(self.called("manage destroy")), 1)
+
+    def test_fetch_never_falls_back_to_config_sha_and_accepts_run_log_source_sha(self) -> None:
+        # Stage provenance for SHA on the VM (as `up` does).
+        prov_dir = self.fake / "remote_home/abacus/provenance"
+        prov_dir.mkdir(parents=True, exist_ok=True)
+        (prov_dir / f"{SHA}.json").write_text(
+            json.dumps({"ABACUS_SOURCE_SHA": SHA, "ABACUS_SOURCE_TREE": self.EXPECTED_TREE}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Case A: neither timing.json nor run.log records a source SHA. Even though $CONFIG has SHA
+        # and provenance/<SHA>.json exists on the VM, fetch must NOT fall back to $CONFIG.
+        self.remote_run("no-timing", {"nb/out.ipynb": "ok"})
+        self.log.write_text("", encoding="utf-8")
+        no_timing = self.session("fetch", "--run", "no-timing")
+        self.assertEqual(no_timing.returncode, 0, no_timing.stderr)
+        self.assertIn("warning", no_timing.stderr.lower())
+        self.assertIn("provenance", no_timing.stderr.lower())
+        self.assertFalse((self.outputs / "no-timing/provenance.json").exists())
+        self.assertFalse(any("abacus/provenance/" in c for c in self.called("scp")))
+        self.assertIn("provenance: missing", (self.outputs / "no-timing/VERIFIED").read_text(encoding="utf-8"))
+
+        # Case B: no timing.json, but run.log records ABACUS_SOURCE_SHA=SHA while $CONFIG was rewritten
+        # to a different SHA (e.g. by autofix). Fetch must use run.log's SHA, not $CONFIG's.
+        cfg_data = json.loads(self.config.read_text(encoding="utf-8"))
+        cfg_data["source_sha"] = "9" * 40
+        self.config.write_text(json.dumps(cfg_data), encoding="utf-8")
+        self.remote_run("from-runlog", {"run.log": f"ABACUS_SOURCE_SHA={SHA}\nrunning\n", "nb/out.ipynb": "ok"})
+        self.log.write_text("", encoding="utf-8")
+        from_log = self.session("fetch", "--run", "from-runlog")
+        self.assertEqual(from_log.returncode, 0, from_log.stderr)
+        local_prov = self.outputs / "from-runlog/provenance.json"
+        self.assertTrue(local_prov.is_file(), f"missing {local_prov}")
+        self.assertEqual(json.loads(local_prov.read_text(encoding="utf-8"))["ABACUS_SOURCE_SHA"], SHA)
+        verified_log = (self.outputs / "from-runlog/VERIFIED").read_text(encoding="utf-8")
+        self.assertIn("./provenance.json", verified_log)
+        self.assertNotIn("provenance: missing", verified_log)
 
     def test_wrong_head_sha_aborts_before_container_starts(self) -> None:
         (self.fake / "fake_head_sha").write_text("9" * 40 + "\n", encoding="utf-8")
