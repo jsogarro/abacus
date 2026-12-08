@@ -78,7 +78,6 @@ class ClassifyTests(unittest.TestCase):
 
     def test_mps_signatures_classify_as_infra_and_extract_cause(self) -> None:
         cases = (
-            ("RuntimeError: MPS server disconnected\n", "MPS"),
             ("nvidia-cuda-mps-control failed to start\n", "nvidia-cuda-mps"),
             ("RuntimeError: CUDA_ERROR_MPS_CONNECTION_FAILED\n", "CUDA_ERROR_MPS"),
             ("RuntimeError: CUDA error: all CUDA-capable devices are busy or unavailable\n",
@@ -92,9 +91,13 @@ class ClassifyTests(unittest.TestCase):
             self.assertEqual(watch.mps_failure_cause(tail), expected_cause, tail)
             self.assertFalse(watch.is_oom(tail), tail)
 
-        env_only = "WorkerSetupError: ABACUS_MPS_PIPE_PREFIX not set\n"
-        self.assertIsNone(watch.mps_failure_cause(env_only))
-        self.assertEqual(watch.classify({"exit_code": 1}, env_only), "code")
+        for non_infra in (
+            "WorkerSetupError: ABACUS_MPS_PIPE_PREFIX not set\n",
+            "WorkerSetupError: MPS pipe directory /tmp/nvidia-mps-0 does not match GPU id 1\n",
+        ):
+            self.assertEqual(watch.classify({"exit_code": 1}, non_infra), "code", non_infra)
+            self.assertIsNone(watch.mps_failure_cause(non_infra), non_infra)
+            self.assertIsNone(watch.mps_failure_cause(non_infra, under_mps=True), non_infra)
 
 
 class DecideTests(unittest.TestCase):
@@ -372,6 +375,67 @@ class LaunchAndArgumentTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     watch.main(["--run", "run-1", "--max-hours", "4", "--env", bad_workers])
                 self.assertEqual(cm.exception.code, 2)
+
+    def test_cli_refuses_unreadable_config_without_total_cap_override(self) -> None:
+        class DummyWatcher:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            def watch(self) -> str:
+                return "success"
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            unittest.mock.patch.object(watch, "Watcher", DummyWatcher),
+            unittest.mock.patch.object(watch, "CONFIG", Path(tmp) / "missing.json"),
+            unittest.mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("ABACUS_VAST_MAX_TOTAL_USD", None)
+            os.environ.pop("ABACUS_VAST_MAX_HOURLY_USD", None)
+            with self.assertRaises(SystemExit) as cm:
+                watch.main(["--run", "run-1", "--max-hours", "4"])
+            self.assertEqual(cm.exception.code, 2)
+
+            # Explicit flag, env var, or --no-price-ceiling allows running without config.
+            self.assertEqual(watch.main(["--run", "run-1", "--max-hours", "4", "--max-total-usd", "200"]), 0)
+            self.assertEqual(watch.main(["--run", "run-1", "--max-hours", "4", "--no-price-ceiling"]), 0)
+            with unittest.mock.patch.dict(os.environ, {"ABACUS_VAST_MAX_TOTAL_USD": "200"}):
+                self.assertEqual(watch.main(["--run", "run-1", "--max-hours", "4"]), 0)
+
+    def test_cli_rejects_non_finite_float_flags(self) -> None:
+        class DummyWatcher:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            def watch(self) -> str:
+                return "success"
+
+        with (
+            unittest.mock.patch.object(watch, "Watcher", DummyWatcher),
+            unittest.mock.patch.object(watch, "configured_total_cap", return_value=100.0),
+            unittest.mock.patch.object(watch, "configured_hourly_cap", return_value=5.0),
+            unittest.mock.patch.object(watch, "configured_max_runtime_hours", return_value=None),
+        ):
+            bad_cases = [
+                ["--max-hours", "nan"],
+                ["--max-hours", "inf"],
+                ["--max-hours", "-inf"],
+                ["--max-hours", "4", "--extra-usd", "nan"],
+                ["--max-hours", "4", "--extra-usd", "inf"],
+                ["--max-hours", "4", "--extra-usd", "-1"],
+                ["--max-hours", "4", "--interval", "nan"],
+                ["--max-hours", "4", "--interval", "inf"],
+                ["--max-hours", "4", "--stall-minutes", "nan"],
+                ["--max-hours", "4", "--stall-minutes", "0"],
+                ["--max-hours", "4", "--heartbeat-max-age-minutes", "inf"],
+                ["--max-hours", "4", "--heartbeat-grace-minutes", "nan"],
+                ["--max-hours", "4", "--mps-check-delay-seconds", "inf"],
+                ["--max-hours", "4", "--mps-check-deadline-seconds", "nan"],
+            ]
+            for extra in bad_cases:
+                with self.subTest(args=extra), self.assertRaises(SystemExit) as cm:
+                    watch.main(["--run", "run-1", *extra])
+                self.assertEqual(cm.exception.code, 2, extra)
 
 
 class ProbeScriptTests(unittest.TestCase):
@@ -1736,15 +1800,37 @@ class WatcherTests(unittest.TestCase):
         hc_mismatches = [m for _, m in hc_calls if "ALARM" in m and "MISMATCH" in m]
         self.assertEqual(len(hc_mismatches), 2, hc_mismatches)
 
-    def test_failing_final_sync_alarms_and_refuses_success(self) -> None:
-        # Even when timing.json reports exit_code=0 and fetch succeeds, a failing FINAL sync
-        # (including after a prior live mismatch) must alarm and never return "success".
+    def test_final_sync_retries_and_alarms_without_failing_verified_fetch(self) -> None:
+        # 1. Transient final sync failure retries with HELPER_RETRY_BACKOFFS and succeeds cleanly.
+        retry_results = [
+            watch.SyncResult(ok=True, files_checked=3),
+            watch.SyncResult(ok=False, files_checked=6, mismatched=("notebook.log",)),
+            watch.SyncResult(ok=False, files_checked=6, mismatched=("notebook.log",)),
+            watch.SyncResult(ok=True, files_checked=6),
+        ]
+        sleeps_retry: list[float] = []
+
+        class RetryingFinalSyncBox(FakeBox):
+            def sync(self, run: str, local_dir: Path, *, live: bool = False) -> Any:
+                return retry_results.pop(0)
+
+        box_retry = RetryingFinalSyncBox([[running(1), done(OK)]])
+        watcher_retry = self.make(box_retry, sleep=sleeps_retry.append)
+        watcher_retry.sync_dir = self.tmp / "sync"
+        self.assertEqual(watcher_retry.loop(), "success")
+        self.assertEqual(retry_results, [])
+        self.assertEqual(sleeps_retry, [300.0, 300.0, 30.0, 60.0])
+        self.assertFalse(any("final off-box sync failed" in a for a in self.alerts), self.alerts)
+
+        # 2. If final sync still fails after all retries, but fetch succeeded, alarm and still return "success".
         for first_live_ok in (True, False):
             hc_calls: list[tuple[str, str]] = []
+            final_tries = 1 + len(watch.HELPER_RETRY_BACKOFFS)
             sync_results = [
                 watch.SyncResult(ok=first_live_ok, files_checked=3, mismatched=() if first_live_ok else ("records/job1.pkl",)),
-                watch.SyncResult(ok=False, files_checked=6, mismatched=("notebook.log",)),
+                *[watch.SyncResult(ok=False, files_checked=6, mismatched=("notebook.log",))] * final_tries,
             ]
+            sleeps_fail: list[float] = []
 
             class FailingFinalSyncBox(FakeBox):
                 def sync(self, run: str, local_dir: Path, *, live: bool = False, _q: list[Any] = sync_results) -> Any:
@@ -1752,10 +1838,13 @@ class WatcherTests(unittest.TestCase):
 
             box = FailingFinalSyncBox([[running(1), done(OK)]])
             watcher = self.make(
-                box, hc_target="t2xy", hc_sender=lambda t, m, _c=hc_calls: _c.append((t, m)) or True
+                box, sleep=sleeps_fail.append,
+                hc_target="t2xy", hc_sender=lambda t, m, _c=hc_calls: _c.append((t, m)) or True,
             )
             watcher.sync_dir = self.tmp / "sync"
-            self.assertEqual(watcher.loop(), "halt", f"first_live_ok={first_live_ok}")
+            self.assertEqual(watcher.loop(), "success", f"first_live_ok={first_live_ok}")
+            self.assertEqual(sync_results, [])
+            self.assertEqual(sleeps_fail[-len(watch.HELPER_RETRY_BACKOFFS):], list(watch.HELPER_RETRY_BACKOFFS))
             self.assertEqual(self.fixes, [])
             self.assertIn("ALARM", self.alerts[-1])
             self.assertIn("final off-box sync failed", self.alerts[-1])
@@ -2063,6 +2152,7 @@ class SyncTests(unittest.TestCase):
             (remote_run / "notebook.log").write_text("cell 1 start\n", encoding="utf-8")
             (remote_run / "run.log").write_text("started\n", encoding="utf-8")
             (remote_run / "heartbeat.json").write_text('{"done": 1}\n', encoding="utf-8")
+            (remote_run / "Abacus_Unified_STGNN_FINAL.ipynb").write_text('{"cells": []}\n', encoding="utf-8")
 
             state = root / "state.json"
             state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
@@ -2081,6 +2171,7 @@ class SyncTests(unittest.TestCase):
                     with (remote_run / "run.log").open("a", encoding="utf-8") as handle:
                         handle.write("progress\n")
                     (remote_run / "heartbeat.json").write_text('{"done": 2, "cell": "pass2"}\n', encoding="utf-8")
+                    (remote_run / "Abacus_Unified_STGNN_FINAL.ipynb").write_text('{"cells": [1]}\n', encoding="utf-8")
                 return res
 
             with unittest.mock.patch.object(watch, "STATE_FILE", state):
@@ -2110,7 +2201,7 @@ class SyncTests(unittest.TestCase):
                 (remote_run / "timing.json").write_text('{"exit_code": 0}\n', encoding="utf-8")
                 res_final = box.sync("run-1", local_dir, live=False)
                 self.assertTrue(res_final.ok, res_final)
-                self.assertEqual(res_final.files_checked, 6)
+                self.assertEqual(res_final.files_checked, 7)
 
                 # Phase 2 (final): corrupting nvidia-smi.csv or notebook.log IS now detected.
                 for mutable_name in ("nvidia-smi.csv", "notebook.log"):
@@ -2175,6 +2266,7 @@ class SyncTests(unittest.TestCase):
                 self.assertIn("nvidia-smi.csv", ssh_live_cmd)
                 self.assertIn("*.log", ssh_live_cmd)
                 self.assertIn("heartbeat.json", ssh_live_cmd)
+                self.assertIn("*.ipynb", ssh_live_cmd)
 
                 seen.clear()
                 res_final = box.sync("run-1", local_dir, live=False)
@@ -2183,6 +2275,7 @@ class SyncTests(unittest.TestCase):
                 self.assertNotIn("nvidia-smi.csv", ssh_final_cmd)
                 self.assertNotIn("*.log", ssh_final_cmd)
                 self.assertNotIn("heartbeat.json", ssh_final_cmd)
+                self.assertNotIn("*.ipynb", ssh_final_cmd)
 
     def test_sync_error_returns_cover_every_failure_branch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2276,7 +2369,7 @@ class SyncTests(unittest.TestCase):
                 log_path=root / "w.md", outputs_dir=root, sync_dir=root / "sync",
                 notifier=alerts.append, sleep=lambda _: None, clock=lambda: 0.0,
             )
-            self.assertEqual(w.loop(), "halt")
+            self.assertEqual(w.loop(), "success")
             self.assertTrue(any("extra=orphan.pkl" in a for a in alerts), alerts)
 
 

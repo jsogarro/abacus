@@ -164,9 +164,10 @@ the watcher polls `mps-check` each interval until it passes and raises an alarm
 only if it has still not passed by `--mps-check-deadline-seconds` (default
 `1800`). If an attempt fails with an MPS infrastructure error
 (`nvidia-cuda-mps`, `CUDA_ERROR_MPS`, `all CUDA-capable devices are busy`,
-`MPS daemon failed to start`, `MPS control socket`, or standalone `MPS`), the
-watcher automatically disables MPS, removes `ABACUS_MPS_PIPE_PREFIX`, alerts,
-and relaunches without MPS unless `--no-mps-fallback` is passed.
+`MPS daemon failed to start`, `MPS control socket`, or under `--mps` any
+CUDA/NVML/worker-setup infra error), the watcher automatically disables MPS,
+removes `ABACUS_MPS_PIPE_PREFIX`, alerts, and relaunches without MPS unless
+`--no-mps-fallback` is passed.
 
 **D-111 proof gate.** Before any registered fit runs under MPS, each box must
 pass two proofs recorded in the run's `proofs.log`: (1) **G2-MPS** under full
