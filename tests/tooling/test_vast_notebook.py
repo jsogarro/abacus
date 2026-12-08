@@ -703,6 +703,7 @@ class VastHardeningTests(unittest.TestCase):
             env_map = dict(
                 cmd[j + 1].split("=", 1) for j, part in enumerate(cmd) if part == "--env"
             )
+            self.assertEqual(env_map.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
             self.assertEqual(env_map.get("CUDA_VISIBLE_DEVICES"), str(i))
             self.assertEqual(env_map.get("CUDA_MPS_PIPE_DIRECTORY"), f"{MODULE.MPS_PIPE_PREFIX}{i}")
             self.assertEqual(env_map.get("CUDA_MPS_LOG_DIRECTORY"), f"{MODULE.MPS_LOG_PREFIX}{i}")
@@ -754,8 +755,11 @@ class VastHardeningTests(unittest.TestCase):
                 prefix = mps_pipe_prefix_fn(has_worker_gpus=True)
                 pin_worker_gpu_fn(str(i), prefix)
                 worker_pipe = os.environ["CUDA_MPS_PIPE_DIRECTORY"]
+                worker_order = os.environ["CUDA_DEVICE_ORDER"]
             self.assertEqual(worker_pipe, start_env["CUDA_MPS_PIPE_DIRECTORY"])
             self.assertEqual(worker_pipe, stop_env["CUDA_MPS_PIPE_DIRECTORY"])
+            self.assertEqual(worker_order, start_env.get("CUDA_DEVICE_ORDER"))
+            self.assertEqual(worker_order, stop_env.get("CUDA_DEVICE_ORDER"))
 
     def test_mps_stop_sends_quit_to_each_gpu_daemon(self) -> None:
         commands = MODULE.mps_stop_commands("abacus-v21", 3)
@@ -764,6 +768,7 @@ class VastHardeningTests(unittest.TestCase):
             self.assertEqual(cmd[:2], ["docker", "exec"])
             self.assertIn("abacus-v21", cmd)
             envs = [cmd[j + 1] for j, part in enumerate(cmd) if part == "--env"]
+            self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", envs)
             self.assertIn(f"CUDA_VISIBLE_DEVICES={i}", envs)
             self.assertIn(f"CUDA_MPS_PIPE_DIRECTORY={MODULE.MPS_PIPE_PREFIX}{i}", envs)
             joined = " ".join(cmd)
@@ -1003,12 +1008,12 @@ class VastMpsExecuteTests(unittest.TestCase):
             "nvidia-cuda-mps-control",
             f'''if [ "${{1:-}}" = "-d" ]; then
   {fail_guard}
-  printf 'start %s %s %s\\n' "$CUDA_VISIBLE_DEVICES" "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY" >> "{mps_log}"
+  printf 'start %s %s %s %s\\n' "$CUDA_VISIBLE_DEVICES" "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY" "${{CUDA_DEVICE_ORDER:-}}" >> "{mps_log}"
   {create_line}
   exit 0
 fi
 cmd=$(cat)
-printf 'ctrl %s %s %s\\n' "$CUDA_VISIBLE_DEVICES" "$CUDA_MPS_PIPE_DIRECTORY" "$cmd" >> "{mps_log}"
+printf 'ctrl %s %s %s %s\\n' "$CUDA_VISIBLE_DEVICES" "$CUDA_MPS_PIPE_DIRECTORY" "$cmd" "${{CUDA_DEVICE_ORDER:-}}" >> "{mps_log}"
 ''',
         )
         write_stub(bin_dir, "nvidia-smi", f"printf '{gpu_lines}'")
@@ -1016,13 +1021,12 @@ printf 'ctrl %s %s %s\\n' "$CUDA_VISIBLE_DEVICES" "$CUDA_MPS_PIPE_DIRECTORY" "$c
             py_path = bin_dir / "python"
             py_path.write_text(
                 f"#!{sys.executable}\n"
-                "import os, pathlib, signal, sys, time\n"
+                "import os, pathlib, signal, time\n"
                 f"sig_file = pathlib.Path({str(sig_file)!r})\n"
                 "def handler(signum, _frame):\n"
                 "    sig_file.write_text(signal.Signals(signum).name + '\\n', encoding='utf-8')\n"
                 "    raise SystemExit(0)\n"
                 "signal.signal(signal.SIGTERM, handler)\n"
-                "signal.signal(signal.SIGINT, handler)\n"
                 f"pathlib.Path({str(py_log)!r}).write_text('started\\n', encoding='utf-8')\n"
                 f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
                 "time.sleep(30)\n",
@@ -1062,10 +1066,10 @@ exit {python_exit}
                 res = subprocess.run([self._entry_shell(), "-c", script], check=False, capture_output=True, text=True, env=env)
                 self.assertEqual(res.returncode, expected_exit, res.stderr)
                 mps_lines = mps_log.read_text(encoding="utf-8").splitlines()
-                self.assertIn(f"start 0 {pipe_prefix}0 {log_prefix}0", mps_lines)
-                self.assertIn(f"start 1 {pipe_prefix}1 {log_prefix}1", mps_lines)
-                self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_lines)
-                self.assertIn(f"ctrl 1 {pipe_prefix}1 quit", mps_lines)
+                self.assertIn(f"start 0 {pipe_prefix}0 {log_prefix}0 PCI_BUS_ID", mps_lines)
+                self.assertIn(f"start 1 {pipe_prefix}1 {log_prefix}1 PCI_BUS_ID", mps_lines)
+                self.assertIn(f"ctrl 0 {pipe_prefix}0 quit PCI_BUS_ID", mps_lines)
+                self.assertIn(f"ctrl 1 {pipe_prefix}1 quit PCI_BUS_ID", mps_lines)
                 py_lines = py_log.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len(py_lines), 1)
                 self.assertIn(f"run 0,1 | {pipe_prefix} | scripts/vast/execute_notebook.py", py_lines[0])
@@ -1109,11 +1113,11 @@ exit {python_exit}
                             proc.wait()
                     returncode = proc.returncode
                 self.assertEqual(returncode, expected_code)
-                self.assertTrue(sig_file.is_file(), f"child did not receive {expected_name}")
-                self.assertEqual(sig_file.read_text(encoding="utf-8").strip(), expected_name)
+                self.assertTrue(sig_file.is_file(), f"child did not receive SIGTERM on {expected_name}")
+                self.assertEqual(sig_file.read_text(encoding="utf-8").strip(), "SIGTERM")
                 mps_lines = mps_log.read_text(encoding="utf-8").splitlines()
-                self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_lines)
-                self.assertIn(f"ctrl 1 {pipe_prefix}1 quit", mps_lines)
+                self.assertIn(f"ctrl 0 {pipe_prefix}0 quit PCI_BUS_ID", mps_lines)
+                self.assertIn(f"ctrl 1 {pipe_prefix}1 quit PCI_BUS_ID", mps_lines)
 
     def test_mps_entry_script_discovers_gpus_when_unset_and_fails_when_none_visible(self) -> None:
         bin_dir, mps_log, py_log, pipe_prefix, log_prefix = self._make_entry_harness(create_socket=True, python_exit=0)
@@ -1125,8 +1129,8 @@ exit {python_exit}
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(f"run 0,1 | {pipe_prefix} |", py_log.read_text(encoding="utf-8"))
         mps_lines = mps_log.read_text(encoding="utf-8").splitlines()
-        self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_lines)
-        self.assertIn(f"ctrl 1 {pipe_prefix}1 quit", mps_lines)
+        self.assertIn(f"ctrl 0 {pipe_prefix}0 quit PCI_BUS_ID", mps_lines)
+        self.assertIn(f"ctrl 1 {pipe_prefix}1 quit PCI_BUS_ID", mps_lines)
 
         bin_empty, mps_empty, py_empty, pipe_empty, log_empty = self._make_entry_harness(gpu_lines="")
         script_empty = MODULE.mps_entry_script(
@@ -1157,7 +1161,7 @@ exit {python_exit}
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("error: MPS daemon failed to start on GPU 1", res.stderr)
         self.assertEqual(py_log.read_text(encoding="utf-8"), "")
-        self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_log.read_text(encoding="utf-8").splitlines())
+        self.assertIn(f"ctrl 0 {pipe_prefix}0 quit PCI_BUS_ID", mps_log.read_text(encoding="utf-8").splitlines())
 
         # Guards `set -e`: a failing mkdir must abort immediately before launching daemons or python.
         bin_mk, mps_mk, py_mk, pipe_mk, log_mk = self._make_entry_harness(create_socket=True)
@@ -1192,8 +1196,8 @@ exit {python_exit}
         self.assertIn("control", res.stderr)
         self.assertEqual(py_log.read_text(encoding="utf-8"), "")
         mps_lines = mps_log.read_text(encoding="utf-8").splitlines()
-        self.assertIn(f"ctrl 0 {pipe_prefix}0 quit", mps_lines)
-        self.assertIn(f"ctrl 1 {pipe_prefix}1 quit", mps_lines)
+        self.assertIn(f"ctrl 0 {pipe_prefix}0 quit PCI_BUS_ID", mps_lines)
+        self.assertIn(f"ctrl 1 {pipe_prefix}1 quit PCI_BUS_ID", mps_lines)
 
     def test_timed_execute_records_mps_flag_and_gpu_ids_and_cli_forwards_mps(self) -> None:
         for run_name, mps, extra_env, expected_ids in (
@@ -1246,6 +1250,10 @@ exit {python_exit}
             code = MODULE.main(["mps-check", "--container", "abacus-run-1"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            cmd = call.args[0]
+            envs = [cmd[i + 1] for i, part in enumerate(cmd) if part == "--env"]
+            self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", envs)
         self.assertIn("--query-gpu=index,uuid", " ".join(run.call_args_list[0].args[0]))
         self.assertIn("--query-compute-apps=pid,process_name,gpu_uuid", " ".join(run.call_args_list[1].args[0]))
         lines = out.getvalue().splitlines()

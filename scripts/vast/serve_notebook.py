@@ -75,6 +75,7 @@ DEFAULT_OMP_NUM_THREADS = "1"
 MPS_PIPE_PREFIX = "/tmp/nvidia-mps-"
 MPS_LOG_PREFIX = "/tmp/nvidia-mps-log-"
 MPS_START_WAIT_SECONDS = 30
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 DEV_DIR = Path("/dev")
 NVIDIA_DEVICE = re.compile(r"^nvidia(?:\d+|ctl|-uvm|-uvm-tools|-modeset)$")
 GPU_NODE = re.compile(r"^/dev/nvidia(\d+)$")
@@ -254,6 +255,7 @@ def mps_entry_script(
     # traps can forward signals and still send `quit` to every per-GPU MPS daemon on exit.
     return (
         "set -eu\n"
+        f"export CUDA_DEVICE_ORDER={CUDA_DEVICE_ORDER}\n"
         f"PREFIX=\"${{ABACUS_MPS_PIPE_PREFIX:-{pipe_prefix}}}\"\n"
         f"LOG_PREFIX={shlex.quote(log_prefix)}\n"
         f"WAIT_SECS={wait_seconds}\n"
@@ -284,10 +286,9 @@ def mps_entry_script(
         "    done\n"
         "}\n"
         "on_signal() {\n"
-        "    sig=\"$1\"\n"
-        "    code=\"$2\"\n"
+        "    code=\"$1\"\n"
         "    if [ -n \"$CHILD_PID\" ]; then\n"
-        "        kill \"-$sig\" \"$CHILD_PID\" 2>/dev/null || true\n"
+        "        kill -TERM \"$CHILD_PID\" 2>/dev/null || true\n"
         "        wait \"$CHILD_PID\" 2>/dev/null || true\n"
         "    fi\n"
         "    cleanup\n"
@@ -295,8 +296,8 @@ def mps_entry_script(
         "    exit \"$code\"\n"
         "}\n"
         "trap cleanup EXIT\n"
-        "trap 'on_signal INT 130' INT\n"
-        "trap 'on_signal TERM 143' TERM\n"
+        "trap 'on_signal 130' INT\n"
+        "trap 'on_signal 143' TERM\n"
         "OLD_IFS=\"$IFS\"\n"
         "IFS=', '\n"
         "set -- $ABACUS_WORKER_GPUS\n"
@@ -457,6 +458,7 @@ def mps_start_commands(container_name: str, gpu_count: int, *, mps: bool = False
         log_dir = f"{MPS_LOG_PREFIX}{i}"
         commands.append([
             "docker", "exec",
+            "--env", f"CUDA_DEVICE_ORDER={CUDA_DEVICE_ORDER}",
             "--env", f"CUDA_VISIBLE_DEVICES={i}",
             "--env", f"CUDA_MPS_PIPE_DIRECTORY={pipe_dir}",
             "--env", f"CUDA_MPS_LOG_DIRECTORY={log_dir}",
@@ -473,6 +475,7 @@ def mps_stop_commands(container_name: str, gpu_count: int) -> list[list[str]]:
     return [
         [
             "docker", "exec",
+            "--env", f"CUDA_DEVICE_ORDER={CUDA_DEVICE_ORDER}",
             "--env", f"CUDA_VISIBLE_DEVICES={i}",
             "--env", f"CUDA_MPS_PIPE_DIRECTORY={MPS_PIPE_PREFIX}{i}",
             "--env", f"CUDA_MPS_LOG_DIRECTORY={MPS_LOG_PREFIX}{i}",
@@ -503,10 +506,11 @@ def mps_stop(container_name: str, gpu_count: int) -> int:
 def mps_check_commands(container_name: str) -> tuple[list[str], list[str]]:
     """Queries run inside `container_name` to verify an nvidia-cuda-mps-server exists on every GPU."""
     _validate_container_name(container_name)
+    order_env = ["--env", f"CUDA_DEVICE_ORDER={CUDA_DEVICE_ORDER}"]
     return (
-        ["docker", "exec", container_name, "nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+        ["docker", "exec", *order_env, container_name, "nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
         [
-            "docker", "exec", container_name, "nvidia-smi",
+            "docker", "exec", *order_env, container_name, "nvidia-smi",
             "--query-compute-apps=pid,process_name,gpu_uuid", "--format=csv,noheader",
         ],
     )
