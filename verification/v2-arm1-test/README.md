@@ -54,12 +54,15 @@ against the v2 validation freeze and the v1 freeze at `verification/6a-freeze/fr
    benchmarks within 1e-12, and both panels use the same MASE scales. Nothing was refitted for the
    tables.
 6. A separate refit on this box (`crosscheck/run_bench.py`, 40 workers, 772 s) was a check, not an
-   input. XGBoost's test forecasts matched v1 on all 768 rows, and its winners are the registered
-   ones (X12, X4, X5, X2). Bridge matched within 3e-14. Random walk, Atkeson–Ohanian and seasonal
-   naive matched exactly. SARIMA did not, at any horizon: the refit picks S4, S1, S2, S1, the same
-   winners this run wrote, and the script's own check matched that run freeze to the last digit.
-   The refit was not used for the tables. Its freeze is `crosscheck/benchmarks/freeze.json` and its
-   log is `crosscheck/bench.log`.
+   input. `run_bench.py` itself checks only the bridge and SARIMA freeze records. The forecast
+   comparison below is a separate check of the refit's persisted benchmark panel against the v1
+   panel (`crosscheck/compare_benchmarks.py`; its output is `crosscheck/compare_benchmarks.log`).
+   XGBoost's test forecasts matched v1 on all 768 rows, and its winners are the registered ones
+   (X12, X4, X5, X2). Bridge matched within 3e-14 (764 rows compared, 4 unscored). Random walk,
+   Atkeson–Ohanian and seasonal naive matched exactly. SARIMA did not, at any horizon: the refit
+   picks S4, S1, S2, S1, the same winners this run wrote, and `run_bench.py`'s own check matched
+   that run freeze to the last digit. The refit was not used for the tables. Its freeze is
+   `crosscheck/benchmarks/freeze.json` and its log is `crosscheck/bench.log`.
 7. After the tables were saved, the container was stopped with SIGTERM during cell 64. The log line
    is `received SIGTERM; saved the notebook as far as it got and stopped`. The Vast instance was
    left running. The executed notebook is not tracked.
@@ -71,8 +74,8 @@ horizon. Paired origins are 189, 188, 185 and 179 at h=1, 3, 6 and 12.
 
 | | h=1 | h=3 | h=6 | h=12 |
 |---|---|---|---|---|
-| STGNN v2, case 1 | 0.474 | 0.429 | 0.528 | 0.656 |
-| STGNN v2, case 2 | 0.484 | 0.448 | 0.526 | 0.656 |
+| STGNN v2, case 1 | 0.474 | 0.429 | 0.527 | 0.656 |
+| STGNN v2, case 2 | 0.483 | 0.448 | 0.526 | 0.656 |
 | Matched random walk | 0.819 | 0.792 | 0.714 | 0.575 |
 | Atkeson–Ohanian | 0.606 | 0.509 | 0.475 | 0.575 |
 | Seasonal naive | 0.576 | 0.435 | 0.413 | 0.575 |
@@ -83,8 +86,9 @@ horizon. Paired origins are 189, 188, 185 and 179 at h=1, 3, 6 and 12.
 ## Giacomini–White, STGNN v2 against the six benchmarks, test
 
 A cell is the verdict and the p-value. Win or loss means significant at α = 0.10; inc means not
-significant. z < 0 means STGNN v2 has the lower squared loss. h=12 is descriptive and cannot gate:
-the cell shows the verdict the same rule would give, with "(desc)".
+significant. z < 0 means STGNN v2 has the lower squared loss. h=12 is descriptive and inconclusive:
+it cannot gate, and no h=12 cell is significant. The cell shows the verdict the same rule would
+give, with "(desc)".
 
 | Row | Matched RW | AO | Seasonal naive | Bridge | SARIMA | XGBoost |
 |---|---|---|---|---|---|---|
@@ -128,7 +132,7 @@ The v1 Arm 1 table, for comparison:
 ## v2 Arm 1 against v1 Arm 1, test
 
 Computed from the two saved panels on their shared origins. z < 0 means v2 has the lower squared
-loss. h=12 is descriptive.
+loss. h=12 is descriptive and inconclusive.
 
 | Row | MASE v2 | MASE v1 | GW z | GW p | Verdict |
 |---|---|---|---|---|---|
@@ -157,6 +161,7 @@ Giacomini–White tests mean squared loss.
 - `results/`: the three tables as CSV (`median-mase-test.csv`, `gw-test.csv`,
   `stgnn-v2-vs-benchmarks-test.csv`, `v2-vs-v1-arm1-test.csv`), `h6-gate.csv`, the scoring log, and
   `resultsofv2vsbenchamrksandv1.md` (the readout these tables were first reported from).
-- `crosscheck/`: `score.py` and `run_bench.py`, the refit log, and the refit freeze. These scripts
-  execute the notebook export's own cells. They are the record of how the tables and the refit were
-  produced. They are not part of the notebook.
+- `crosscheck/`: `score.py` and `run_bench.py`, the refit log, the refit freeze, and
+  `compare_benchmarks.py` with its log (the forecast comparison in step 6). `score.py` and
+  `run_bench.py` execute the notebook export's own cells. They are the record of how the tables
+  and the refit were produced. They are not part of the notebook.
