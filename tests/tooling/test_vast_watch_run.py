@@ -828,6 +828,33 @@ class LaunchConfirmTests(unittest.TestCase):
             self.assertEqual(cmds_d, [])
             self.assertEqual(sleeps_d, [])
 
+    def test_launch_refuses_stale_run_dir_with_run_log_or_timing_and_no_live_container(self) -> None:
+        for label, stale_probe in (
+            ("stale run.log", self._probe_dict(alive=False, run_log_exists=True)),
+            ("stale timing.json", self._probe_dict(alive=False, timing=OK)),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                probes: list[dict[str, Any] | None] = [stale_probe] * 3
+                (box, state), launch_cmds, box_sleeps = self._make_box_and_runner(
+                    tmp_path, launch_rc=0, probes=probes
+                )
+                alerts: list[str] = []
+                with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                    watcher = watch.Watcher(
+                        run="run-1", env={"ABACUS_6A_WORKERS": "4"}, max_hours=5.0, box=box,
+                        log_path=tmp_path / "watch.md", outputs_dir=tmp_path,
+                        fixer=lambda *_: None, set_sha=lambda *_, p=tmp_path: p / "bak",
+                        notifier=alerts.append, sleep=lambda _: None, clock=lambda: 0.0, interval=120.0,
+                    )
+                    outcome = watcher.loop()
+                self.assertEqual(outcome, "halt")
+                self.assertEqual(launch_cmds, [])
+                self.assertEqual(box_sleeps, [])
+                log = (tmp_path / "watch.md").read_text(encoding="utf-8")
+                self.assertIn("run dir already exists", log)
+                self.assertTrue(any("run dir already exists" in a for a in alerts))
+
 
 class BoxFailureTests(unittest.TestCase):
     """A hung or failing helper command must never raise out of Box: the watcher would die silently."""
@@ -903,6 +930,7 @@ class FakeBox:
         self.restage_provisional: list[bool] = []
         self.restage_ok = True
         self.fetch_ok = True
+        self.last_launch_error: str | None = None
 
     def status(self) -> dict:
         return {"actual_status": self.actual, "spend_usd": self.spend, "hourly_usd": 2.0}
@@ -1236,6 +1264,43 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual([run for run, _ in box.launched], ["run-1"])
         self.assertNotIn("restage", box.calls)
         self.assertIn("unreachable with unknown box status", (self.tmp / "watch.md").read_text(encoding="utf-8"))
+
+    def test_transient_loading_status_counts_as_miss_and_recovers_without_relaunch(self) -> None:
+        # Transient Vast statuses (e.g. 'loading', 'created', 'rebooting', 'frozen') are not in
+        # manage.TERMINAL_INSTANCE_STATUSES and must count as a miss rather than ending wait() early.
+        for transient in ("loading", "created", "rebooting", "frozen"):
+            with self.subTest(status=transient):
+                box = FakeBox([[running(1), None, running(2), done(OK)]])
+                status_calls = [0]
+                original_status = box.status
+
+                def transient_status(state: str = transient, calls: list[int] = status_calls, orig=original_status):
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        return {"actual_status": state, "spend_usd": 10.0, "hourly_usd": 2.0}
+                    return orig()
+
+                box.status = transient_status
+                self.assertEqual(self.make(box).loop(), "success")
+                self.assertEqual([run for run, _ in box.launched], ["run-1"])
+                self.assertNotIn("restage", box.calls)
+
+        # Even if a box stays 'loading' for UNREACHABLE_LIMIT polls, loop() must halt rather than restage.
+        stuck = FakeBox([[running(1)] + [None] * watch.UNREACHABLE_LIMIT])
+        stuck_calls = [0]
+        orig = stuck.status
+
+        def stuck_loading():
+            stuck_calls[0] += 1
+            if stuck_calls[0] >= 2:
+                return {"actual_status": "loading", "spend_usd": 10.0, "hourly_usd": 2.0}
+            return orig()
+
+        stuck.status = stuck_loading
+        self.assertEqual(self.make(stuck).loop(), "halt")
+        self.assertEqual([run for run, _ in stuck.launched], ["run-1"])
+        self.assertNotIn("restage", stuck.calls)
+        self.assertIn("unreachable with loading box status", (self.tmp / "watch.md").read_text(encoding="utf-8"))
 
     def test_infra_restart_of_provisional_autofix_run_keeps_provisional_flag(self) -> None:
         # Attempt 1 fails in code -> autofix restages with provisional=True -> attempt 2 hits
