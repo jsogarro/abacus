@@ -17,9 +17,9 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -31,7 +31,7 @@ from ..model.run_specs import budget_hours
 from ..model.walkforward import EnsembleForecast, FoldInputs, RunKey
 from ..model.walkforward import FitResult as WalkFit
 from ..timing import FoldWindow
-from .job_records import JobRecordStore, device_class_string, job_key
+from .job_records import JobRecordStore, _utc_now, device_class_string, job_key
 from .protocol import (
     VALIDATION_FOLD_IDS,
     VALIDATION_SEEDS,
@@ -434,10 +434,6 @@ def _run_v2_job_with_losses(job: tuple[object, ...]) -> tuple[object, NDArray[np
     raise ContractViolation(f"unsupported recorded v2 job kind {kind!r}")
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def _pilot_seconds(
     provider: DataProvider,
     registry: V2Registry,
@@ -518,7 +514,7 @@ def _collect_recorded(
     results: list[object],
     pending_indices: Sequence[int],
     pending_meta: Sequence[tuple[str, dict[str, object]]],
-    outcomes: Iterable[tuple[object, NDArray[np.float64]]],
+    outcomes: Generator[tuple[object, NDArray[np.float64]], None, None],
     *,
     record_store: JobRecordStore,
     progress: str | None,
@@ -526,15 +522,16 @@ def _collect_recorded(
     done: int,
     total: int,
 ) -> int:
-    for idx, (key, identity), (job_result, train_loss) in zip(
-        pending_indices, pending_meta, outcomes, strict=True,
-    ):
-        record_store.save(key, identity, job_result, train_loss)
-        results[idx] = job_result
-        done += 1
-        if progress is not None:
-            _report_fit_progress(progress, done, total)
-        record_store.heartbeat.job_done(cell=label, done=done, total=total)
+    with closing(outcomes):
+        for idx, (key, identity), (job_result, train_loss) in zip(
+            pending_indices, pending_meta, outcomes, strict=True,
+        ):
+            record_store.save(key, identity, job_result, train_loss)
+            results[idx] = job_result
+            done += 1
+            if progress is not None:
+                _report_fit_progress(progress, done, total)
+            record_store.heartbeat.job_done(cell=label, done=done, total=total)
     return done
 
 

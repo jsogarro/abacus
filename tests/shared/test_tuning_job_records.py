@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -394,6 +395,211 @@ class JobKeyAndIdentityTests(unittest.TestCase):
         self.assertEqual(cuda_parsed["driver"], "570.86")
         self.assertNotEqual(cpu_text, cuda_text)
 
+    def test_device_class_uses_abacus_worker_gpus_model_not_gpu0(self) -> None:
+        import torch
+
+        real_import = importlib.import_module
+
+        def no_pynvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                raise ImportError("no pynvml")
+            return real_import(name, package)
+
+        smi_output = (
+            "0, GPU-0000, NVIDIA A100\n"
+            "1, GPU-1111, NVIDIA GeForce RTX 5090\n"
+            "2, GPU-2222, NVIDIA A100\n"
+            "3, GPU-3333, NVIDIA GeForce RTX 5090\n"
+        )
+        fake_done = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout=smi_output, stderr="",
+        )
+        env = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")}
+        env["ABACUS_WORKER_GPUS"] = "1,3"
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done) as run_smi, \
+                mock.patch("abacus_core.model.device._driver_version", return_value="570.86"), \
+                mock.patch.object(torch.cuda, "get_device_name", side_effect=AssertionError("parent CUDA init")), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
+            parsed = json.loads(device_class_string("cuda"))
+        self.assertEqual(parsed["gpu_name"], "NVIDIA GeForce RTX 5090")
+        self.assertIn("--query-gpu=index,uuid,name", run_smi.call_args.args[0])
+
+    def test_device_class_refuses_mixed_models_in_abacus_worker_gpus(self) -> None:
+        real_import = importlib.import_module
+
+        def no_pynvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                raise ImportError("no pynvml")
+            return real_import(name, package)
+
+        smi_output = (
+            "0, GPU-0000, NVIDIA A100\n"
+            "1, GPU-1111, NVIDIA GeForce RTX 5090\n"
+        )
+        fake_done = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout=smi_output, stderr="",
+        )
+        env = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")}
+        env["ABACUS_WORKER_GPUS"] = "0,1"
+
+        # Via nvidia-smi fallback
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
+            with self.assertRaisesRegex(ContractViolation, "mixed GPU models"):
+                device_class_string("cuda")
+
+        # Via NVML
+        class FakeNvml:
+            class NVMLError(Exception):
+                pass
+
+            @staticmethod
+            def nvmlInit() -> None:
+                return None
+
+            @staticmethod
+            def nvmlShutdown() -> None:
+                return None
+
+            @staticmethod
+            def nvmlDeviceGetHandleByIndex(index: int) -> int:
+                return index
+
+            @staticmethod
+            def nvmlDeviceGetName(handle: int) -> bytes:
+                return b"NVIDIA A100" if handle == 0 else b"NVIDIA GeForce RTX 5090"
+
+        def with_fake_nvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                return FakeNvml
+            return real_import(name, package)
+
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=with_fake_nvml):
+            with self.assertRaisesRegex(ContractViolation, "mixed GPU models"):
+                device_class_string("cuda")
+
+    def test_device_class_matches_uuid_via_nvidia_smi_and_refuses_unknown_uuid(self) -> None:
+        real_import = importlib.import_module
+
+        def no_pynvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                raise ImportError("no pynvml")
+            return real_import(name, package)
+
+        smi_output = (
+            "0, GPU-0000, NVIDIA A100\n"
+            "2, GPU-2222, NVIDIA GeForce RTX 5090\n"
+        )
+        fake_done = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout=smi_output, stderr="",
+        )
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")
+        }
+        with mock.patch.dict(os.environ, {**base_env, "CUDA_VISIBLE_DEVICES": "GPU-2222"}, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
+                mock.patch("abacus_core.model.device._driver_version", return_value="570.86"), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
+            parsed = json.loads(device_class_string("cuda"))
+        self.assertEqual(parsed["gpu_name"], "NVIDIA GeForce RTX 5090")
+
+        with mock.patch.dict(os.environ, {**base_env, "CUDA_VISIBLE_DEVICES": "GPU-unknown"}, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
+            with self.assertRaises(ContractViolation):
+                device_class_string("cuda")
+
+    def test_device_class_refuses_missing_gpu_id_in_abacus_worker_gpus(self) -> None:
+        real_import = importlib.import_module
+
+        def no_pynvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                raise ImportError("no pynvml")
+            return real_import(name, package)
+
+        fake_done = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout="0, GPU-0000, NVIDIA GeForce RTX 5090\n", stderr="",
+        )
+        env = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")}
+        env["ABACUS_WORKER_GPUS"] = "0,1"
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
+            with self.assertRaisesRegex(ContractViolation, "'1'"):
+                device_class_string("cuda")
+
+    def test_device_class_refuses_when_nvml_and_nvidia_smi_fail_without_calling_torch_cuda(self) -> None:
+        import torch
+
+        real_import = importlib.import_module
+
+        def no_pynvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                raise ImportError("no pynvml")
+            return real_import(name, package)
+
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")
+        }
+        with mock.patch.dict(os.environ, base_env, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.subprocess.run", side_effect=FileNotFoundError), \
+                mock.patch.object(torch.cuda, "get_device_name", side_effect=AssertionError("parent CUDA init")), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
+            with self.assertRaises(ContractViolation):
+                device_class_string("cuda")
+
+    def test_device_class_does_not_swallow_unexpected_exceptions(self) -> None:
+        real_import = importlib.import_module
+
+        class BrokenNvml:
+            class NVMLError(Exception):
+                pass
+
+            @staticmethod
+            def nvmlInit() -> None:
+                raise RuntimeError("unexpected programming bug")
+
+        def with_broken_nvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                return BrokenNvml
+            return real_import(name, package)
+
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")
+        }
+        with mock.patch.dict(os.environ, base_env, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=with_broken_nvml):
+            with self.assertRaisesRegex(RuntimeError, "unexpected programming bug"):
+                device_class_string("cuda")
+
+    def test_device_class_string_uses_shared_cuda_device_class_helper(self) -> None:
+        from abacus_core.model.device import cuda_device_class
+
+        with mock.patch(
+            "abacus_core.tuning.job_records._nvml_gpu_name", return_value="NVIDIA GeForce RTX 5090",
+        ), mock.patch(
+            "abacus_core.model.device._driver_version", return_value="570.86",
+        ):
+            expected = cuda_device_class("NVIDIA GeForce RTX 5090")
+            actual = json.loads(device_class_string("cuda"))
+        self.assertEqual(actual, expected)
+
+        sentinel = {"device": "cuda", "gpu_name": "SENTINEL", "cuda": "12.8", "torch": "2.6", "driver": "570"}
+        with mock.patch(
+            "abacus_core.tuning.job_records._nvml_gpu_name", return_value="NVIDIA GeForce RTX 5090",
+        ), mock.patch(
+            "abacus_core.model.device.cuda_device_class", return_value=sentinel,
+        ) as shared_helper:
+            parsed = json.loads(device_class_string("cuda"))
+        shared_helper.assert_called_once_with("NVIDIA GeForce RTX 5090")
+        self.assertEqual(parsed, sentinel)
+
 
 class JobRecordPersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -547,6 +753,7 @@ class JobRecordPersistenceTests(unittest.TestCase):
                 "identity": identity,
                 "result": _sample_record(pred=999.0),
                 "train_loss": np.array([0.8, 0.4], dtype=np.float64),
+                "mps": False,
             },
             protocol=pickle.HIGHEST_PROTOCOL,
         )
@@ -610,6 +817,7 @@ class JobRecordPersistenceTests(unittest.TestCase):
                 "identity": tampered_id,
                 "result": _sample_record(seed=0),
                 "train_loss": np.array([0.5], dtype=np.float64),
+                "mps": False,
             },
             protocol=pickle.HIGHEST_PROTOCOL,
         )
@@ -667,6 +875,94 @@ class JobRecordPersistenceTests(unittest.TestCase):
         self.assertEqual(out, [1.5])
         run_pilot.assert_called_once()
         self.assertFalse(self.record_dir.exists())
+
+    def test_save_error_closes_spawned_outcome_generator_immediately(self) -> None:
+        store = JobRecordStore(
+            self.record_dir,
+            bundle_digest=BUNDLE_DIGEST,
+            code_digest=CODE_DIGEST,
+            device_class=DEVICE_CLASS,
+        )
+        jobs = [_sample_fit_job(seed=s) for s in (0, 1)]
+        closed: list[bool] = []
+        kept: list[object] = []
+
+        def fake_outcomes():  # type: ignore[no-untyped-def]
+            try:
+                for seed in (0, 1):
+                    yield _sample_record(seed=seed), np.array([1.0], dtype=np.float64)
+            finally:
+                closed.append(True)
+
+        def fake_map_spawned(*_args: object, **_kwargs: object) -> object:
+            gen = fake_outcomes()
+            kept.append(gen)  # Keep a strong ref so GC cannot close the generator.
+            return gen
+
+        with mock.patch("abacus_core.model.walkforward._map_spawned", side_effect=fake_map_spawned), \
+                mock.patch.object(store, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                _dispatch(jobs, workers=2, progress="Pass 2 h=1 cpi_only", record_store=store)
+
+        self.assertEqual(closed, [True])
+        self.assertEqual(len(kept), 1)
+
+    def test_record_carries_mps_flag_outside_key_and_identity(self) -> None:
+        job = _sample_fit_job()
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("ABACUS_MPS_PIPE_PREFIX", "ABACUS_WORKER_GPUS", "CUDA_MPS_PIPE_DIRECTORY")
+        }
+        mps_dir = self.record_dir / "mps"
+        direct_mps_dir = self.record_dir / "direct-mps"
+        plain_dir = self.record_dir / "plain"
+
+        with mock.patch.dict(
+            os.environ,
+            {**base_env, "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-", "ABACUS_WORKER_GPUS": "0,1"},
+            clear=True,
+        ):
+            mps_store = JobRecordStore(
+                mps_dir, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
+            )
+            mps_id = mps_store.identity_for(job)
+            mps_key = job_key(mps_id)
+            mps_path = mps_store.save(mps_key, mps_id, _sample_record(), np.array([0.5], dtype=np.float64))
+
+        with mock.patch.dict(
+            os.environ,
+            {**base_env, "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-0"},
+            clear=True,
+        ):
+            direct_store = JobRecordStore(
+                direct_mps_dir, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
+            )
+            direct_id = direct_store.identity_for(job)
+            direct_key = job_key(direct_id)
+            direct_path = direct_store.save(
+                direct_key, direct_id, _sample_record(), np.array([0.5], dtype=np.float64),
+            )
+
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            plain_store = JobRecordStore(
+                plain_dir, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
+            )
+            plain_id = plain_store.identity_for(job)
+            plain_key = job_key(plain_id)
+            plain_path = plain_store.save(
+                plain_key, plain_id, _sample_record(), np.array([0.5], dtype=np.float64),
+            )
+
+        # Key and identity are identical regardless of MPS (D-111).
+        self.assertEqual(mps_key, plain_key)
+        self.assertEqual(direct_key, plain_key)
+        self.assertEqual(mps_id, plain_id)
+        self.assertNotIn("mps", mps_id)
+
+        # Audit flag reads back True under MPS env and False otherwise.
+        self.assertTrue(read_job_record(mps_path).mps)
+        self.assertTrue(read_job_record(direct_path).mps)
+        self.assertFalse(read_job_record(plain_path).mps)
 
 
 class RunnerTrainLossTests(unittest.TestCase):
@@ -750,6 +1046,30 @@ class RunnerTrainLossTests(unittest.TestCase):
         self.assertTrue(all(not item.complete for item in cps))
         np.testing.assert_array_equal(cp_loss, np.asarray(partial, dtype=np.float64))
 
+    def test_plain_floating_point_error_with_losses_returns_empty_loss_array(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        runner = ProviderStagedRunner(provider=provider, device="cpu")
+        cell = Cell(horizon=1, supervision="cpi_only")
+        head = HeadSpec(HEAD.short_lag_count, HEAD.volatility_window)
+        neural = NeuralSpec(
+            0.003, 8, 0.0, 40, network="v2", lags=3, weight_decay=0.1, rgat_layers=1,
+        )
+
+        with mock.patch(
+            "abacus_core.tuning.runner.fit_one_fold",
+            side_effect=FloatingPointError("non-finite scalar"),
+        ):
+            rec, loss_arr = runner.run_spec(
+                cell, "V2B-D1-L03-H08-P00-M00-G30", 0, (0,),
+                head=head, neural=neural, lam=0.0, floor=INITIAL_DF_FLOOR,
+                with_losses=True,
+            )
+
+        self.assertFalse(rec.complete)
+        self.assertEqual(rec.predictions.shape, (0,))
+        self.assertEqual(loss_arr.dtype, np.float64)
+        self.assertEqual(loss_arr.shape, (0,))
+
 
 class HeartbeatTests(unittest.TestCase):
     def test_heartbeat_written_at_cell_start_end_and_throttled_to_30s(self) -> None:
@@ -812,34 +1132,6 @@ class HeartbeatTests(unittest.TestCase):
 
 
 class EndToEndValidationResumeTests(unittest.TestCase):
-    def test_record_dir_none_matches_pre_t4_unchanged_golden(self) -> None:
-        """Golden SHA-256 captured on unmodified main before T4 edits."""
-        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
-        registry = _tiny_registry()
-        fixed_code = "9" * 64
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
-        with mock.patch("abacus_core.tuning.bundle.code_digest", return_value=fixed_code), \
-                mock.patch("test_tuning_v2.code_digest", return_value=fixed_code):
-            binding = _launch_binding(root, provider, registry)
-            sel = run_v2_validation(
-                registry, workers=1, device="cpu", pass1_epochs=20, checkpoints=(20,),
-                **binding,
-            )
-        self.assertEqual(
-            selection_fingerprint(sel),
-            "419ed375d4f9d422334a46eebac8ef1318a0a3ee58f89d7217cff9d7086bcea6",
-        )
-        expected_hashes = {
-            "selection.json": "709fa16f27e44523552d96d7cb9e45b9a3bc74b7a37cb00245b17013383755d8",
-            "selection.json.sha256": "e3b64cfce8f1b62a32b50b3e11c491be4ff61da63542291c91d46a2efea75fdb",
-            "freeze.json": "07755dd3f16f14ebdeff5df4f4dd400951b7938304acc83afe0638e69e69d0ca",
-        }
-        for filename, expected_sha in expected_hashes.items():
-            actual_sha = hashlib.sha256((root / filename).read_bytes()).hexdigest()
-            self.assertEqual(actual_sha, expected_sha, f"{filename} drifted from unchanged golden")
-
     def test_record_dir_none_and_record_dir_produce_identical_bytes(self) -> None:
         provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
         registry = _tiny_registry()

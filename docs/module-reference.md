@@ -3153,11 +3153,16 @@ either is missing or when determinism is set to `warn_only`.
   reported as a failed start, not as a failed kernel); a no-op for `"cpu"`. `is_initialized` sees
   only torch's own lazy init and `require_cuda_ready` shows only that NVML
   counts a GPU, so neither shows that a worker can run a kernel.
+- `cuda_device_class(gpu_name) -> dict[str, str | None]`: builds the CUDA
+  device-class dictionary (`device`, `gpu_name`, `cuda`, `torch`, `driver`) for
+  a known `gpu_name` without initialising CUDA, shared by `device_class("cuda")`
+  and `tuning.job_records.device_class_string("cuda")`.
 - `device_class(device) -> dict[str, str | None]`: what a fit ran on, recorded
-  with every fit and never hashed. CPU gives `device` and `torch`; CUDA adds
-  `gpu_name`, `cuda` (`torch.version.cuda`) and `driver` (NVML through
-  `pynvml` when importable, else `nvidia-smi`, else `None`). A CUDA class initialises CUDA in the
-  calling process, so `fit_one` takes it in its own worker.
+  with every fit and never hashed. CPU gives `device` and `torch`; CUDA calls
+  `cuda_device_class(torch.cuda.get_device_name(0))`, adding `gpu_name`,
+  `cuda` (`torch.version.cuda`) and `driver` (NVML through `pynvml` when
+  importable, else `nvidia-smi`, else `None`). A CUDA class initialises CUDA in
+  the calling process, so `fit_one` takes it in its own worker.
 - `device_timing(results, device, *, wall_seconds) -> dict`: the device fields
   of a timing record. It raises `RuntimeError` unless every result ran on
   `device` in one device class and, for `"cuda"`, recorded positive
@@ -6104,19 +6109,23 @@ the freeze.
 - `class CorruptJobRecordError(ValueError)`: torn, unreadable, or
   SHA-256-mismatched record file; `JobRecordStore.load_or_prune` deletes the
   file and refits the job.
-- `class JobRecord(key, identity, result, train_loss, payload_sha256)`
-- `device_class_string(device)`: canonical JSON device-class string; prefers
-  NVML / `nvidia-smi` on CUDA so the parent avoids creating a CUDA context.
+- `class JobRecord(key, identity, result, train_loss, payload_sha256, mps=False)`
+- `device_class_string(device)`: canonical JSON device-class string built via
+  `model.device.cuda_device_class`; uses NVML / `nvidia-smi` on CUDA so the
+  parent never creates a CUDA context, verifies every id in `ABACUS_WORKER_GPUS`
+  shares one GPU model (or resolves `CUDA_VISIBLE_DEVICES` by index/UUID), and
+  raises `ContractViolation` on mixed models or an unnameable GPU.
 - `job_identity(job, *, bundle_digest, code_digest, device_class)` and
   `job_key(identity)`: deterministic identity mapping (covering kind, cell,
   config/base id, seed, fold id, head, full resolved `NeuralSpec` including
   locked lr/wd/epochs, lambda, floor, checkpoints, bundle digest,
   `code_digest`, and device class) and its SHA-256 hex key.
-- `write_job_record(record_dir, key, identity, result, train_loss)` and
-  `read_job_record(path, *, expected_key=None, expected_identity=None)`:
+- `write_job_record(record_dir, key, identity, result, train_loss, *, mps=False)`
+  and `read_job_record(path, *, expected_key=None, expected_identity=None)`:
   atomic durable writer (a second write to an existing key is a no-op when the
   existing file verifies with the same identity, and raises on a different
-  identity or a corrupt file) and verifying reader (raises
+  identity or a corrupt file; `mps` is stored in payload metadata outside
+  `identity`/`key` for the D-111 audit) and verifying reader (raises
   `CorruptJobRecordError` on torn/hash-mismatched files, `ContractViolation`
   when a hash-verified file's embedded identity disagrees with its filename or
   expected key).
@@ -6124,8 +6133,10 @@ the freeze.
   rewrites `<record_dir>/heartbeat.json` (`utc_time`, `pid`, `cell`, `done`,
   `total`, `cumulative_done`) at each cell start/end and at most every 30 s.
 - `class JobRecordStore(record_dir, *, bundle_digest, code_digest,
-  device_class, heartbeat_interval=30.0)`: binds provenance and heartbeat for
-  `_dispatch` resume and per-result writes.
+  device_class, heartbeat_interval=30.0, mps=None)`: binds provenance, D-111
+  MPS audit flag (derived from `CUDA_MPS_PIPE_DIRECTORY` or
+  `ABACUS_MPS_PIPE_PREFIX` + `ABACUS_WORKER_GPUS` when omitted), and heartbeat
+  for `_dispatch` resume and per-result writes.
 - `class RecordComparison(ok, checked, only_in_a, only_in_b, mismatches)` and
   `compare_record_dirs(dir_a, dir_b) -> RecordComparison`: compares two
   job-record directories by key set, per-record `ResultRecord` payload bytes,
