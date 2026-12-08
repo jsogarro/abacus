@@ -53,7 +53,7 @@ DEFAULT_OUTPUTS_DIR = Path("vast-outputs")
 ENV_MAX_HOURLY_USD = "ABACUS_VAST_MAX_HOURLY_USD"
 ENV_MAX_TOTAL_USD = "ABACUS_VAST_MAX_TOTAL_USD"
 ENV_OUTPUTS_DIR = "ABACUS_VAST_OUTPUTS"
-SHA256_MANIFEST_LINE = re.compile(r"^[0-9a-fA-F]{64} [ *]\S.*$")
+SHA256_MANIFEST_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](\S.*)$")
 OPENSSH_FINGERPRINT = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 KNOWN_INSTANCE_STATUSES = {
@@ -65,8 +65,23 @@ UNRESOLVED_STATUSES = {
     "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
     "destroy_requested", "destroy_uncertain",
 }
+UNCERTAIN_BURNING_STATUSES = {
+    "create_uncertain",
+    "readiness_failed",
+    "readiness_timeout",
+    "start_requested",
+    "start_uncertain",
+    "stop_requested",
+    "stop_uncertain",
+    "destroy_requested",
+    "destroy_uncertain",
+}
 RUNNING_BOX_STATUSES = {
-    "creating", "provisioning", "ready", "start_requested", "start_uncertain",
+    "creating",
+    "provisioning",
+    "ready",
+    "inventory_reconciled",
+    *UNCERTAIN_BURNING_STATUSES,
 }
 STATE_STATUSES = {
     "creating", "create_uncertain", "provisioning", "ready", "readiness_failed",
@@ -1154,24 +1169,34 @@ CREDIT_GATE_USABLE_FRACTION = Decimal("0.85")
 
 
 def _remaining_hours_for_box(state: dict[str, Any], max_hours: float, now: datetime) -> float:
+    status = state.get("status")
     deadline = state.get("runtime_deadline")
+    estimated: float | None = None
     if isinstance(deadline, str):
         try:
-            return max(0.0, (datetime.fromisoformat(deadline) - now).total_seconds() / 3600.0)
+            delta = (datetime.fromisoformat(deadline) - now).total_seconds() / 3600.0
+            # An overdue box with a burning status is still billing (deadline is advisory only).
+            estimated = delta if delta > 0 else max_hours
         except ValueError:
             pass
-    running_since = state.get("running_since")
-    if isinstance(running_since, str):
-        try:
-            elapsed = max(0.0, (now - datetime.fromisoformat(running_since)).total_seconds() / 3600.0)
-            return max(0.0, max_hours - elapsed)
-        except ValueError:
-            pass
-    return max_hours
+    if estimated is None:
+        running_since = state.get("running_since")
+        if isinstance(running_since, str):
+            try:
+                elapsed = max(0.0, (now - datetime.fromisoformat(running_since)).total_seconds() / 3600.0)
+                remaining = max_hours - elapsed
+                estimated = remaining if remaining > 0 else max_hours
+            except ValueError:
+                pass
+    if estimated is None:
+        estimated = max_hours
+    if status in UNCERTAIN_BURNING_STATUSES:
+        return max(estimated, max_hours)
+    return estimated
 
 
 def _other_running_boxes_remaining_burn(current_state_path: Path, now: datetime) -> Decimal:
-    """Sum hourly * remaining_hours across every other running tracked box state file."""
+    """Sum hourly * remaining_hours across every other running or uncertain tracked box state file."""
     current_resolved = current_state_path.expanduser().resolve(strict=False)
     search_dirs = {DEFAULT_STATE.expanduser().resolve(strict=False).parent, current_resolved.parent}
     seen_files: set[Path] = set()
@@ -1193,6 +1218,10 @@ def _other_running_boxes_remaining_burn(current_state_path: Path, now: datetime)
             except PlanError:
                 continue
             if state is None or state.get("status") not in RUNNING_BOX_STATUSES:
+                continue
+            if state.get("status") == "inventory_reconciled" and state.get("last_actual_status") in {
+                "stopped", "destroyed"
+            }:
                 continue
             offer = state.get("selected_offer") or {}
             hourly = offer.get("dph_total_usd_per_hour")
@@ -1249,11 +1278,50 @@ def _check_credit_gate(
     }
 
 
+def _parse_manifest_entry(raw: str, *, context: str) -> tuple[str, str]:
+    match = SHA256_MANIFEST_LINE.fullmatch(raw)
+    if match is None:
+        raise PlanError(f"destroy refused: malformed entry in {context}")
+    digest, rel = match.group(1).lower(), match.group(2)
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel == "VERIFIED" or os.path.isabs(rel) or ".." in rel.split("/"):
+        raise PlanError(f"destroy refused: unsafe path {rel!r} in {context}")
+    return rel, digest
+
+
+def _hash_local_output_dir(output_dir: Path) -> dict[str, str]:
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        raise PlanError(f"destroy refused: output directory {output_dir} is missing or not a real directory")
+    local: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(output_dir):
+        for dname in dirnames:
+            if (Path(dirpath) / dname).is_symlink():
+                raise PlanError(f"destroy refused: symlinked subdirectory in {output_dir}")
+        for name in filenames:
+            full = Path(dirpath) / name
+            rel = os.path.relpath(full, output_dir).replace(os.sep, "/")
+            if rel == "VERIFIED":
+                continue
+            if full.is_symlink() or not full.is_file():
+                raise PlanError(f"destroy refused: non-regular or symlinked file {rel!r} in {output_dir}")
+            digest = hashlib.sha256()
+            try:
+                with full.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+            except OSError as error:
+                raise PlanError(f"destroy refused: unreadable output file {rel!r} in {output_dir}") from error
+            local[rel] = digest.hexdigest()
+    return local
+
+
 def _verify_output_marker(
     output_dir: Path,
     *,
     expected_instance_id: int,
     expected_run: str | None,
+    remote_manifest: str | None = None,
 ) -> None:
     marker = output_dir / "VERIFIED"
     if marker.is_symlink() or not marker.is_file():
@@ -1268,7 +1336,7 @@ def _verify_output_marker(
     recorded_instance: int | None = None
     recorded_run: str | None = None
     recorded_provenance: str | None = None
-    manifest_count = 0
+    expected: dict[str, str] = {}
     for raw in content.splitlines():
         line = raw.strip()
         if not line:
@@ -1295,10 +1363,11 @@ def _verify_output_marker(
             else:
                 raise PlanError(f"destroy refused: unexpected header in VERIFIED manifest ({marker})")
             continue
-        if not SHA256_MANIFEST_LINE.fullmatch(raw):
-            raise PlanError(f"destroy refused: malformed entry in VERIFIED manifest ({marker})")
-        manifest_count += 1
-    if manifest_count == 0:
+        rel, digest = _parse_manifest_entry(raw, context=f"VERIFIED manifest ({marker})")
+        if rel in expected:
+            raise PlanError(f"destroy refused: duplicate path {rel!r} in VERIFIED manifest ({marker})")
+        expected[rel] = digest
+    if not expected:
         raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} contains no verified files")
     if recorded_instance != expected_instance_id:
         raise PlanError(
@@ -1311,6 +1380,35 @@ def _verify_output_marker(
             f"destroy refused: VERIFIED manifest in {output_dir} is stamped for run {recorded_run!r}, "
             f"not run {want_run!r}"
         )
+    local = _hash_local_output_dir(output_dir)
+    missing = sorted(set(expected) - set(local))
+    extra = sorted(set(local) - set(expected))
+    mismatched = sorted(k for k in set(expected) & set(local) if expected[k] != local[k])
+    if missing:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has missing files: {missing}")
+    if extra:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has extra unverified files: {extra}")
+    if mismatched:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has digest mismatch for: {mismatched}")
+    if remote_manifest is not None:
+        remote: dict[str, str] = {}
+        for raw in remote_manifest.splitlines():
+            if not raw.strip():
+                continue
+            rel, digest = _parse_manifest_entry(raw, context="remote VM manifest")
+            if rel in remote:
+                raise PlanError(f"destroy refused: duplicate path {rel!r} in remote VM manifest")
+            remote[rel] = digest
+        if not remote:
+            raise PlanError("destroy refused: remote VM manifest is empty")
+        r_missing = sorted(set(remote) - set(expected))
+        r_extra = sorted(set(expected) - set(remote))
+        r_mismatched = sorted(k for k in set(remote) & set(expected) if remote[k] != expected[k])
+        if r_missing or r_extra or r_mismatched:
+            raise PlanError(
+                f"destroy refused: local VERIFIED outputs in {output_dir} do not match VM "
+                f"(remote_only={r_missing}, local_only={r_extra}, changed={r_mismatched})"
+            )
 
 
 def _default_box_output_dir(box: str | None) -> Path:

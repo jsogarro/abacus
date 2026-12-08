@@ -41,11 +41,13 @@ Before renting a new box, `manage.py create` (and `session.sh up` on the
 create path) always runs a pre-launch credit gate against
 `vastai show user --raw`: projected spend (the new box's hourly rate ×
 `--planned-hours` × `--planned-boxes` + `--pilot-usd`, plus the remaining
-worst-case burn of every other running box tracked in `~/.abacus/vast/*.json`)
-must stay at or below 85% of the account's prepaid credit (leaving a 15%
-reserve), and unreadable credit fails closed. Restarting or reusing an
-existing box via `session.sh up` (`manage.py start`) skips the credit gate and
-uses `manage.py start`'s cumulative `max_total_usd` check instead.
+worst-case burn of every other running, overdue, or uncertain tracked box in
+`~/.abacus/vast/*.json`, using a conservative `max_runtime_hours` floor for
+overdue or unreconciled uncertain states) must stay at or below 85% of the
+account's prepaid credit (leaving a 15% reserve), and unreadable credit fails
+closed. Restarting or reusing an existing box via `session.sh up`
+(`manage.py start`) skips the credit gate and uses `manage.py start`'s
+cumulative `max_total_usd` check instead.
 
 Starting a stopped box counts the estimated spend so far against
 `max_total_usd`, not just that start, and restarting or reusing a box past its
@@ -108,7 +110,9 @@ flowchart LR
    VM, writes `ABACUS_SOURCE_SHA` and `ABACUS_SOURCE_TREE` (plus
    `"provisional": true` under `--provisional`) to
    `~/abacus/provenance/<source_sha>.json` outside `outputs/`, and exports both
-   into the container environment.
+   to `setup.sh` and `preflight.sh` (the notebook container itself receives
+   `ABACUS_CODE_COMMIT` from the staged commit marker, while `ABACUS_SOURCE_SHA`
+   and `ABACUS_SOURCE_TREE` live in the provenance JSON).
 3. **Check.** `setup.sh` builds the pinned GPU runtime and `preflight.sh` runs
    the GPU test tier. A failing preflight is fixed before any real run.
 4. **Run.** Either attach VS Code to the box's Jupyter server over an SSH
@@ -117,21 +121,25 @@ flowchart LR
    see [CUDA MPS and the watcher](#cuda-mps-and-the-watcher)). A headless run
    saves the executed notebook after every cell and writes `notebook.log`,
    `run.log`, `nvidia-smi.csv` and `timing.json` to
-   `~/abacus/outputs/<run-name>/`.
+   `~/abacus/outputs/<run-name>/`. Exited `abacus-run-<attempt>` containers are
+   kept on the VM (not run with `--rm`) so the watcher can probe their exit
+   state and logs, and are removed when the box is destroyed.
 5. **Copy back.** `session.sh down --run <run-name>` (or `session.sh fetch
    --run <run-name>`) copies the outputs (plus `provenance/<source_sha>.json`
-   as `provenance.json`) into a temporary sibling directory, checks file count,
-   bytes, and per-file SHA-256 against the VM (`sha256sum`), writes a
-   `VERIFIED` manifest stamped with the instance ID and run name, and only then
-   renames the directory into `vast-outputs/<run-name>/` (or
-   `vast-outputs/<box>/<run-name>/`). When stopping, `down` re-issues `stop`
-   and polls status until the box reaches `stopped` (failing non-zero naming
-   the instance if it stays running). Add `--destroy` when you will not reuse
-   the box: `destroy` refuses unless the target `--run` / `--output-dir` has a
-   matching `VERIFIED` manifest (`down --destroy --run` skips re-copying only
-   after re-hashing every local file against `VERIFIED`), or you explicitly
-   pass `--force-unverified` (or `--no-outputs` in `session.sh`) in addition to
-   `--ack-data-loss`.
+   as `provenance.json`, using the SHA recorded in `timing.json` or `run.log`,
+   or warning and stamping `# provenance: missing` in `VERIFIED` if absent)
+   into a temporary sibling directory, checks file count, bytes, and per-file
+   SHA-256 against the VM (`sha256sum`), writes a `VERIFIED` manifest stamped
+   with the instance ID and run name, and only then renames the directory into
+   `vast-outputs/<run-name>/` (or `vast-outputs/<box>/<run-name>/`). When
+   stopping, `down` re-issues `stop` and polls status until the box reaches
+   `stopped` (failing non-zero naming the instance if it stays running). Add
+   `--destroy` when you will not reuse the box: `destroy` hashes every local
+   file on disk against the target `--run` / `--output-dir` `VERIFIED` manifest
+   (and `down --destroy --run` skips re-copying only after verifying both that
+   local files match `VERIFIED` and that `VERIFIED` matches the VM's current
+   SHA-256 manifest), or you explicitly pass `--force-unverified` (or
+   `--no-outputs` in `session.sh`) in addition to `--ack-data-loss`.
 
 Host prep also turns off automatic upgrades and holds the NVIDIA driver and
 kernel, because an unattended upgrade once broke the GPU mid-session. That
