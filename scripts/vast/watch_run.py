@@ -47,12 +47,13 @@ REPO_ROOT = VAST_DIR.parents[1]
 if str(VAST_DIR) not in sys.path:
     sys.path.insert(0, str(VAST_DIR))
 import manage as _vast_manage
+import serve_notebook as _serve_notebook
 
 CONFIG = Path(os.environ.get("ABACUS_VAST_CONFIG", REPO_ROOT / "infra" / "vast" / "instance.json"))
 STATE_FILE = Path.home() / ".abacus" / "vast" / "vast-instance.json"
 OPERATOR = os.environ.get("ABACUS_VAST_OPERATOR", "abacus")
 ENV_KEY = re.compile(r"ABACUS_6A_[A-Z0-9_]+")
-EXTRA_ENV_KEYS = frozenset({"ABACUS_WORKER_GPUS", "ABACUS_MPS_PIPE_PREFIX"})
+FORWARDED_VARS = _serve_notebook.FORWARDED_VARS
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}")  # serve_notebook allows 64; we add suffixes
 SAFE_BOX_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 FORWARDED_PREFIX = "ABACUS_6A_"
@@ -1082,12 +1083,14 @@ class Watcher:
 
 
 def parse_env(pairs: list[str]) -> dict[str, str]:
+    allowed = set(_serve_notebook.FORWARDED_VARS)
     env: dict[str, str] = {}
     for pair in pairs:
         key, sep, value = pair.partition("=")
-        if not sep or not (ENV_KEY.fullmatch(key) or key in EXTRA_ENV_KEYS):
+        if not sep or not (ENV_KEY.fullmatch(key) or key in allowed):
+            names = ", ".join(_serve_notebook.FORWARDED_VARS)
             raise argparse.ArgumentTypeError(
-                f"--env takes {FORWARDED_PREFIX}NAME=VALUE or ABACUS_WORKER_GPUS/ABACUS_MPS_PIPE_PREFIX, not {pair!r}"
+                f"--env takes {FORWARDED_PREFIX}NAME=VALUE or one of ({names}), not {pair!r}"
             )
         env[key] = value
     return env
