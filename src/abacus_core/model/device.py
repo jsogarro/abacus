@@ -44,6 +44,17 @@ def _driver_version() -> str | None:
         return None
 
 
+def cuda_device_class(gpu_name: str) -> dict[str, str | None]:
+    """Build the CUDA device-class mapping for a known ``gpu_name`` without touching CUDA."""
+    return {
+        "device": "cuda",
+        "gpu_name": gpu_name,
+        "cuda": torch.version.cuda,
+        "torch": torch.__version__,
+        "driver": _driver_version(),
+    }
+
+
 def device_class(device: str) -> dict[str, str | None]:
     """What a fit ran on: recorded with every fit, outside any hash, so a root mixing hardware shows (D-080).
 
@@ -52,8 +63,7 @@ def device_class(device: str) -> dict[str, str | None]:
     check_device(device)
     if device == "cpu":
         return {"device": "cpu", "torch": torch.__version__}
-    return {"device": "cuda", "gpu_name": torch.cuda.get_device_name(0), "cuda": torch.version.cuda,
-            "torch": torch.__version__, "driver": _driver_version()}
+    return cuda_device_class(torch.cuda.get_device_name(0))
 
 
 def require_cuda_ready() -> None:

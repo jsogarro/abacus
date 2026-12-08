@@ -77,73 +77,144 @@ class JobRecord:
     result: object
     train_loss: NDArray[np.float64]
     payload_sha256: str
+    mps: bool = False
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _nvml_gpu_name() -> str | None:
-    """Read the visible GPU name via NVML or nvidia-smi without initialising CUDA."""
+def _mps_active() -> bool:
+    """Whether fit workers run with ``CUDA_MPS_PIPE_DIRECTORY`` set (D-111)."""
+    if os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip():
+        return True
+    return bool(
+        os.environ.get("ABACUS_MPS_PIPE_PREFIX", "").strip()
+        and os.environ.get("ABACUS_WORKER_GPUS", "").strip()
+    )
+
+
+def _target_gpu_tokens() -> tuple[str, ...]:
+    """GPU ids (NVML/nvidia-smi indices or UUIDs) whose model must match this run."""
+    worker_gpus = os.environ.get("ABACUS_WORKER_GPUS", "").strip()
+    if worker_gpus:
+        tokens: list[str] = []
+        for part in worker_gpus.split(","):
+            token = part.strip()
+            if not token or not (token.isascii() and token.isdigit()):
+                raise ContractViolation(
+                    f"ABACUS_WORKER_GPUS entry {part!r} must be a non-negative integer GPU id"
+                )
+            tokens.append(token)
+        return tuple(tokens)
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-    first_token = visible.split(",")[0].strip() if visible else ""
+    if not visible:
+        return ("0",)
+    first_token = visible.split(",")[0].strip()
+    if not first_token:
+        raise ContractViolation(f"CUDA_VISIBLE_DEVICES has an empty leading GPU token: {visible!r}")
+    return (first_token,)
+
+
+def _query_gpu_names_nvml(tokens: Sequence[str]) -> list[str] | None:
     try:
         nvml = importlib.import_module("pynvml")
+    except ImportError:
+        return None
+    nvml_error_cls: object = getattr(nvml, "NVMLError", None)
+    nvml_errors: tuple[type[BaseException], ...] = (
+        (OSError, nvml_error_cls)
+        if isinstance(nvml_error_cls, type) and issubclass(nvml_error_cls, BaseException)
+        else (OSError,)
+    )
+    try:
         nvml.nvmlInit()
         try:
-            if first_token and first_token.isdigit():
-                handle = nvml.nvmlDeviceGetHandleByIndex(int(first_token))
-            elif first_token:
-                handle = nvml.nvmlDeviceGetHandleByUUID(first_token)
-            else:
-                handle = nvml.nvmlDeviceGetHandleByIndex(0)
-            name = nvml.nvmlDeviceGetName(handle)
+            names: list[str] = []
+            for token in tokens:
+                if token.isascii() and token.isdigit():
+                    handle = nvml.nvmlDeviceGetHandleByIndex(int(token))
+                else:
+                    handle = nvml.nvmlDeviceGetHandleByUUID(token)
+                raw_name = nvml.nvmlDeviceGetName(handle)
+                name = (raw_name.decode() if isinstance(raw_name, bytes) else str(raw_name)).strip()
+                if not name:
+                    raise ContractViolation(f"NVML returned an empty GPU name for {token!r}")
+                names.append(name)
+            return names
         finally:
             nvml.nvmlShutdown()
-        return name.decode() if isinstance(name, bytes) else str(name)
-    except Exception:
-        pass
+    except nvml_errors:
+        return None
+
+
+def _query_gpu_names_nvidia_smi(tokens: Sequence[str]) -> list[str] | None:
     try:
         done = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=index,uuid,name", "--format=csv,noheader"],
             capture_output=True, text=True, check=True, timeout=30,
         )
-        lines = [line.strip() for line in done.stdout.strip().splitlines() if line.strip()]
-        if not lines:
-            return None
-        if first_token and first_token.isdigit():
-            index = int(first_token)
-            return lines[index] if 0 <= index < len(lines) else lines[0]
-        return lines[0]
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return None
+    by_index: dict[str, str] = {}
+    by_uuid: dict[str, str] = {}
+    for raw_line in done.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [part.strip() for part in line.split(",", maxsplit=2)]
+        if len(parts) != 3 or not parts[2]:
+            raise ContractViolation(f"malformed nvidia-smi GPU row: {raw_line!r}")
+        gpu_index, gpu_uuid, gpu_name = parts
+        by_index[gpu_index] = gpu_name
+        if gpu_uuid:
+            by_uuid[gpu_uuid] = gpu_name
+    if not by_index:
+        return None
+    names: list[str] = []
+    for token in tokens:
+        if token.isascii() and token.isdigit():
+            resolved = by_index.get(str(int(token)))
+        else:
+            resolved = by_uuid.get(token)
+        if resolved is None:
+            raise ContractViolation(f"GPU id {token!r} not found in nvidia-smi output")
+        names.append(resolved)
+    return names
+
+
+def _nvml_gpu_name() -> str:
+    """Name the target GPU(s) via NVML or nvidia-smi without initialising CUDA."""
+    tokens = _target_gpu_tokens()
+    names = _query_gpu_names_nvml(tokens)
+    if names is None:
+        names = _query_gpu_names_nvidia_smi(tokens)
+    if not names:
+        raise ContractViolation(
+            f"could not name CUDA GPU(s) {list(tokens)} via NVML or nvidia-smi"
+        )
+    unique = sorted(set(names))
+    if len(unique) != 1:
+        raise ContractViolation(
+            f"ABACUS_WORKER_GPUS {list(tokens)} spans mixed GPU models: {unique}"
+        )
+    return unique[0]
 
 
 def device_class_string(device: str) -> str:
     """Canonical JSON string describing ``device``'s hardware/software class.
 
-    Prefers NVML / ``nvidia-smi`` on CUDA so the parent process never creates a
-    CUDA context before spawning workers.
+    Uses NVML / ``nvidia-smi`` on CUDA so the parent process never creates a
+    CUDA context before spawning workers; raises :class:`ContractViolation` if
+    the target GPU(s) cannot be named or span mixed models.
     """
-    import torch
-
-    from ..model.device import _driver_version, check_device, device_class
+    from ..model.device import check_device, cuda_device_class, device_class
 
     check_device(device)
     if device == "cpu":
         info: Mapping[str, str | None] = device_class("cpu")
     else:
-        gpu_name = _nvml_gpu_name()
-        if gpu_name is not None:
-            info = {
-                "device": "cuda",
-                "gpu_name": gpu_name,
-                "cuda": torch.version.cuda,
-                "torch": torch.__version__,
-                "driver": _driver_version(),
-            }
-        else:
-            info = device_class("cuda")
+        info = cuda_device_class(_nvml_gpu_name())
     return json.dumps(info, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
@@ -274,6 +345,8 @@ def write_job_record(
     identity: Mapping[str, object],
     result: object,
     train_loss: NDArray[np.float64],
+    *,
+    mps: bool = False,
 ) -> Path:
     """Atomically write one immutable job record with embedded payload SHA-256.
 
@@ -282,6 +355,8 @@ def write_job_record(
     :class:`ContractViolation` (identity mismatch) or
     :class:`CorruptJobRecordError` (corrupt/torn file). Uses temp file + fsync +
     ``os.replace`` + directory fsync from :mod:`abacus_core.model.artefacts`.
+    ``mps`` records whether workers ran under CUDA MPS (D-111) in payload
+    metadata outside ``identity`` and ``key``.
     """
     actual_key = job_key(identity)
     if actual_key != key:
@@ -290,6 +365,8 @@ def write_job_record(
     loss_array = np.asarray(train_loss, dtype=np.float64)
     if loss_array.ndim != 1:
         raise ContractViolation(f"train_loss must be 1-D, got shape {loss_array.shape}")
+    if type(mps) is not bool:
+        raise ContractViolation(f"mps must be a bool, got {mps!r}")
 
     record_dir.mkdir(parents=True, exist_ok=True)
     target = record_dir / f"{key}.pkl"
@@ -303,6 +380,7 @@ def write_job_record(
             "identity": dict(identity),
             "result": result,
             "train_loss": loss_array,
+            "mps": mps,
         },
         protocol=pickle.HIGHEST_PROTOCOL,
     )
@@ -364,10 +442,15 @@ def read_job_record(
         body_obj: object = pickle.loads(payload_obj)
     except Exception as error:
         raise CorruptJobRecordError(f"{path}: unpicklable job record payload: {error}") from error
-    if not isinstance(body_obj, dict) or set(body_obj.keys()) != {"schema", "identity", "result", "train_loss"}:
+    if not isinstance(body_obj, dict) or set(body_obj.keys()) != {
+        "schema", "identity", "result", "train_loss", "mps",
+    }:
         raise CorruptJobRecordError(f"{path}: malformed job record body")
     if body_obj["schema"] != JOB_RECORD_SCHEMA:
         raise CorruptJobRecordError(f"{path}: unexpected job record body schema {body_obj['schema']!r}")
+    mps_obj: object = body_obj["mps"]
+    if type(mps_obj) is not bool:
+        raise CorruptJobRecordError(f"{path}: job record mps flag must be a bool")
 
     identity_obj: object = body_obj["identity"]
     if not isinstance(identity_obj, dict) or not all(isinstance(k, str) for k in identity_obj):
@@ -399,6 +482,7 @@ def read_job_record(
         result=result,
         train_loss=train_loss,
         payload_sha256=actual_sha,
+        mps=mps_obj,
     )
 
 
@@ -464,11 +548,13 @@ class JobRecordStore:
         code_digest: str,
         device_class: str,
         heartbeat_interval: float = HEARTBEAT_INTERVAL_SECONDS,
+        mps: bool | None = None,
     ) -> None:
         self.record_dir = Path(record_dir)
         self.bundle_digest = _require_nonempty(bundle_digest, "bundle_digest")
         self.code_digest = _require_nonempty(code_digest, "code_digest")
         self.device_class = _require_nonempty(device_class, "device_class")
+        self.mps = _mps_active() if mps is None else bool(mps)
         self.heartbeat = HeartbeatWriter(self.record_dir, interval_seconds=heartbeat_interval)
 
     def identity_for(self, job: Sequence[object]) -> dict[str, object]:
@@ -501,4 +587,6 @@ class JobRecordStore:
         result: object,
         train_loss: NDArray[np.float64],
     ) -> Path:
-        return write_job_record(self.record_dir, key, identity, result, train_loss)
+        return write_job_record(
+            self.record_dir, key, identity, result, train_loss, mps=self.mps,
+        )
