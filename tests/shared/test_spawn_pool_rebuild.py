@@ -5,6 +5,7 @@ import functools
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -436,7 +437,10 @@ print(json.dumps({{
                     line for line in done.stderr.splitlines() if f"CUDA probe failed on GPU {expected_gpu}:" in line
                 ]
                 self.assertEqual(len(probe_lines), 1, done.stderr)
-                self.assertIn("RuntimeError:", probe_lines[0])
+                self.assertRegex(
+                    probe_lines[0],
+                    rf"CUDA probe failed on GPU {re.escape(expected_gpu)}: (?:RuntimeError|AssertionError): \S+",
+                )
 
     def test_cuda_probe_checks_every_gpu_id_and_fails_when_one_is_bad(self) -> None:
         for label, gpu_ids, fail_gpu, expected_ok, expected_probed in (
