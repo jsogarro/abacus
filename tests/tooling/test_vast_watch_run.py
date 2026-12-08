@@ -152,10 +152,36 @@ class LaunchAndArgumentTests(unittest.TestCase):
         )
         for bad in (
             "PATH=/x", "ABACUS_6A_FULL", "LD_PRELOAD=x", "ABACUS_6A_X;touch /tmp/p=1", "ABACUS_6A_ =1",
-            "ABACUS_OTHER=1", "ABACUS_WORKER_GPUS", "ABACUS_MPS_PIPE_PREFIX",
+            "ABACUS_OTHER=1", "ABACUS_WORKER_GPUS", "ABACUS_MPS_PIPE_PREFIX", "ABACUS_BENCH_ROOT",
         ):
             with self.assertRaises(Exception):
                 watch.parse_env([bad])
+
+    def test_forwarded_vars_imported_from_serve_notebook_and_reach_launch_line(self) -> None:
+        serve = load_script(ROOT / "scripts/vast/serve_notebook.py", "vast_serve_notebook_parity")
+        self.assertFalse(hasattr(watch, "EXTRA_ENV_KEYS"))
+        self.assertEqual(watch.FORWARDED_VARS, serve.FORWARDED_VARS)
+        self.assertIs(watch.FORWARDED_VARS, watch._serve_notebook.FORWARDED_VARS)
+
+        pairs = [f"{name}=/val/{idx}" for idx, name in enumerate(serve.FORWARDED_VARS)]
+        parsed = watch.parse_env(pairs)
+        self.assertEqual(set(parsed), set(serve.FORWARDED_VARS))
+
+        bench_env = watch.parse_env([
+            "ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root",
+            "ABACUS_PHASE3_BUNDLE=/outputs/phase3",
+            "OMP_NUM_THREADS=1",
+        ])
+        line = watch.launch_script("run-1", bench_env, 6.0)
+        self.assertIn("ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root", line)
+        self.assertIn("ABACUS_PHASE3_BUNDLE=/outputs/phase3", line)
+        self.assertIn("OMP_NUM_THREADS=1", line)
+
+        # Dynamically follows serve_notebook.FORWARDED_VARS rather than a stale copy.
+        with unittest.mock.patch.object(watch._serve_notebook, "FORWARDED_VARS", ("ABACUS_BENCH_ROOT",)):
+            self.assertEqual(watch.parse_env(["ABACUS_BENCH_ROOT=/x"]), {"ABACUS_BENCH_ROOT": "/x"})
+            with self.assertRaises(watch.argparse.ArgumentTypeError):
+                watch.parse_env(["OMP_NUM_THREADS=1"])
 
     def test_run_name_leaves_room_for_suffixes(self) -> None:
         self.assertIsNone(watch.RUN_NAME.fullmatch("x" * 49))
@@ -894,8 +920,19 @@ class WatcherTests(unittest.TestCase):
 
     def test_oom_relaunch_halves_workers(self) -> None:
         box = FakeBox([[done({"exit_code": 1}, OOM)], [done(OK)]])
-        self.assertEqual(self.make(box).loop(), "success")
+        watcher = self.make(
+            box,
+            env={
+                "ABACUS_6A_WORKERS": "4",
+                "ABACUS_BENCH_ROOT": "/outputs/v1-bench",
+                "ABACUS_PHASE3_BUNDLE": "/outputs/p3",
+            },
+        )
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(box.launched[0][1]["ABACUS_BENCH_ROOT"], "/outputs/v1-bench")
         self.assertEqual(box.launched[1][1]["ABACUS_6A_WORKERS"], "2")
+        self.assertEqual(box.launched[1][1]["ABACUS_BENCH_ROOT"], "/outputs/v1-bench")
+        self.assertEqual(box.launched[1][1]["ABACUS_PHASE3_BUNDLE"], "/outputs/p3")
 
     def test_infra_retries_are_capped(self) -> None:
         killed = [done({"exit_code": 137}, "Killed")]
