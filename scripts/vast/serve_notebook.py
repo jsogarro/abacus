@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -73,10 +74,12 @@ FORWARDED_VARS = (
 DEFAULT_OMP_NUM_THREADS = "1"
 MPS_PIPE_PREFIX = "/tmp/nvidia-mps-"
 MPS_LOG_PREFIX = "/tmp/nvidia-mps-log-"
+MPS_START_WAIT_SECONDS = 30
 DEV_DIR = Path("/dev")
 NVIDIA_DEVICE = re.compile(r"^nvidia(?:\d+|ctl|-uvm|-uvm-tools|-modeset)$")
+GPU_NODE = re.compile(r"^/dev/nvidia(\d+)$")
 CANARY_INTERVAL_SECONDS = 300
-SUBCOMMANDS = ("h4-proof", "canary", "mps-start", "mps-stop", "launch")
+SUBCOMMANDS = ("h4-proof", "canary", "mps-start", "mps-stop", "mps-check", "launch")
 
 
 def _validate_container_name(container_name: str) -> str:
@@ -107,6 +110,28 @@ def nvidia_devices(dev_dir: Path | None = None) -> list[str]:
     return [f"/dev/{name}" for name in matched]
 
 
+def _parse_worker_gpus(raw: str) -> list[str]:
+    ids: list[str] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not (token.isascii() and token.isdigit()):
+            raise NotebookError(f"ABACUS_WORKER_GPUS entry {part!r} must be a non-negative integer GPU id")
+        ids.append(token)
+    if not ids:
+        raise NotebookError("ABACUS_WORKER_GPUS must list at least one GPU id")
+    return ids
+
+
+def default_worker_gpus(dev_dir: Path | None = None) -> list[str]:
+    """Return GPU ids 0..N-1 from existing /dev/nvidia<N> nodes."""
+    ids: list[str] = []
+    for path in nvidia_devices(dev_dir):
+        match = GPU_NODE.fullmatch(path)
+        if match is not None:
+            ids.append(match.group(1))
+    return ids
+
+
 def forwarded_settings() -> dict[str, str]:
     """The notebook's ABACUS_6A_* run switches and approved runtime env vars; nothing else reaches the container."""
     allowed = set(FORWARDED_VARS)
@@ -117,7 +142,7 @@ def forwarded_settings() -> dict[str, str]:
     }
 
 
-def _runtime_env_args(*, include_6a: bool = False, mps: bool = False) -> list[str]:
+def _runtime_env_args(*, include_6a: bool = False, mps: bool = False, dev_dir: Path | None = None) -> list[str]:
     env: dict[str, str] = {}
     for key in FORWARDED_VARS:
         value = os.environ.get(key, "")
@@ -131,6 +156,12 @@ def _runtime_env_args(*, include_6a: bool = False, mps: bool = False) -> list[st
                 f"ABACUS_MPS_PIPE_PREFIX={caller_prefix!r} does not match MPS daemon pipe prefix {MPS_PIPE_PREFIX!r}"
             )
         env["ABACUS_MPS_PIPE_PREFIX"] = MPS_PIPE_PREFIX
+        if "ABACUS_WORKER_GPUS" in env:
+            env["ABACUS_WORKER_GPUS"] = ",".join(_parse_worker_gpus(env["ABACUS_WORKER_GPUS"]))
+        else:
+            detected = default_worker_gpus(dev_dir)
+            if detected:
+                env["ABACUS_WORKER_GPUS"] = ",".join(detected)
     if include_6a:
         for key, value in sorted(os.environ.items()):
             if key.startswith(FORWARDED_PREFIX):
@@ -161,7 +192,7 @@ def _container_prefix(
     detach_args = ["--detach"] if detach else []
     # Explicit --device nodes survive a systemd daemon-reload cgroup device reset on cgroup v2.
     device_args = [arg for path in nvidia_devices(dev_dir) for arg in ("--device", path)]
-    runtime_env = _runtime_env_args(include_6a=include_6a, mps=mps)
+    runtime_env = _runtime_env_args(include_6a=include_6a, mps=mps, dev_dir=dev_dir)
     prefix = [
         "docker", "run", *detach_args, "--name", container_name,
         "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
@@ -198,6 +229,103 @@ def docker_command(root: Path, port: int, *, detach: bool = False, dev_dir: Path
     ]
 
 
+def mps_entry_script(
+    run_name: str,
+    *,
+    pipe_prefix: str = MPS_PIPE_PREFIX,
+    log_prefix: str = MPS_LOG_PREFIX,
+    wait_seconds: int = MPS_START_WAIT_SECONDS,
+) -> str:
+    """POSIX sh entry that starts one MPS daemon per GPU, waits for control sockets, runs the notebook, and stops daemons."""
+    if not RUN_NAME.fullmatch(run_name):
+        raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
+    if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int) or wait_seconds < 0:
+        raise NotebookError(f"wait_seconds must be a non-negative integer, not {wait_seconds!r}")
+    out_nb = shlex.quote(f"/outputs/{run_name}/{Path(NOTEBOOK).name}")
+    out_log = shlex.quote(f"/outputs/{run_name}/notebook.log")
+    nb_arg = shlex.quote(NOTEBOOK)
+    # Run the notebook runner as a child rather than `exec` so the shell's EXIT/INT/TERM
+    # traps can forward signals and still send `quit` to every per-GPU MPS daemon on exit.
+    return (
+        "set -eu\n"
+        f"PREFIX=\"${{ABACUS_MPS_PIPE_PREFIX:-{pipe_prefix}}}\"\n"
+        f"LOG_PREFIX={shlex.quote(log_prefix)}\n"
+        f"WAIT_SECS={wait_seconds}\n"
+        "if [ -z \"${ABACUS_WORKER_GPUS:-}\" ]; then\n"
+        "    n=$(nvidia-smi -L | wc -l | tr -d ' ')\n"
+        "    if [ -z \"$n\" ] || [ \"$n\" -lt 1 ]; then\n"
+        "        echo 'error: no GPUs visible for MPS' >&2\n"
+        "        exit 1\n"
+        "    fi\n"
+        "    i=0\n"
+        "    gpus=''\n"
+        "    while [ \"$i\" -lt \"$n\" ]; do\n"
+        "        gpus=\"${gpus:+${gpus},}${i}\"\n"
+        "        i=$((i + 1))\n"
+        "    done\n"
+        "    ABACUS_WORKER_GPUS=\"$gpus\"\n"
+        "    export ABACUS_WORKER_GPUS\n"
+        "fi\n"
+        "export ABACUS_MPS_PIPE_PREFIX=\"$PREFIX\"\n"
+        "STARTED=''\n"
+        "CHILD_PID=''\n"
+        "cleanup() {\n"
+        "    for i in $STARTED; do\n"
+        "        printf 'quit\\n' | CUDA_VISIBLE_DEVICES=\"$i\" "
+        "CUDA_MPS_PIPE_DIRECTORY=\"${PREFIX}${i}\" "
+        "CUDA_MPS_LOG_DIRECTORY=\"${LOG_PREFIX}${i}\" "
+        "nvidia-cuda-mps-control >/dev/null 2>&1 || true\n"
+        "    done\n"
+        "}\n"
+        "on_signal() {\n"
+        "    sig=\"$1\"\n"
+        "    code=\"$2\"\n"
+        "    if [ -n \"$CHILD_PID\" ]; then\n"
+        "        kill \"-$sig\" \"$CHILD_PID\" 2>/dev/null || true\n"
+        "        wait \"$CHILD_PID\" 2>/dev/null || true\n"
+        "    fi\n"
+        "    cleanup\n"
+        "    trap - EXIT\n"
+        "    exit \"$code\"\n"
+        "}\n"
+        "trap cleanup EXIT\n"
+        "trap 'on_signal INT 130' INT\n"
+        "trap 'on_signal TERM 143' TERM\n"
+        "OLD_IFS=\"$IFS\"\n"
+        "IFS=', '\n"
+        "set -- $ABACUS_WORKER_GPUS\n"
+        "IFS=\"$OLD_IFS\"\n"
+        "for i in \"$@\"; do\n"
+        "    [ -n \"$i\" ] || continue\n"
+        "    pipe_dir=\"${PREFIX}${i}\"\n"
+        "    log_dir=\"${LOG_PREFIX}${i}\"\n"
+        "    mkdir -p \"$pipe_dir\" \"$log_dir\"\n"
+        "    CUDA_VISIBLE_DEVICES=\"$i\" "
+        "CUDA_MPS_PIPE_DIRECTORY=\"$pipe_dir\" "
+        "CUDA_MPS_LOG_DIRECTORY=\"$log_dir\" "
+        "nvidia-cuda-mps-control -d\n"
+        "    STARTED=\"${STARTED:+${STARTED} }${i}\"\n"
+        "done\n"
+        "for i in $STARTED; do\n"
+        "    sock=\"${PREFIX}${i}/control\"\n"
+        "    elapsed=0\n"
+        "    while [ ! -S \"$sock\" ] && [ ! -e \"$sock\" ]; do\n"
+        "        if [ \"$elapsed\" -ge \"$WAIT_SECS\" ]; then\n"
+        "            echo \"error: MPS control socket $sock did not appear within ${WAIT_SECS}s\" >&2\n"
+        "            exit 1\n"
+        "        fi\n"
+        "        sleep 1\n"
+        "        elapsed=$((elapsed + 1))\n"
+        "    done\n"
+        "done\n"
+        f"python scripts/vast/execute_notebook.py {nb_arg} {out_nb} {out_log} &\n"
+        "CHILD_PID=$!\n"
+        "rc=0\n"
+        "wait \"$CHILD_PID\" || rc=$?\n"
+        "exit \"$rc\"\n"
+    )
+
+
 def execute_command(
     root: Path, run_name: str, *, detach: bool = True, mps: bool = False, dev_dir: Path | None = None,
 ) -> list[str]:
@@ -208,6 +336,8 @@ def execute_command(
     )
     # The notebook reads only the staged source, so the headless run gets no network. Jupyter keeps
     # the default bridge: its port is published through it. The name lets a deadline `docker stop` it.
+    if mps:
+        return [*prefix, "--network", "none", image, "sh", "-c", mps_entry_script(run_name)]
     return [
         *prefix, "--network", "none",
         image, "python", "scripts/vast/execute_notebook.py", NOTEBOOK,
@@ -361,6 +491,58 @@ def mps_stop(container_name: str, gpu_count: int) -> int:
     return last_failure
 
 
+def mps_check_commands(container_name: str) -> tuple[list[str], list[str]]:
+    """Queries run inside `container_name` to verify an nvidia-cuda-mps-server exists on every GPU."""
+    _validate_container_name(container_name)
+    return (
+        ["docker", "exec", container_name, "nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+        [
+            "docker", "exec", container_name, "nvidia-smi",
+            "--query-compute-apps=pid,process_name,gpu_uuid", "--format=csv,noheader",
+        ],
+    )
+
+
+def run_mps_check(container_name: str) -> int:
+    """Print per-GPU MPS server status inside `container_name`; return 0 only if every GPU has one."""
+    gpus_cmd, apps_cmd = mps_check_commands(container_name)
+    gpus_res = subprocess.run(gpus_cmd, check=False, capture_output=True, text=True, timeout=30)
+    if gpus_res.returncode != 0:
+        detail = (gpus_res.stderr or gpus_res.stdout).strip()
+        print(f"mps-check failed ({' '.join(gpus_cmd)}): {detail}", file=sys.stderr)
+        return gpus_res.returncode
+    gpus: list[tuple[str, str]] = []
+    for line in gpus_res.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            gpus.append((parts[0], parts[1]))
+    if not gpus:
+        print("mps-check failed: no GPUs reported by nvidia-smi", file=sys.stderr)
+        return 1
+    apps_res = subprocess.run(apps_cmd, check=False, capture_output=True, text=True, timeout=30)
+    if apps_res.returncode != 0:
+        detail = (apps_res.stderr or apps_res.stdout).strip()
+        print(f"mps-check failed ({' '.join(apps_cmd)}): {detail}", file=sys.stderr)
+        return apps_res.returncode
+    mps_pids: dict[str, list[str]] = {uuid: [] for _, uuid in gpus}
+    for line in apps_res.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 3:
+            continue
+        pid, proc_name, gpu_uuid = parts[0], parts[1], parts[2]
+        if "nvidia-cuda-mps-server" in proc_name and gpu_uuid in mps_pids:
+            mps_pids[gpu_uuid].append(pid)
+    all_present = True
+    for index, uuid in gpus:
+        pids = mps_pids[uuid]
+        if pids:
+            print(f"GPU {index} ({uuid}): MPS OK (pids={','.join(pids)})", flush=True)
+        else:
+            print(f"GPU {index} ({uuid}): MPS MISSING", flush=True)
+            all_present = False
+    return 0 if all_present else 1
+
+
 SAMPLER_COMMAND = [
     "nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits", "-lms", "1000",
 ]
@@ -404,7 +586,14 @@ TIMEOUT_EXIT_CODE = 124  # as timeout(1)
 STOP_GRACE_SECONDS = 60  # SIGTERM to the notebook runner, which saves the notebook before it exits
 
 
-def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic, max_hours: float | None = None) -> int:
+def timed_execute(
+    root: Path,
+    run_name: str,
+    *,
+    monotonic=time.monotonic,
+    max_hours: float | None = None,
+    mps: bool = False,
+) -> int:
     """Run the notebook headless and write outputs/<run>/timing.json.
 
     With max_hours, a run still going after that long is stopped with SIGTERM (the runner saves the
@@ -413,7 +602,7 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic, max_ho
     run_dir = root / "outputs" / run_name
     if run_dir.exists():
         raise NotebookError(f"run directory already exists: {run_dir}")
-    command = execute_command(root, run_name, detach=False)
+    command = execute_command(root, run_name, detach=False, mps=mps)
     source = runtime_for(root)
     gpus = subprocess.run(
         ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -470,13 +659,21 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic, max_ho
                     sampler.kill()
                     sampler.wait()
     wall = round(monotonic() - start, 3)
+    gpu_names = [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else []
+    raw_worker_gpus = os.environ.get("ABACUS_WORKER_GPUS", "").strip()
+    if raw_worker_gpus:
+        gpu_ids = _parse_worker_gpus(raw_worker_gpus)
+    else:
+        gpu_ids = default_worker_gpus() or [str(i) for i in range(len(gpu_names))]
     record = {
         "notebook": NOTEBOOK,
         "source_sha": source[0].name,
         "runtime_image": source[1],
         "runtime_image_id": source[2],
         "settings": forwarded_settings(),
-        "gpus": [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else [],
+        "mps": mps,
+        "gpu_ids": gpu_ids,
+        "gpus": gpu_names,
         "gpu_driver": gpu_driver,
         "started_at": started_at,
         "wall_seconds": wall,
@@ -525,6 +722,9 @@ def _run_subcommand(argv: list[str]) -> int:
     p_mps_stop.add_argument("gpus", type=int)
     p_mps_stop.add_argument("--container", required=True)
 
+    p_mps_check = sub.add_parser("mps-check", help="verify an nvidia-cuda-mps-server is running on every GPU in the container")
+    p_mps_check.add_argument("--container", required=True)
+
     p_launch = sub.add_parser("launch", help="start a detached, named, hardened container without --rm")
     p_launch.add_argument("--root", type=Path, default=Path.home() / "abacus")
     p_launch.add_argument("--name", required=True)
@@ -543,6 +743,8 @@ def _run_subcommand(argv: list[str]) -> int:
         return mps_start(args.container, args.gpus, mps=args.mps)
     if args.subcommand == "mps-stop":
         return mps_stop(args.container, args.gpus)
+    if args.subcommand == "mps-check":
+        return run_mps_check(args.container)
     body = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if args.mps:
         if args.gpus is None:
@@ -579,6 +781,10 @@ def main(argv: list[str] | None = None) -> int:
              "staged config's rental.max_runtime_hours); set it to the runtime you have left, because "
              "nothing else ends a hung run. JupyterLab has no limit",
     )
+    parser.add_argument(
+        "--mps", action="store_true", default=False,
+        help="with --execute: start one CUDA MPS daemon per GPU inside the container and stop them on exit",
+    )
     args = parser.parse_args(raw_argv)
     try:
         if args.execute:
@@ -586,9 +792,11 @@ def main(argv: list[str] | None = None) -> int:
             if max_hours is None:
                 print(f"warning: no time limit: pass --max-hours, or stage {CONFIG_PATH} with rental.max_runtime_hours; "
                       "a hung cell will bill until you stop the box", file=sys.stderr)
-            code = timed_execute(args.root.expanduser().resolve(), args.execute, max_hours=max_hours)
+            code = timed_execute(args.root.expanduser().resolve(), args.execute, max_hours=max_hours, mps=args.mps)
             print(f"timing written to outputs/{args.execute}/timing.json (exit {code})", flush=True)
             return code
+        if args.mps:
+            raise NotebookError("--mps is only supported with --execute")
         command = docker_command(args.root.expanduser().resolve(), args.port)
         _remove_stale_container(f"abacus-jupyter-{args.port}")
         print(f"JupyterLab will listen on VM localhost:{args.port}; open an SSH tunnel from your laptop.", flush=True)
