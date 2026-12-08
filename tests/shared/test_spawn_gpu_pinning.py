@@ -7,6 +7,7 @@ import json
 import os
 import pickle
 import queue
+import subprocess
 import unittest
 from contextlib import redirect_stderr
 from types import SimpleNamespace
@@ -354,6 +355,8 @@ class WorkerGpuPinningTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         walkforward._init_error = None
+        walkforward._worker_gpu_id = None
+        walkforward._worker_gpu_uuid = None
         if hasattr(walkforward, "_worker_shared") and hasattr(walkforward, "_NO_SHARED"):
             walkforward._worker_shared = walkforward._NO_SHARED
         torch.use_deterministic_algorithms(self._previous[0])
@@ -396,12 +399,19 @@ print(json.dumps(rows))
                 self.assertEqual(done.returncode, 0, done.stderr[-2000:])
                 rows = json.loads(done.stdout.strip().splitlines()[-1])
                 self.assertEqual(len({row[0] for row in rows}), workers)
-                self.assertEqual(sorted(row[1] for row in rows), expected_ids)
-                for _pid, gpu_id, pipe_dir in rows:
-                    expected_pipe = f"{mps_prefix}{gpu_id}" if mps_prefix is not None else None
-                    self.assertEqual(pipe_dir, expected_pipe)
+                if mps_prefix is not None:
+                    # Under per-GPU MPS daemons, each daemon exposes only ordinal 0 to its clients.
+                    self.assertEqual([row[1] for row in rows], ["0"] * workers)
+                    self.assertEqual(
+                        sorted(row[2] for row in rows),
+                        sorted(f"{mps_prefix}{gpu_id}" for gpu_id in expected_ids),
+                    )
+                else:
+                    self.assertEqual(sorted(row[1] for row in rows), expected_ids)
+                    self.assertTrue(all(row[2] is None for row in rows))
 
     def test_env_set_before_first_torch_cuda_call_and_uuid_logged_once(self) -> None:
+        # Without MPS: GPU '3' pins CUDA_VISIBLE_DEVICES='3', pipe unset, CUDA_DEVICE_ORDER='PCI_BUS_ID'.
         events: list[tuple[str, str | None, str | None, str | None]] = []
 
         def fake_is_available() -> bool:
@@ -420,7 +430,7 @@ print(json.dumps(rows))
                 os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
                 os.environ.get("CUDA_DEVICE_ORDER"),
             ))
-            return SimpleNamespace(uuid="GPU-11111111-2222-3333-4444-555555555555")
+            return SimpleNamespace(uuid="11111111-2222-3333-4444-555555555555")
 
         gpu_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
         gpu_queue.put("3")
@@ -441,13 +451,17 @@ print(json.dumps(rows))
                 settings,
                 os.getpid(),
                 gpu_queue,  # type: ignore[arg-type]
-                "/tmp/nvidia-mps-",
+                None,
                 None,
             )
             self.assertIsNone(walkforward._init_error)
             self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "3")
-            self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")
+            self.assertIsNone(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"))
             self.assertEqual(os.environ.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
+            self.assertEqual(
+                walkforward._worker_gpu_metadata("cuda"),
+                (3, "11111111-2222-3333-4444-555555555555"),
+            )
             # Running multiple tasks on the initialised worker must not log the UUID again.
             walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(1)))
             walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(2)))
@@ -456,10 +470,70 @@ print(json.dumps(rows))
         for name, visible, pipe, order in events:
             with self.subTest(call=name):
                 self.assertEqual(visible, "3")
-                self.assertEqual(pipe, "/tmp/nvidia-mps-3")
+                self.assertIsNone(pipe)
                 self.assertEqual(order, "PCI_BUS_ID")
         self.assertEqual([e[0] for e in events].count("get_device_properties(0)"), 1)
-        expected_line = f"worker {os.getpid()} gpu 3 uuid GPU-11111111-2222-3333-4444-555555555555"
+        expected_line = f"worker {os.getpid()} gpu 3 uuid 11111111-2222-3333-4444-555555555555"
+        self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
+
+    def test_mps_prefix_pins_visible_device_zero_and_reports_physical_gpu_metadata(self) -> None:
+        # With MPS prefix: GPU '3' must set CUDA_VISIBLE_DEVICES='0' and pipe '/tmp/nvidia-mps-3',
+        # keep CUDA_DEVICE_ORDER='PCI_BUS_ID', and resolve physical GPU 3's UUID via nvidia-smi -i 3
+        # rather than torch device 0's view.
+        events: list[tuple[str | None, str | None, str | None]] = []
+
+        def fake_is_available() -> bool:
+            events.append((
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+                os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+                os.environ.get("CUDA_DEVICE_ORDER"),
+            ))
+            return True
+
+        fake_smi = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout="GPU-phys-3333-uuid\n", stderr="",
+        )
+        gpu_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        gpu_queue.put("3")
+        settings = walkforward._worker_settings()
+        stderr_buf = io.StringIO()
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch.object(walkforward, "_exit_with_parent", return_value=None), \
+                mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
+                mock.patch.object(torch.cuda, "is_available", side_effect=fake_is_available), \
+                mock.patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(uuid="wrong-torch-device-0-uuid"),
+                ), \
+                mock.patch.object(walkforward.subprocess, "run", return_value=fake_smi) as smi_run, \
+                redirect_stderr(stderr_buf):
+            walkforward._start_spawned_worker(
+                settings,
+                os.getpid(),
+                gpu_queue,  # type: ignore[arg-type]
+                "/tmp/nvidia-mps-",
+                None,
+            )
+            self.assertIsNone(walkforward._init_error)
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "0")
+            self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")
+            self.assertEqual(os.environ.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
+            # Even with cached UUID cleared, _worker_gpu_metadata must still query physical GPU 3 via nvidia-smi.
+            walkforward._worker_gpu_uuid = None
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
+
+        self.assertEqual(events, [("0", "/tmp/nvidia-mps-3", "PCI_BUS_ID")])
+        self.assertGreaterEqual(smi_run.call_count, 2)
+        for call in smi_run.call_args_list:
+            cmd = call.args[0]
+            self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "3"])
+        expected_line = f"worker {os.getpid()} gpu 3 uuid phys-3333-uuid"
         self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
 
     def test_already_initialised_cuda_is_refused(self) -> None:
@@ -629,6 +703,81 @@ print(json.dumps(rows))
         rows = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertEqual(sorted(row[1] for row in rows), ["2", "5"])
         self.assertEqual([row[2] for row in rows], ["PCI_BUS_ID", "PCI_BUS_ID"])
+
+    def test_run_matrix_workers_one_cuda_with_pinning_env_uses_pinned_spawn_path(self) -> None:
+        from test_model_walkforward import inputs, spec
+
+        sentinel_result: object = ("sentinel-fit-result",)
+        captured: list[dict[str, object]] = []
+
+        class StubFuture:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def result(self, timeout: float | None = None) -> bytes:
+                return self._payload
+
+        class StubPool:
+            def __init__(
+                self,
+                max_workers: int,
+                *,
+                mp_context: object = None,
+                initializer: object = None,
+                initargs: tuple[object, ...] = (),
+            ) -> None:
+                gpu_q = initargs[2]
+                queued = gpu_q.get() if gpu_q is not None else None
+                captured.append({
+                    "max_workers": max_workers,
+                    "initializer": initializer,
+                    "queued_gpu": queued,
+                    "mps_pipe_prefix": initargs[3],
+                })
+
+            def submit(self, fn: object, *args: object) -> StubFuture:
+                return StubFuture(pickle.dumps((True, [sentinel_result])))
+
+            def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+                pass
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("ABACUS_WORKER_GPUS", "ABACUS_MPS_PIPE_PREFIX", "CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY")
+        }
+        # 1. workers=1 + device="cuda" + ABACUS_WORKER_GPUS="2" -> takes spawned pinned pool path.
+        with mock.patch.dict(os.environ, {**clean_env, "ABACUS_WORKER_GPUS": "2"}, clear=True), \
+                mock.patch.object(walkforward, "_spawn_reruns_main", return_value=False), \
+                mock.patch.object(walkforward, "ProcessPoolExecutor", StubPool):
+            out = walkforward.run_matrix([spec()], lambda key: inputs(key[0], key[1]), workers=1, device="cuda")
+        self.assertEqual(out, (sentinel_result,))
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["max_workers"], 1)
+        self.assertIs(captured[0]["initializer"], walkforward._start_spawned_worker)
+        self.assertEqual(captured[0]["queued_gpu"], "2")
+        self.assertIsNone(captured[0]["mps_pipe_prefix"])
+
+        # 2. workers=1 + device="cuda" + ABACUS_MPS_PIPE_PREFIX alone -> enters spawn path and refuses.
+        with mock.patch.dict(os.environ, {**clean_env, "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}, clear=True), \
+                mock.patch.object(walkforward, "_spawn_reruns_main", return_value=False):
+            with self.assertRaisesRegex(ValueError, "ABACUS_MPS_PIPE_PREFIX"):
+                walkforward.run_matrix([spec()], lambda key: inputs(key[0], key[1]), workers=1, device="cuda")
+
+        # 3. workers=1 + device="cuda" with neither env var set -> stays on map_forked (no spawn).
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch.object(walkforward, "_map_spawned") as spawned, \
+                mock.patch.object(walkforward, "fit_one", return_value=sentinel_result):
+            out_unpinned = walkforward.run_matrix([spec()], lambda key: inputs(key[0], key[1]), workers=1, device="cuda")
+        self.assertEqual(out_unpinned, (sentinel_result,))
+        spawned.assert_not_called()
+
+        # 4. workers=1 + device="cpu" with ABACUS_WORKER_GPUS="2" -> stays on map_forked (no spawn).
+        with mock.patch.dict(os.environ, {**clean_env, "ABACUS_WORKER_GPUS": "2"}, clear=True), \
+                mock.patch.object(walkforward, "_map_spawned") as spawned, \
+                mock.patch.object(walkforward, "fit_one", return_value=sentinel_result):
+            out_cpu = walkforward.run_matrix([spec()], lambda key: inputs(key[0], key[1]), workers=1, device="cpu")
+        self.assertEqual(out_cpu, (sentinel_result,))
+        spawned.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -119,8 +119,8 @@ print(json.dumps({{
             # Shared payload and GPU/MPS pinning survive the rebuild on every item.
             for row in results:
                 self.assertEqual(row[2], {"tag": "rebuild-shared", "vals": [1, 2, 3]})
-                self.assertIn(row[3], ("2", "5"))
-                self.assertEqual(row[4], f"/tmp/nvidia-mps-{row[3]}")
+                self.assertEqual(row[3], "0")
+                self.assertIn(row[4], ("/tmp/nvidia-mps-2", "/tmp/nvidia-mps-5"))
             # Earlier-yielded items (0 and 1) must NOT be refitted.
             counts = _call_counts(state_dir, 6)
             self.assertEqual(counts[0], 1, f"item 0 refitted: {counts}")
@@ -622,12 +622,20 @@ class CudaProbeLifecycleTests(unittest.TestCase):
         def fake_exit(code: int) -> None:
             raise _Exited(code)
 
-        for label, gpu_id, expected_target in (("pinned_gpu", "3", "GPU 3"), ("default_gpu", None, "GPU default")):
+        for label, gpu_id, mps_prefix, expected_visible, expected_pipe, expected_target in (
+            ("pinned_gpu_mps", "3", "/tmp/nvidia-mps-", "0", "/tmp/nvidia-mps-3", "GPU 3"),
+            ("pinned_gpu_no_mps", "3", None, "3", None, "GPU 3"),
+            ("default_gpu", None, None, None, None, "GPU default"),
+        ):
             with self.subTest(case=label, mode="success"):
-                seen_order: list[str | None] = []
+                seen_env: list[tuple[str | None, str | None, str | None]] = []
 
                 def fake_probe(_: int) -> float:
-                    seen_order.append(os.environ.get("CUDA_DEVICE_ORDER"))
+                    seen_env.append((
+                        os.environ.get("CUDA_VISIBLE_DEVICES"),
+                        os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+                        os.environ.get("CUDA_DEVICE_ORDER"),
+                    ))
                     return 2.0
 
                 clean_env = {
@@ -641,9 +649,9 @@ class CudaProbeLifecycleTests(unittest.TestCase):
                         mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit), \
                         redirect_stderr(stderr_buf):
                     with self.assertRaises(_Exited) as caught:
-                        walkforward._run_cuda_probe_child(gpu_id, None)
+                        walkforward._run_cuda_probe_child(gpu_id, mps_prefix)
                 self.assertEqual(caught.exception.code, 0)
-                self.assertEqual(seen_order, ["PCI_BUS_ID"])
+                self.assertEqual(seen_env, [(expected_visible, expected_pipe, "PCI_BUS_ID")])
                 self.assertEqual(stderr_buf.getvalue(), "")
 
             with self.subTest(case=label, mode="exception"):
@@ -658,7 +666,7 @@ class CudaProbeLifecycleTests(unittest.TestCase):
                         mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit), \
                         redirect_stderr(stderr_buf):
                     with self.assertRaises(_Exited) as caught:
-                        walkforward._run_cuda_probe_child(gpu_id, None)
+                        walkforward._run_cuda_probe_child(gpu_id, mps_prefix)
                 self.assertEqual(caught.exception.code, 1)
                 lines = stderr_buf.getvalue().splitlines()
                 self.assertEqual(len(lines), 1, stderr_buf.getvalue())
