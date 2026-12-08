@@ -27,20 +27,13 @@ def check_device(device: str) -> None:
 def _nvml_driver_version() -> str | None:
     try:
         nvml = importlib.import_module("pynvml")
-    except ImportError:
-        return None
-    raw_err = getattr(nvml, "NVMLError", RuntimeError)
-    nvml_err: type[BaseException] = (
-        raw_err if isinstance(raw_err, type) and issubclass(raw_err, BaseException) else RuntimeError
-    )
-    try:
         nvml.nvmlInit()
         try:
             version = nvml.nvmlSystemGetDriverVersion()
         finally:
             nvml.nvmlShutdown()
         return version.decode() if isinstance(version, bytes) else str(version)
-    except (nvml_err, OSError, RuntimeError, AttributeError, UnicodeDecodeError):
+    except Exception:  # noqa: BLE001  # best-effort NVML lookup; fall back to nvidia-smi
         return None
 
 
@@ -54,7 +47,7 @@ def _driver_version() -> str | None:
                               capture_output=True, text=True, check=True, timeout=30)
         lines = done.stdout.strip().splitlines()
         return lines[0].strip() or None if lines else None
-    except (OSError, subprocess.SubprocessError):
+    except Exception:  # noqa: BLE001  # best-effort nvidia-smi lookup; return None on any error
         return None
 
 

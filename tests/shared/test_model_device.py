@@ -19,6 +19,8 @@ from unittest import mock
 
 import torch
 from _spawn_probe import run_pool_script
+from test_model_walkforward import bits, inputs, setUpModule, spec, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
+
 from abacus_core.model import device as device_path
 from abacus_core.model import walkforward
 from abacus_core.model.artefacts import prereg_digest, read_fit, write_fit
@@ -30,7 +32,6 @@ from abacus_core.model.walkforward import (
     map_forked,
     run_matrix,
 )
-from test_model_walkforward import bits, inputs, setUpModule, spec, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
 
 READY = {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}
 
@@ -136,6 +137,36 @@ class DeviceClassTests(unittest.TestCase):
         with (
             mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError),
             mock.patch.object(device_path.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")),
+        ):
+            self.assertIsNone(device_path._driver_version())
+
+    def test_driver_version_best_effort_boundary_falls_back_on_import_oserror_init_valueerror_and_smi_unicode(self):
+        smi_ok = subprocess.CompletedProcess([], 0, "580.12\n", "")
+        with (
+            mock.patch.object(device_path.importlib, "import_module", side_effect=OSError("libnvidia-ml.so missing")),
+            mock.patch.object(device_path.subprocess, "run", return_value=smi_ok) as run,
+        ):
+            self.assertEqual(device_path._driver_version(), "580.12")
+            self.assertEqual(run.call_count, 1)
+
+        class ValueErrorNvml:
+            nvmlInit = staticmethod(lambda: (_ for _ in ()).throw(ValueError("bad nvml state")))
+            nvmlShutdown = staticmethod(lambda: None)
+
+        with (
+            mock.patch.object(device_path.importlib, "import_module", return_value=ValueErrorNvml),
+            mock.patch.object(device_path.subprocess, "run", return_value=smi_ok) as run,
+        ):
+            self.assertEqual(device_path._driver_version(), "580.12")
+            self.assertEqual(run.call_count, 1)
+
+        with (
+            mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError),
+            mock.patch.object(
+                device_path.subprocess,
+                "run",
+                side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+            ),
         ):
             self.assertIsNone(device_path._driver_version())
 

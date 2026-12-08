@@ -587,7 +587,7 @@ def _outcome(call: Callable[[], object]) -> bytes:
         try:
             same = pickle.loads(pickle.dumps(error))  # noqa: S301  # round-trips exception just pickled in this process
             carried = same if type(same) is type(error) and str(same) == str(error) else None
-        except (pickle.PickleError, TypeError, AttributeError, EOFError, ValueError, LookupError, RuntimeError):
+        except Exception:  # noqa: BLE001  # fallback to WorkerError text when custom exception reducer fails
             carried = None
         return pickle.dumps((False, carried, f"{type(error).__qualname__}: {error}", text))
 

@@ -738,6 +738,20 @@ print(json.dumps({"alive": alive, "exitcode": proc.exitcode}))
             r"^CUDA probe failed on GPU 999: (?:RuntimeError|AssertionError): \S+",
         )
 
+    def test_outcome_preserves_original_error_when_exception_reducer_raises_oserror(self) -> None:
+        class _UnpicklableError(Exception):
+            def __reduce__(self) -> tuple[object, ...]:
+                raise OSError("cannot serialize")
+
+        def fail() -> object:
+            raise _UnpicklableError("NVML unavailable")
+
+        payload = walkforward._outcome(fail)
+        with self.assertRaises(walkforward.WorkerError) as caught:
+            walkforward._unwrap(payload)
+        self.assertIn("NVML unavailable", str(caught.exception))
+        self.assertTrue(walkforward._is_pool_infra_error(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

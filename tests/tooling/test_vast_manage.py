@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1324,7 +1324,7 @@ class LifecycleTests(unittest.TestCase):
 
     # --- post-create cost visibility and failure messaging ---
 
-    T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 
     def ready_state(self, **extra: object) -> dict[str, object]:
         state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
@@ -2610,7 +2610,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                 holder.stderr.close()
 
     def test_credit_gate_includes_other_running_boxes_remaining_burn(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         # Other running box: $10/h with 4h remaining until runtime_deadline -> $40 remaining burn.
         head_cfg = valid_config()
         head_cfg["label"] = "head"
@@ -2671,7 +2671,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 40.0)
 
     def test_credit_gate_counts_overdue_ready_box_with_conservative_floor(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         head_cfg = valid_config()
         head_cfg["label"] = "overdue"
         head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
@@ -2718,7 +2718,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 60.0)
 
     def test_credit_gate_counts_uncertain_and_failed_readiness_boxes_with_conservative_floor(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         offer = valid_offer(id=912345, dph_total=10.0)
         uncertain_statuses = (
             "stop_uncertain",
@@ -2780,7 +2780,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
                     box_path.unlink(missing_ok=True)
 
     def test_credit_gate_uses_running_since_fallback_when_deadline_missing(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         legacy_cfg = valid_config()
         legacy_cfg["label"] = "legacy"
         legacy_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
@@ -2829,7 +2829,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertIn("other_running_burn=$60.00", err2)
 
     def test_credit_gate_scans_default_state_dir_when_creating_with_custom_state_file(self) -> None:
-        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         # Running box lives in DEFAULT_STATE.parent (~/.abacus/vast/head.json): 4h * $10/h = $40 remaining burn.
         head_cfg = valid_config()
         head_cfg["label"] = "head"
@@ -2983,6 +2983,21 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         self.assertIn("PASS", err_ok)
         self.assertIn("15.00", err_ok)
         self.assertTrue(json.loads(out_ok)["created"])
+
+    def test_manage_py_is_python_3_9_compatible_without_datetime_utc(self) -> None:
+        source = MODULE_PATH.read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"from datetime import[^\n]*\bUTC\b")
+        self.assertNotIn("datetime.UTC", source)
+        host_py3 = Path("/usr/bin/python3")
+        if host_py3.is_file():
+            done = subprocess.run(
+                [str(host_py3), str(MODULE_PATH), "--help"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
 
 
 if __name__ == "__main__":
