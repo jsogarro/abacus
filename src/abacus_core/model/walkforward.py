@@ -804,8 +804,10 @@ def _pin_worker_gpu(gpu_id: str, mps_pipe_prefix: str | None) -> None:
         raise RuntimeError(
             f"CUDA_MPS_PIPE_DIRECTORY={existing_pipe!r} does not match GPU id {gpu_id!r}"
         )
+    use_mps = mps_pipe_prefix is not None or existing_pipe is not None
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
+    # Per-GPU MPS daemons launch with CUDA_VISIBLE_DEVICES=i and remap their GPU to client ordinal 0.
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0" if use_mps else gpu_id
 
 
 def _spawned_shared() -> object:
@@ -856,8 +858,9 @@ def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
             gpu_ref = first or "0"
     if _worker_gpu_id is not None and _worker_gpu_uuid is not None:
         return gpu_index, _worker_gpu_uuid
-    uuid_str: str | None = None
-    if torch.cuda.is_available():
+    mps_active = bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip())
+    uuid_str: str | None = _query_gpu_uuid_nvidia_smi(gpu_ref) if mps_active else None
+    if uuid_str is None and torch.cuda.is_available():
         try:
             raw_uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
             if raw_uuid is not None:
@@ -866,7 +869,7 @@ def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
                     uuid_str = text
         except (RuntimeError, AssertionError, AttributeError):
             uuid_str = None
-    if uuid_str is None:
+    if uuid_str is None and not mps_active:
         uuid_str = _query_gpu_uuid_nvidia_smi(gpu_ref)
     if _worker_gpu_id is not None and uuid_str is not None:
         _worker_gpu_uuid = uuid_str
@@ -899,9 +902,13 @@ def _start_spawned_worker(
             _worker_gpu_id = gpu_id
         _init_spawned_worker(settings)
         if gpu_id is not None and torch.cuda.is_available():
-            uuid = str(torch.cuda.get_device_properties(0).uuid)
-            _worker_gpu_uuid = uuid.strip() or None
-            print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)
+            mps_active = mps_pipe_prefix is not None or bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip())
+            uuid = _query_gpu_uuid_nvidia_smi(gpu_id) if mps_active else None
+            if uuid is None:
+                uuid = str(torch.cuda.get_device_properties(0).uuid).strip() or None
+            _worker_gpu_uuid = uuid
+            if uuid is not None:
+                print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)
         if shared_payload is not None:
             _worker_shared = pickle.loads(shared_payload)
     except Exception as error:
@@ -1233,7 +1240,14 @@ def run_matrix(
     if len({spec.network for spec in specs}) > 1:
         raise ValueError("run_matrix refuses a mix of networks")
     groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]
-    spawn = workers > 1 and (_start_method == "spawn" or device == "cuda")
+    pinning_requested = bool(
+        os.environ.get(_WORKER_GPUS_ENV, "").strip()
+        or os.environ.get(_MPS_PIPE_PREFIX_ENV, "").strip()
+    )
+    spawn = (
+        (workers > 1 and (_start_method == "spawn" or device == "cuda"))
+        or (device == "cuda" and pinning_requested)
+    )
 
     def fit_group(group: list[RunSpec]) -> list[FitResult]:
         inputs = inputs_for(_run_key(group[0]))

@@ -3300,7 +3300,8 @@ either is missing or when determinism is set to `warn_only`.
   fits the groups in worker processes; the results are bit-identical to
   `workers=1` and arrive in spec order. `device` and `freeze_digest` go to every `fit_one`. On
   the CPU the workers are forked through `map_forked` and `inputs_for` runs in
-  them. On CUDA they are spawned (D-083): `inputs_for` stays in the parent
+  them. On CUDA with `workers > 1` (or `workers == 1` when `ABACUS_WORKER_GPUS` or
+  `ABACUS_MPS_PIPE_PREFIX` is set) they are spawned (D-083): `inputs_for` stays in the parent
   (so it may be a closure), which builds each group's `FoldInputs` as the
   workers take them, with at most `2 * workers` groups in flight, sends them
   to the top-level `_fit_group_spawned` as plain pickle bytes, and prints
@@ -3316,8 +3317,11 @@ either is missing or when determinism is set to `warn_only`.
   is refused like a script. When `ABACUS_WORKER_GPUS` (comma-separated GPU ids) is set,
   if `CUDA_VISIBLE_DEVICES` is also set in the parent every id must appear in it (else
   `ValueError` before spawning); spawned workers receive ids round-robin in the pool initializer and set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES`
-  (and `CUDA_MPS_PIPE_DIRECTORY=<prefix><id>` when `ABACUS_MPS_PIPE_PREFIX` is set) before any
-  CUDA call, refusing a mismatched pipe directory as `WorkerSetupError` and logging
+  (`0` together with `CUDA_MPS_PIPE_DIRECTORY=<prefix><id>` when `ABACUS_MPS_PIPE_PREFIX` or an
+  MPS pipe is set, because per-GPU MPS daemons remap their GPU to client ordinal `0`; physical `<id>`
+  without MPS) before any
+  CUDA call, refusing a mismatched pipe directory as `WorkerSetupError`, keeping physical `<id>`
+  and its `nvidia-smi -i <id>` UUID under MPS for record metadata and error messages, and logging
   `worker <pid> gpu <id> uuid <uuid>` once to stderr when CUDA is available; leaving the env unset
   preserves single-visibility behaviour. `_map_spawned` also accepts an optional `shared` object
   pickled once into the initializer and read by workers through `_spawned_shared()`. On
