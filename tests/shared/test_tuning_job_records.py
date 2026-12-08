@@ -1743,13 +1743,25 @@ class CliRecordDirTests(unittest.TestCase):
                 raise RecordedBenchmarkError("missing benchmarks-test panel")
             return mock.MagicMock()
 
-        with mock.patch("abacus_core.recorded_benchmarks.validation_target_digest", return_value="d" * 64), \
-                mock.patch("abacus_core.recorded_benchmarks.read_benchmark_freeze", return_value=mock.MagicMock(digest="f" * 64, configs={})), \
-                mock.patch("abacus_core.recorded_benchmarks.benchmark_status_from_harness", return_value=[fake_row.to_dict()]), \
-                mock.patch("abacus_core.recorded_benchmarks.load_recorded_benchmarks", side_effect=validation_only_loader) as load_panels:
-            rows = cli._benchmarks_for_validation("/tmp/val-only-bench", fake_bundle, fake_v1)
-        self.assertEqual(rows, (fake_row,))
-        self.assertEqual(load_panels.call_args.kwargs["periods"], ("validation",))
+        with tempfile.TemporaryDirectory() as tmp:
+            val_only_root = Path(tmp) / "val-only-bench"
+            (val_only_root / "panels" / "benchmarks-validation").mkdir(parents=True)
+            full_root = Path(tmp) / "full-bench"
+            (full_root / "panels" / "benchmarks-validation").mkdir(parents=True)
+            (full_root / "panels" / "benchmarks-test").mkdir(parents=True)
+
+            with mock.patch("abacus_core.recorded_benchmarks.validation_target_digest", return_value="d" * 64), \
+                    mock.patch("abacus_core.recorded_benchmarks.read_benchmark_freeze", return_value=mock.MagicMock(digest="f" * 64, configs={})), \
+                    mock.patch("abacus_core.recorded_benchmarks.benchmark_status_from_harness", return_value=[fake_row.to_dict()]), \
+                    mock.patch("abacus_core.recorded_benchmarks.load_recorded_benchmarks", side_effect=validation_only_loader) as load_panels:
+                rows = cli._benchmarks_for_validation(str(val_only_root), fake_bundle, fake_v1)
+                self.assertEqual(rows, (fake_row,))
+                self.assertEqual(load_panels.call_args.kwargs["periods"], ("validation",))
+
+                # When panels/benchmarks-test exists, both periods are verified so altered test panels and freeze mismatches are refused.
+                with self.assertRaisesRegex(RecordedBenchmarkError, "missing benchmarks-test panel"):
+                    cli._benchmarks_for_validation(str(full_root), fake_bundle, fake_v1)
+                self.assertEqual(load_panels.call_args.kwargs["periods"], ("validation", "test"))
 
 
 if __name__ == "__main__":
