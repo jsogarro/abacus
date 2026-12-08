@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import ast
 import contextlib
+import inspect
 import json
+import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -677,9 +681,11 @@ class VastHardeningTests(unittest.TestCase):
         self.assertTrue(lines[1].startswith("2026-12-07T18:05:00Z "))
         self.assertIn("Failed to initialize NVML", lines[1])
 
-    def test_mps_start_emits_nothing_without_mps_and_n_distinct_daemons_with_mps(self) -> None:
-        self.assertEqual(MODULE.mps_start_commands("abacus-v21", 4), [])
-        self.assertEqual(MODULE.mps_start_commands("abacus-v21", 4, mps=False), [])
+    def test_mps_start_refuses_without_mps_and_emits_n_distinct_daemons_with_mps(self) -> None:
+        with self.assertRaisesRegex(MODULE.NotebookError, "--mps"):
+            MODULE.mps_start_commands("abacus-v21", 4)
+        with self.assertRaisesRegex(MODULE.NotebookError, "--mps"):
+            MODULE.mps_start_commands("abacus-v21", 4, mps=False)
 
         commands = MODULE.mps_start_commands("abacus-v21", 4, mps=True)
         self.assertEqual(len(commands), 4)
@@ -688,15 +694,62 @@ class VastHardeningTests(unittest.TestCase):
         for i, cmd in enumerate(commands):
             self.assertEqual(cmd[:2], ["docker", "exec"])
             self.assertIn("abacus-v21", cmd)
-            envs = [cmd[j + 1] for j, part in enumerate(cmd) if part == "--env"]
-            self.assertIn(f"CUDA_VISIBLE_DEVICES={i}", envs)
-            self.assertIn(f"CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-{i}", envs)
-            self.assertIn(f"CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-mps-log-{i}", envs)
-            pipe_dirs.add(f"/tmp/nvidia-mps-{i}")
-            log_dirs.add(f"/tmp/nvidia-mps-log-{i}")
+            env_map = dict(
+                cmd[j + 1].split("=", 1) for j, part in enumerate(cmd) if part == "--env"
+            )
+            self.assertEqual(env_map.get("CUDA_VISIBLE_DEVICES"), str(i))
+            self.assertEqual(env_map.get("CUDA_MPS_PIPE_DIRECTORY"), f"{MODULE.MPS_PIPE_PREFIX}{i}")
+            self.assertEqual(env_map.get("CUDA_MPS_LOG_DIRECTORY"), f"{MODULE.MPS_LOG_PREFIX}{i}")
+            pipe_dirs.add(env_map["CUDA_MPS_PIPE_DIRECTORY"])
+            log_dirs.add(env_map["CUDA_MPS_LOG_DIRECTORY"])
             self.assertIn("nvidia-cuda-mps-control -d", " ".join(cmd))
         self.assertEqual(len(pipe_dirs), 4)
         self.assertEqual(len(log_dirs), 4)
+
+    def test_mps_pipe_prefix_matches_walkforward_worker_pinning(self) -> None:
+        walkforward_path = Path(__file__).resolve().parents[2] / "src/abacus_core/model/walkforward.py"
+        try:
+            from abacus_core.model import walkforward as wf
+            mps_env_name = wf._MPS_PIPE_PREFIX_ENV
+            mps_pipe_prefix_fn = wf._mps_pipe_prefix
+            pin_worker_gpu_fn = wf._pin_worker_gpu
+        except ModuleNotFoundError:
+            tree = ast.parse(walkforward_path.read_text(encoding="utf-8"), filename=str(walkforward_path))
+            wanted = {
+                "_WORKER_GPUS_ENV", "_MPS_PIPE_PREFIX_ENV",
+                "_mps_pipe_prefix", "_pipe_dir_matches_gpu", "_pin_worker_gpu",
+            }
+            selected: list[ast.stmt] = []
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                    selected.append(node)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted:
+                    selected.append(node)
+            fake_torch = type("FakeTorch", (), {"cuda": type("FakeCuda", (), {"is_initialized": staticmethod(lambda: False)})()})()
+            ns: dict[str, object] = {"os": os, "re": re, "torch": fake_torch, "Final": object}
+            exec(compile(ast.Module(body=selected, type_ignores=[]), str(walkforward_path), "exec"), ns)
+            mps_env_name = ns["_MPS_PIPE_PREFIX_ENV"]
+            mps_pipe_prefix_fn = ns["_mps_pipe_prefix"]
+            pin_worker_gpu_fn = ns["_pin_worker_gpu"]
+
+        self.assertIn(mps_env_name, MODULE.FORWARDED_VARS)
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, {}, clear=True):
+            launch_cmd = MODULE.detached_command(self.root, "abacus-v21", mps=True)
+        launch_env = dict(
+            launch_cmd[j + 1].split("=", 1) for j, part in enumerate(launch_cmd) if part == "--env"
+        )
+        start_cmds = MODULE.mps_start_commands("abacus-v21", 4, mps=True)
+        stop_cmds = MODULE.mps_stop_commands("abacus-v21", 4)
+        for i in range(4):
+            start_env = dict(start_cmds[i][j + 1].split("=", 1) for j, part in enumerate(start_cmds[i]) if part == "--env")
+            stop_env = dict(stop_cmds[i][j + 1].split("=", 1) for j, part in enumerate(stop_cmds[i]) if part == "--env")
+            with mock.patch.dict(os.environ, {mps_env_name: launch_env[mps_env_name]}, clear=True):
+                prefix = mps_pipe_prefix_fn(has_worker_gpus=True)
+                pin_worker_gpu_fn(str(i), prefix)
+                worker_pipe = os.environ["CUDA_MPS_PIPE_DIRECTORY"]
+            self.assertEqual(worker_pipe, start_env["CUDA_MPS_PIPE_DIRECTORY"])
+            self.assertEqual(worker_pipe, stop_env["CUDA_MPS_PIPE_DIRECTORY"])
 
     def test_mps_stop_sends_quit_to_each_gpu_daemon(self) -> None:
         commands = MODULE.mps_stop_commands("abacus-v21", 3)
@@ -706,16 +759,78 @@ class VastHardeningTests(unittest.TestCase):
             self.assertIn("abacus-v21", cmd)
             envs = [cmd[j + 1] for j, part in enumerate(cmd) if part == "--env"]
             self.assertIn(f"CUDA_VISIBLE_DEVICES={i}", envs)
-            self.assertIn(f"CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-{i}", envs)
+            self.assertIn(f"CUDA_MPS_PIPE_DIRECTORY={MODULE.MPS_PIPE_PREFIX}{i}", envs)
             joined = " ".join(cmd)
             self.assertIn("quit", joined)
             self.assertIn("nvidia-cuda-mps-control", joined)
 
-    def test_cli_mps_start_emits_no_commands_without_mps_flag(self) -> None:
-        with mock.patch.object(MODULE.subprocess, "run") as run:
+    def test_cli_mps_start_refuses_without_mps_flag(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run") as run, \
+                contextlib.redirect_stderr(__import__("io").StringIO()) as err:
             code = MODULE.main(["mps-start", "4", "--container", "abacus-v21"])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
+        self.assertIn("--mps", err.getvalue())
         run.assert_not_called()
+
+    def test_forwards_worker_gpus_and_mps_pipe_prefix_into_container(self) -> None:
+        env = {
+            "ABACUS_WORKER_GPUS": "0,1,2,3",
+            "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+            "UNAPPROVED_VAR": "secret",
+        }
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, env, clear=True):
+            self.assertEqual(MODULE.forwarded_settings(), {
+                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
+                "ABACUS_WORKER_GPUS": "0,1,2,3",
+            })
+            for command in (
+                MODULE.docker_command(self.root, 8888),
+                MODULE.execute_command(self.root, "run-1"),
+                MODULE.detached_command(self.root, "abacus-v21"),
+            ):
+                opts = command[:command.index("abacus-gpu:test")]
+                envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
+                self.assertIn("ABACUS_WORKER_GPUS=0,1,2,3", envs)
+                self.assertIn("ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-", envs)
+                self.assertFalse(any(e.startswith("UNAPPROVED_VAR=") for e in envs))
+
+    def test_mps_launch_sets_mps_pipe_prefix_and_refuses_mismatch(self) -> None:
+        self.assertEqual(MODULE.MPS_PIPE_PREFIX, "/tmp/nvidia-mps-")
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, {}, clear=True):
+            command = MODULE.detached_command(self.root, "abacus-v21", mps=True)
+        opts = command[:command.index("abacus-gpu:test")]
+        envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
+        self.assertIn("ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-", envs)
+
+        # Matching caller value is accepted once without duplication.
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"}, clear=True):
+            command = MODULE.detached_command(self.root, "abacus-v21", mps=True)
+        opts = command[:command.index("abacus-gpu:test")]
+        envs = [opts[i + 1] for i, part in enumerate(opts) if part == "--env"]
+        self.assertEqual(
+            [e for e in envs if e.startswith("ABACUS_MPS_PIPE_PREFIX=")],
+            ["ABACUS_MPS_PIPE_PREFIX=/tmp/nvidia-mps-"],
+        )
+
+        # Mismatched caller value is refused before launch.
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()), \
+                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/other-mps-"}, clear=True):
+            with self.assertRaisesRegex(MODULE.NotebookError, "ABACUS_MPS_PIPE_PREFIX"):
+                MODULE.detached_command(self.root, "abacus-v21", mps=True)
+
+        with mock.patch.object(MODULE.subprocess, "run", return_value=self._inspect_ok()) as run, \
+                mock.patch.dict(MODULE.os.environ, {"ABACUS_MPS_PIPE_PREFIX": "/tmp/other-mps-"}, clear=True), \
+                contextlib.redirect_stderr(__import__("io").StringIO()) as err:
+            code = MODULE.main(["launch", "--root", str(self.root), "--name", "abacus-v21", "--mps", "--gpus", "2"])
+        self.assertEqual(code, 1)
+        self.assertIn("ABACUS_MPS_PIPE_PREFIX", err.getvalue())
+        self.assertEqual(run.call_count, 1)  # only image inspect; neither docker run nor mps-start ran
+
+    def test_detached_command_does_not_expose_unused_network_parameter(self) -> None:
+        self.assertNotIn("network", inspect.signature(MODULE.detached_command).parameters)
 
     def test_cli_mps_start_and_stop_and_h4_proof_dispatch(self) -> None:
         ok = subprocess.CompletedProcess([], 0, "", "")
@@ -744,10 +859,14 @@ class VastHardeningTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)  # inspect + docker run; no MPS
 
         with mock.patch.object(MODULE.subprocess, "run", side_effect=[self._inspect_ok(), ok, ok, ok]) as run, \
-                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev):
+                mock.patch.object(MODULE, "DEV_DIR", self.fake_dev), \
+                mock.patch.dict(MODULE.os.environ, {}, clear=True):
             code = MODULE.main(["launch", "--root", str(self.root), "--name", "abacus-v21", "--mps", "--gpus", "2"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_count, 4)  # inspect + docker run + 2 MPS daemons
+        launch_cmd = run.call_args_list[1].args[0]
+        launch_envs = [launch_cmd[i + 1] for i, part in enumerate(launch_cmd) if part == "--env"]
+        self.assertIn(f"ABACUS_MPS_PIPE_PREFIX={MODULE.MPS_PIPE_PREFIX}", launch_envs)
 
 
 if __name__ == "__main__":
