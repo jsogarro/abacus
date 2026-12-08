@@ -1228,15 +1228,18 @@ class JointExecutionCellsTest(unittest.TestCase):
             ["os.environ.get('ABACUS_6A_FULL') == '1' and os.environ.get('ABACUS_6A_SENTINEL') != '1'"],
         )
 
-        # With ABACUS_6A_SENTINEL=1, the 6a.EXE full-run branch is skipped while t6a_aux stays built.
+        # With ABACUS_6A_SENTINEL=1, the 6a.EXE full-run branch is skipped while t6a_aux stays built;
+        # combining ABACUS_6A_FULL=1 and ABACUS_6A_SENTINEL=1 is rejected upfront by the authority cell.
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
-        seen, _, namespace, printed = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1", **FROZEN}, matrix)
+        seen, _, namespace, printed = self.drive({"ABACUS_6A_SENTINEL": "1"}, matrix)
         self.assertIsNone(seen.specs)
         self.assertEqual(seen.frames, [])
         self.assertEqual(seen.built, [])
         self.assertEqual(seen.aux_calls, [])
         self.assertIn("6a.EXE: skipped", printed)
         self.assertIsNotNone(namespace["t6a_aux"])
+        with self.assertRaisesRegex(ValueError, "ABACUS_6A_SENTINEL"):
+            self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1", **FROZEN}, matrix)
 
     def test_6a_aux_labels_built_before_the_fork(self):
         from abacus_core.model.run_specs import enumerate_runs
@@ -1756,6 +1759,17 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
 
         with self.assertRaisesRegex(oos.FreezeViolation, "stale freeze"):
             test_period({"ABACUS_6A_FULL": "1", **FROZEN}, refuse)
+
+        calls.clear()
+        self.assertFalse(test_period({"ABACUS_6A_SENTINEL": "1"}))
+        self.assertEqual(calls, [])
+        for combo in (
+            {"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1", **FROZEN},
+            {"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1"},
+        ):
+            with self.subTest(combo=sorted(combo)), self.assertRaisesRegex(ValueError, "ABACUS_6A_SENTINEL"):
+                test_period(combo)
+        self.assertEqual(calls, [])
 
     def test_every_benchmark_refits_its_test_folds_only_with_the_test_authority(self):
         import ast

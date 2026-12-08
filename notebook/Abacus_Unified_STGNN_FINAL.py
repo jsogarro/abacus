@@ -4392,6 +4392,8 @@ from abacus_core.tuning.oos import load_authority
 
 T6A_TEST_PERIOD = False
 T6A_FREEZE_RECORD = None
+if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_SENTINEL") == "1":
+    raise ValueError("ABACUS_6A_FULL=1 cannot be combined with ABACUS_6A_SENTINEL=1")
 if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD", "test") == "test":
     if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
         raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
