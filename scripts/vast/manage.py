@@ -1267,6 +1267,7 @@ def _verify_output_marker(
         raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} is unreadable") from error
     recorded_instance: int | None = None
     recorded_run: str | None = None
+    recorded_provenance: str | None = None
     manifest_count = 0
     for raw in content.splitlines():
         line = raw.strip()
@@ -1287,6 +1288,10 @@ def _verify_output_marker(
                 if not SAFE_RUN_NAME.fullmatch(candidate_run):
                     raise PlanError(f"destroy refused: invalid run name in VERIFIED manifest ({marker})")
                 recorded_run = candidate_run
+            elif header == "provenance: missing":
+                if recorded_provenance is not None:
+                    raise PlanError(f"destroy refused: duplicate provenance header in VERIFIED manifest ({marker})")
+                recorded_provenance = "missing"
             else:
                 raise PlanError(f"destroy refused: unexpected header in VERIFIED manifest ({marker})")
             continue
