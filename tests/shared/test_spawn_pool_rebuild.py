@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import functools
+import io
 import json
+import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -387,7 +390,9 @@ print(json.dumps({{"raised": raised, "probe_calls": len(probe_calls)}}))
             )
             self.assertEqual(done.returncode, 0, done.stderr[-2000:])
             out = json.loads(done.stdout.strip().splitlines()[-1])
-            self.assertEqual(out["raised"], ["RuntimeError", "Can't initialize NVML"])
+            self.assertEqual(out["raised"][0], "RuntimeError")
+            self.assertIn("Can't initialize NVML", out["raised"][1])
+            self.assertIn("probe failed on GPU default", out["raised"][1])
             self.assertEqual(out["probe_calls"], 1)
             self.assertEqual(_call_counts(state_dir, 3)[0], 1)
             rebuild_lines = [line for line in done.stderr.splitlines() if "rebuild" in line.lower()]
@@ -404,6 +409,34 @@ print(json.dumps({"ok": ok, "parent_cuda_initialized": bool(torch.cuda.is_initia
         out = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertFalse(out["parent_cuda_initialized"])
         self.assertEqual(out["ok"], bool(torch.cuda.is_available()))
+
+    def test_real_probe_child_with_unavailable_cuda_exits_nonzero_and_logs_gpu_to_stderr(self) -> None:
+        for label, probe_call, env, expected_gpu in (
+            ("unusable_gpu_id", 'walkforward._probe_cuda_spawned(("999",))', {}, "999"),
+            ("empty_cuda_visible_devices", "walkforward._probe_cuda_spawned()", {"CUDA_VISIBLE_DEVICES": ""}, "default"),
+        ):
+            with self.subTest(case=label):
+                done = _run_pool_script(
+                    f"""
+ok = {probe_call}
+print(json.dumps({{
+    "ok": ok,
+    "failed_gpu": walkforward._last_probe_failed_gpu,
+    "parent_cuda_initialized": bool(torch.cuda.is_initialized()),
+}}))
+""",
+                    env=env,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+                out = json.loads(done.stdout.strip().splitlines()[-1])
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["failed_gpu"], expected_gpu)
+                self.assertFalse(out["parent_cuda_initialized"])
+                probe_lines = [
+                    line for line in done.stderr.splitlines() if f"CUDA probe failed on GPU {expected_gpu}:" in line
+                ]
+                self.assertEqual(len(probe_lines), 1, done.stderr)
+                self.assertIn("RuntimeError:", probe_lines[0])
 
     def test_cuda_probe_checks_every_gpu_id_and_fails_when_one_is_bad(self) -> None:
         for label, gpu_ids, fail_gpu, expected_ok, expected_probed in (
@@ -458,12 +491,41 @@ print(json.dumps({{"raised": raised}}))
             )
             self.assertEqual(done.returncode, 0, done.stderr[-2000:])
             out = json.loads(done.stdout.strip().splitlines()[-1])
-            self.assertEqual(out["raised"], ["RuntimeError", "Can't initialize NVML"])
+            self.assertEqual(out["raised"][0], "RuntimeError")
+            self.assertIn("Can't initialize NVML", out["raised"][1])
+            self.assertIn("probe failed on GPU 1", out["raised"][1])
             self.assertEqual(_call_counts(state_dir, 3)[0], 1)
             records = [json.loads(p.read_text()) for p in Path(probe_tmp).glob("*.json")]
             self.assertEqual(sorted(r["gpu_id"] for r in records), ["0", "1"])
             rebuild_lines = [line for line in done.stderr.splitlines() if "rebuild" in line.lower()]
             self.assertEqual(rebuild_lines, [], done.stderr)
+
+    def test_broken_process_pool_with_failed_probe_names_failed_gpu_in_reraised_error(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as probe_tmp:
+            state_dir = Path(state_tmp)
+            done = _run_pool_script(
+                f"""
+state_dir = Path({state_tmp!r})
+walkforward._run_cuda_probe_child = probe.fake_cuda_probe_child
+items = [(str(state_dir), i, "exit" if i == 0 else "ok", 1 if i == 0 else 0, None) for i in range(3)]
+raised = None
+try:
+    list(walkforward._map_spawned(probe.rebuild_worker, items, 2, describe=lambda it: f"item {{it[1]}}"))
+except Exception as error:
+    raised = [type(error).__name__, str(error)]
+print(json.dumps({{"raised": raised}}))
+""",
+                env={
+                    "ABACUS_WORKER_GPUS": "0,1",
+                    "ABACUS_FAKE_PROBE_DIR": probe_tmp,
+                    "ABACUS_FAKE_PROBE_FAIL_GPU": "1",
+                },
+            )
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            out = json.loads(done.stdout.strip().splitlines()[-1])
+            self.assertEqual(out["raised"][0], "RuntimeError")
+            self.assertIn("item 0", out["raised"][1])
+            self.assertIn("probe failed on GPU 1", out["raised"][1])
 
 
 class CudaProbeLifecycleTests(unittest.TestCase):
@@ -547,6 +609,57 @@ class CudaProbeLifecycleTests(unittest.TestCase):
         )
         proc.terminate.assert_called_once_with()
         proc.kill.assert_called_once_with()
+
+    def test_probe_child_sets_cuda_device_order_and_prints_one_stderr_line_on_failure(self) -> None:
+        class _Exited(BaseException):
+            def __init__(self, code: int) -> None:
+                self.code = code
+
+        def fake_exit(code: int) -> None:
+            raise _Exited(code)
+
+        for label, gpu_id, expected_target in (("pinned_gpu", "3", "GPU 3"), ("default_gpu", None, "GPU default")):
+            with self.subTest(case=label, mode="success"):
+                seen_order: list[str | None] = []
+
+                def fake_probe(_: int) -> float:
+                    seen_order.append(os.environ.get("CUDA_DEVICE_ORDER"))
+                    return 2.0
+
+                clean_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
+                }
+                stderr_buf = io.StringIO()
+                with mock.patch.dict(os.environ, clean_env, clear=True), \
+                        mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
+                        mock.patch.object(walkforward, "_cuda_probe", side_effect=fake_probe), \
+                        mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit), \
+                        redirect_stderr(stderr_buf):
+                    with self.assertRaises(_Exited) as caught:
+                        walkforward._run_cuda_probe_child(gpu_id, None)
+                self.assertEqual(caught.exception.code, 0)
+                self.assertEqual(seen_order, ["PCI_BUS_ID"])
+                self.assertEqual(stderr_buf.getvalue(), "")
+
+            with self.subTest(case=label, mode="exception"):
+                clean_env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
+                }
+                stderr_buf = io.StringIO()
+                with mock.patch.dict(os.environ, clean_env, clear=True), \
+                        mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
+                        mock.patch.object(walkforward, "_cuda_probe", side_effect=RuntimeError("driver reset\nline2")), \
+                        mock.patch.object(walkforward.os, "_exit", side_effect=fake_exit), \
+                        redirect_stderr(stderr_buf):
+                    with self.assertRaises(_Exited) as caught:
+                        walkforward._run_cuda_probe_child(gpu_id, None)
+                self.assertEqual(caught.exception.code, 1)
+                lines = stderr_buf.getvalue().splitlines()
+                self.assertEqual(len(lines), 1, stderr_buf.getvalue())
+                self.assertIn(expected_target, lines[0])
+                self.assertIn("RuntimeError: driver reset", lines[0])
 
 
 if __name__ == "__main__":

@@ -37,7 +37,8 @@ def run_pool_script(
     merged = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("ABACUS_") and key not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY")
+        if not key.startswith("ABACUS_")
+        and key not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
     }
     for key, value in (env or {}).items():
         if value is None:
@@ -132,6 +133,12 @@ def gpu_env_barrier(item: tuple[str, int]) -> tuple[int, str | None, str | None]
         os.environ.get("CUDA_VISIBLE_DEVICES"),
         os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
     )
+
+
+def gpu_env_order(item: tuple[str, int]) -> tuple[int, str | None, str | None]:
+    """Barrier-synced worker returning (pid, CUDA_VISIBLE_DEVICES, CUDA_DEVICE_ORDER)."""
+    pid, visible, _ = gpu_env_barrier(item)
+    return pid, visible, os.environ.get("CUDA_DEVICE_ORDER")
 
 
 def read_shared(item: int) -> tuple[object, int]:

@@ -801,6 +801,7 @@ def _pin_worker_gpu(gpu_id: str, mps_pipe_prefix: str | None) -> None:
         raise RuntimeError(
             f"CUDA_MPS_PIPE_DIRECTORY={existing_pipe!r} does not match GPU id {gpu_id!r}"
         )
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
 
 
@@ -887,14 +888,26 @@ def _is_pool_infra_error(error: BaseException) -> bool:
     return any(pattern in message for pattern in _POOL_INFRA_PATTERNS) or _NVML_TOKEN_RE.search(message) is not None
 
 
+_last_probe_failed_gpu: str | None = None
+
+
 def _run_cuda_probe_child(gpu_id: str | None, mps_pipe_prefix: str | None) -> None:
+    target = f"GPU {gpu_id}" if gpu_id is not None else "GPU default"
     try:
+        os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if gpu_id is not None:
             _pin_worker_gpu(gpu_id, mps_pipe_prefix)
-        ok = _cuda_probe(0) == 2.0
-    except Exception:
+        result = _cuda_probe(0)
+        if result != 2.0:
+            raise RuntimeError(f"CUDA probe returned {result!r}, expected 2.0")
+    except Exception as error:
+        print(
+            f"CUDA probe failed on {target}: {_error_summary(error)}",
+            file=sys.stderr,
+            flush=True,
+        )
         os._exit(1)
-    os._exit(0 if ok else 1)
+    os._exit(0)
 
 
 def _probe_one_cuda_gpu(
@@ -924,8 +937,14 @@ def _probe_cuda_spawned(
     timeout: float = _CUDA_PROBE_TIMEOUT_SECONDS,
 ) -> bool:
     """Run one CUDA kernel per target GPU in fresh spawned processes so the parent never initialises CUDA."""
+    global _last_probe_failed_gpu
+    _last_probe_failed_gpu = None
     targets: tuple[str | None, ...] = tuple(dict.fromkeys(gpu_ids)) if gpu_ids else (None,)
-    return all(_probe_one_cuda_gpu(gpu_id, mps_pipe_prefix, timeout=timeout) for gpu_id in targets)
+    for gpu_id in targets:
+        if not _probe_one_cuda_gpu(gpu_id, mps_pipe_prefix, timeout=timeout):
+            _last_probe_failed_gpu = gpu_id if gpu_id is not None else "default"
+            return False
+    return True
 
 
 def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
@@ -997,13 +1016,18 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
         extra: tuple[_T, bytes] | None = None,
         *,
         phase: str = "waiting for",
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
         nonlocal pool, gpu_queue, rebuilt
+        global _last_probe_failed_gpu
         if rebuilt:
-            return False
+            return False, None
         close_pool(abort=True)
+        _last_probe_failed_gpu = None
         if not _probe_cuda_spawned(gpu_ids, mps_pipe_prefix):
-            return False
+            failed_gpu = _last_probe_failed_gpu if _last_probe_failed_gpu is not None else (
+                gpu_ids[0] if gpu_ids else "default"
+            )
+            return False, failed_gpu
         rebuilt = True
         print(
             f"rebuilding spawn pool once while {phase} {label}: {_error_summary(error)}",
@@ -1023,7 +1047,7 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
                     f"a worker died while rebuilding the pool for {label} (killed, or out of memory?)"
                 ) from submit_error
             pending.append((future, it, raw))
-        return True
+        return True, None
 
     def head() -> _R:
         while True:
@@ -1035,13 +1059,21 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
             except TimeoutError as error:
                 raise RuntimeError(f"{label} did not finish within {group_timeout:g} s; the workers were stopped") from error
             except BrokenProcessPool as error:
-                if not try_rebuild(label, error):
+                did_rebuild, failed_gpu = try_rebuild(label, error)
+                if not did_rebuild:
+                    suffix = f"; probe failed on GPU {failed_gpu}" if failed_gpu is not None else ""
                     raise RuntimeError(
-                        f"a worker died while the parent waited for {label} (killed, or out of memory?)"
+                        f"a worker died while the parent waited for {label} (killed, or out of memory?){suffix}"
                     ) from error
                 continue
             except Exception as error:
-                if not (_is_pool_infra_error(error) and try_rebuild(label, error)):
+                if not _is_pool_infra_error(error):
+                    raise
+                did_rebuild, failed_gpu = try_rebuild(label, error)
+                if not did_rebuild:
+                    if failed_gpu is not None:
+                        detail = _error_summary(error) if isinstance(error, WorkerError) else str(error)
+                        raise RuntimeError(f"{detail} (probe failed on GPU {failed_gpu})") from error
                     raise
                 continue
             pending.popleft()
@@ -1062,9 +1094,11 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
                     if pending and describe is not None
                     else (describe(item) if describe is not None else "the next item")
                 )
-                if not try_rebuild(label, error, extra=(item, raw), phase="submitting"):
+                did_rebuild, failed_gpu = try_rebuild(label, error, extra=(item, raw), phase="submitting")
+                if not did_rebuild:
+                    suffix = f"; probe failed on GPU {failed_gpu}" if failed_gpu is not None else ""
                     raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
-                                       f"the oldest group in flight is {oldest}") from error
+                                       f"the oldest group in flight is {oldest}{suffix}") from error
             else:
                 pending.append((future, item, raw))
             if len(pending) == 2 * workers:
