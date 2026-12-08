@@ -61,6 +61,15 @@ ENV_MAX_HOURLY_USD = "ABACUS_VAST_MAX_HOURLY_USD"
 ENV_MAX_TOTAL_USD = "ABACUS_VAST_MAX_TOTAL_USD"
 SSH_OPTS = ["-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
+MPS_PATTERNS = (
+    "nvidia-cuda-mps",
+    "CUDA_ERROR_MPS",
+    "all CUDA-capable devices are busy",
+    "MPS daemon failed to start",
+    "MPS control socket",
+)
+# Match standalone "MPS" so env var names like ABACUS_MPS_PIPE_PREFIX do not false-positive.
+_MPS_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])MPS(?![A-Za-z0-9_])")
 INFRA_PATTERNS = (
     "CUDA out of memory", "OutOfMemoryError", "CUDA error: out of memory",
     "DeadKernelError", "Kernel died", "kernel died", "Killed",
@@ -72,19 +81,10 @@ INFRA_PATTERNS = (
     "torch.cuda.is_available() is False",
     "BrokenProcessPool",
     "cudaErrorDevicesUnavailable",
-    "nvidia-cuda-mps",
-    "CUDA_ERROR_MPS",
-    "all CUDA-capable devices are busy",
+    *MPS_PATTERNS,
 )
 # Exclude identifier-prefixed names like PYTORCH_NVML_BASED_CUDA_CHECK (same rule as walkforward.py).
 _NVML_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])NVML")
-MPS_PATTERNS = (
-    "nvidia-cuda-mps",
-    "CUDA_ERROR_MPS",
-    "all CUDA-capable devices are busy",
-)
-# Match standalone "MPS" so env var names like ABACUS_MPS_PIPE_PREFIX do not false-positive.
-_MPS_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])MPS(?![A-Za-z0-9_])")
 OOM_PATTERNS = INFRA_PATTERNS[:3]
 UNREACHABLE_LIMIT = 6  # consecutive polls without SSH while the box reports running
 CPU_PROGRESS_SECONDS = 60.0  # container CPU time that counts as progress while notebook.log is quiet
@@ -94,6 +94,7 @@ MPS_CHECK_DELAY_SECONDS = 300.0
 CREDIT_WARN_HOURS = 3.0
 CREDIT_CRIT_HOURS = 1.0
 HELPER_RETRY_BACKOFFS = (30.0, 60.0, 120.0)
+LAUNCH_CONFIRM_DELAYS = (5.0, 10.0, 15.0, 20.0, 30.0, 40.0)  # ~2 min bounded startup confirmation
 SYNC_EXCLUDES = (".*.tmp", "*.partial")
 LIVE_VERIFY_EXCLUDES = ("nvidia-smi.csv", "*.log", "heartbeat.json")
 _MANIFEST_LINE = re.compile(r"([0-9a-fA-F]{64}) [ \*](.+)")
@@ -235,7 +236,8 @@ run = sys.argv[1]
 hb_arg = sys.argv[2] if len(sys.argv) > 2 else ""
 base = os.path.expanduser("~/abacus")
 d = os.path.join(base, "outputs", run)
-out = {"timing": None, "log_size": 0, "tail": "", "heartbeat_age_seconds": None}
+out = {"timing": None, "log_size": 0, "tail": "", "heartbeat_age_seconds": None,
+       "run_log_exists": False, "container_exists": False}
 hb = os.path.expanduser(hb_arg) if hb_arg else os.path.join(d, "heartbeat.json")
 if not os.path.isabs(hb):
     hb = os.path.join(base, hb)
@@ -251,6 +253,8 @@ for name in ("notebook.log", "run.log"):
         size = os.path.getsize(p)
         if name == "notebook.log":
             out["log_size"] = size
+        elif name == "run.log":
+            out["run_log_exists"] = True
         with open(p, "rb") as f:
             f.seek(max(0, size - 8000))
             out["tail"] += f.read().decode("utf-8", "replace")
@@ -275,6 +279,7 @@ def cpu_seconds():
         total += seconds + 86400 * float(days or 0)
     return total
 out["cpu_seconds"] = cpu_seconds()
+out["container_exists"] = found(["docker", "ps", "-a", "-q", "--filter", "name=^abacus-run-" + run + "$"])
 out["alive"] = (found(["docker", "ps", "-q", "--filter", "name=^abacus-run-" + run + "$"])
                 or found(["pgrep", "-f", "serve_notebook.py .*--execute " + run + " "]))
 print(json.dumps(out))
@@ -289,6 +294,12 @@ class Probe:
     alive: bool
     cpu_seconds: float = 0.0  # the run container's CPU time; a long cell writes no log lines
     heartbeat_age_seconds: float | None = None
+    run_log_exists: bool = False
+    container_exists: bool = False
+
+    @property
+    def started(self) -> bool:
+        return self.run_log_exists or self.container_exists or self.alive or self.timing is not None
 
 
 @dataclass(frozen=True)
@@ -424,6 +435,8 @@ class Box:
         max_total_usd: str | None = None,
         no_price_ceiling: bool = False,
         config: Path | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        launch_confirm_delays: tuple[float, ...] = LAUNCH_CONFIRM_DELAYS,
     ) -> None:
         if box is not None and not SAFE_BOX_LABEL.fullmatch(box):
             raise ValueError("--box must contain 1-63 letters, digits, dots, underscores, or hyphens")
@@ -433,6 +446,8 @@ class Box:
         self.max_total_usd = max_total_usd
         self.no_price_ceiling = no_price_ceiling
         self.config = config
+        self.sleep = sleep
+        self.launch_confirm_delays = launch_confirm_delays
         self.host = ""
         self.port = ""
 
@@ -511,6 +526,8 @@ class Box:
             return Probe(
                 value["timing"], value["log_size"], value["tail"], value["alive"],
                 value["cpu_seconds"], value.get("heartbeat_age_seconds"),
+                bool(value.get("run_log_exists", False)),
+                bool(value.get("container_exists", False)),
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -561,7 +578,23 @@ class Box:
         return CreditStatus(credit_usd=credit, burn_per_hour_usd=burn)
 
     def launch(self, run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> bool:
-        return self.resolve() and self.ssh(launch_script(run, env, max_hours, mps=mps)).returncode == 0
+        if not self.resolve():
+            return False
+        existing = self.probe(run)
+        if existing is not None and (existing.container_exists or existing.alive):
+            return existing.alive
+        # Confirm startup by probing regardless of the launch SSH exit code: a dropped SSH session
+        # can return non-zero even after serve_notebook started remotely. Never re-run launch_script.
+        self.ssh(launch_script(run, env, max_hours, mps=mps))
+        confirmed = self.probe(run)
+        if confirmed is not None and confirmed.started:
+            return True
+        for delay in self.launch_confirm_delays:
+            self.sleep(delay)
+            confirmed = self.probe(run)
+            if confirmed is not None and confirmed.started:
+                return True
+        return False
 
     def mps_check(self, run: str) -> tuple[bool, str]:
         if not self.resolve():
@@ -914,7 +947,8 @@ class Watcher:
             if probe is None:
                 misses += 1
                 actual, _, _ = self.spend()
-                if actual != "running" or misses >= UNREACHABLE_LIMIT:
+                known_stopped = actual not in (None, "", "running", "unknown")
+                if known_stopped or misses >= UNREACHABLE_LIMIT:
                     self.event(f"box unreachable ({actual or 'status unknown'}, {misses} polls)", alert=True)
                     return actual or "unknown"
                 continue
@@ -1006,8 +1040,9 @@ class Watcher:
             finished = self.wait()
             fetched = True
             if isinstance(finished, str):
-                if finished == "running":  # running but unreachable: restaging would start a second run beside it
-                    self.event(f"`{self.attempt}` unreachable on a running box; halted, box left up{self.note}", alert=True)
+                if finished in ("running", "unknown"):  # never shown dead: restaging would start a second run beside it
+                    state = "on a running box" if finished == "running" else "with unknown box status"
+                    self.event(f"`{self.attempt}` unreachable {state}; halted, box left up{self.note}", alert=True)
                     return "halt"
                 category, tail, restart, copied = "infra", "", True, ""
             else:
