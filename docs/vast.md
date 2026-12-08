@@ -190,8 +190,8 @@ python -m abacus_core.tuning.job_records compare <no-mps-1>/sentinel-records <mp
   --require-mps-differ --require-gpus <N>
 ```
 
-Each job record carries `mps: true/false` (plus worker GPU and MPS pipe
-metadata) for the audit.
+where `<N>` is the box's GPU count (`nvidia-smi -L | wc -l`). Each job record
+carries `mps: true/false` (plus worker GPU and MPS pipe metadata) for the audit.
 
 **Watcher flags (`scripts/vast/watch_run.py`).** Required: `--run NAME` and
 `--max-hours H` (add `--allow-over-max-runtime` to exceed

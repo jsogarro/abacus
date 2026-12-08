@@ -6152,34 +6152,36 @@ the freeze.
   `ABACUS_MPS_PIPE_PREFIX` + `ABACUS_WORKER_GPUS` when omitted), and heartbeat
   for `_dispatch` resume and per-result writes.
 - `class ControlPairSummary(dir_a, dir_b, field_maxes)`,
-  `class FieldToleranceReport(field_path, control_bound, control_key, control_source, measured_diff, measured_key, passed, control_max=None, tolerance_factor=2)`,
+  `class FieldToleranceReport(field_path, control_max, control_bound, control_key, control_source, measured_diff, measured_key)`,
   `class RecordComparison(ok, checked, only_in_a, only_in_b, mismatches, mps_a=(), mps_b=(), gpu_uuids_a=(), gpu_uuids_b=(), mps_pipes_a=(), mps_pipes_b=(), mps_live_a=False, mps_live_b=False, tolerance_mode=False, control_pairs=(), field_tolerances=())`,
   and `compare_record_dirs(dir_a, dir_b, *, require_mps_differ=False, require_gpus=None, expect_jobs=None, tolerance_from=None) -> RecordComparison`:
   compares two distinct job-record directories (refusing the same resolved
   path) by key set, record completeness (`complete=True` and full-epoch finite
   `train_loss`), per-record `ResultRecord` payload, and `train_loss`, verifying
   against `expect_jobs` or `sentinel-manifest.json` when present. Default mode
-  (`tolerance_from=None`) requires exact byte equality; with `tolerance_from`
-  given one `(control_a, control_b)` pair or a sequence of distinct no-MPS
-  control pairs (refusing duplicate or reversed pairs, non-sequence containers
-  such as `str`/`bytes`/`Path`, any control resolving to `dir_b`, any control
-  record with `mps=True` or a live MPS pipe, foreign GPU UUIDs outside
-  `dir_a`/`dir_b`, or payload/schema disagreement with `dir_a`), computes two
-  pooled absolute bounds — one for `predictions` (across all records and
-  checkpoint items) and one for `train_loss` — as `MPS_TOLERANCE_FACTOR` (`2`)
-  times `max |control_a - control_b|` across all control pairs, rejecting
-  float64 difference or scaling overflow, and passes iff `max |a - b| <= bound`
-  with exact shapes, dtypes, NaN/+Inf/-Inf positions, and byte-exact equality
-  on every other payload field (`identity`, `cell`, `config_id`, `seed`,
-  `folds`, `complete`, `labels`, `mask`). Ignores non-scientific metadata
-  (`mps`, `gpu_index`, `gpu_uuid`, `worker_pid`, `mps_pipe`, `mps_pipe_live`,
-  timestamps, `heartbeat.json`, outer `payload_sha256`) during value comparison
-  while reporting per-side `mps` flags, MPS pipe status, GPU UUIDs, each
-  control pair's maxima, and overall raw `control_max` plus factor-scaled
-  `control_bound` with its source pair (printing `unmeasured` /
-  `missing control` without `[PASS]` whenever a field was not measured or
-  lacked a control bound), and optionally enforcing `require_mps_differ` and
-  `require_gpus`.
+  (`tolerance_from=None`) requires exact byte equality in a streaming per-key
+  pass; with `tolerance_from` given a non-empty sequence of distinct no-MPS
+  `(control_a, control_b)` pairs (requiring the 3-dir triangle `AB, AC, BC`
+  containing `dir_a` under `require_mps_differ=True`; refusing duplicate or
+  reversed pairs, non-sequence containers or bare pairs, any control resolving
+  to `dir_b`, any control record with `mps=True` or a live MPS pipe, missing
+  `gpu_uuid` on any side, any `dir_a` or control GPU UUID outside `dir_b`, or
+  payload/schema disagreement with `dir_a`), computes two pooled float64
+  absolute bounds — one for `predictions` (across all records and checkpoint
+  items) and one for `train_loss` — scaled by `MPS_TOLERANCE_FACTOR` (`2`,
+  checked via `diff / MPS_TOLERANCE_FACTOR <= raw_max` with zero-bound guard),
+  requiring non-empty finite `float32`/`float64` evidence, rejecting float64
+  subtraction overflow, and requiring exact shapes, dtypes, NaN/+Inf/-Inf
+  positions, and byte-exact equality on every other payload field (`identity`,
+  `cell`, `config_id`, `seed`, `folds`, `complete`, `labels`, `mask`). Ignores
+  non-scientific metadata (`mps`, `gpu_index`, `gpu_uuid`, `worker_pid`,
+  `mps_pipe`, `mps_pipe_live`, timestamps, `heartbeat.json`, outer
+  `payload_sha256`) during value comparison while reporting per-side `mps`
+  flags, MPS pipe status, GPU UUIDs, each control pair's maxima, and overall
+  raw `control_max` plus factor-scaled `control_bound` with its source pair
+  using round-trip `repr()` precision (printing `[PASS]` only when `report.ok`
+  is true, and `unmeasured` / `missing control` with `[FAIL]` otherwise), and
+  optionally enforcing `require_mps_differ` and `require_gpus`.
 - `main(argv=None) -> int`: CLI entry point for
   `python -m abacus_core.tuning.job_records compare DIR_A DIR_B [--require-mps-differ] [--require-gpus N] [--expect-jobs MANIFEST] [--tolerance-from CONTROL_A CONTROL_B ...]`,
   printing per-side `mps` flags, MPS pipe status, GPU UUIDs, and (in tolerance
