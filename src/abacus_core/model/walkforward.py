@@ -24,6 +24,7 @@ import multiprocessing
 import os
 import pickle
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -734,6 +735,8 @@ _MPS_PIPE_PREFIX_ENV: Final = "ABACUS_MPS_PIPE_PREFIX"
 _NO_SHARED: Final = object()
 _init_error: str | None = None
 _worker_shared: object = _NO_SHARED
+_worker_gpu_id: str | None = None
+_worker_gpu_uuid: str | None = None
 
 
 def _worker_gpu_ids() -> tuple[str, ...] | None:
@@ -811,6 +814,64 @@ def _spawned_shared() -> object:
     return _worker_shared
 
 
+def _query_gpu_uuid_nvidia_smi(gpu_ref: str) -> str | None:
+    try:
+        done = subprocess.run(
+            ["nvidia-smi", "-i", gpu_ref, "--query-gpu=uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in done.stdout.splitlines():
+        token = line.strip().removeprefix("GPU-")
+        if token:
+            return token
+    return None
+
+
+def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
+    """Return ``(gpu_index, gpu_uuid)`` for this worker after pinning, or ``(None, None)`` on CPU."""
+    global _worker_gpu_uuid
+    if device != "cuda":
+        return None, None
+    gpu_index: int | None
+    gpu_ref: str
+    if _worker_gpu_id is not None:
+        gpu_index = int(_worker_gpu_id)
+        gpu_ref = _worker_gpu_id
+    else:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if not visible:
+            gpu_index = 0
+            gpu_ref = "0"
+        else:
+            first = visible.split(",")[0].strip()
+            gpu_index = int(first) if (first.isascii() and first.isdigit()) else None
+            gpu_ref = first or "0"
+    if _worker_gpu_id is not None and _worker_gpu_uuid is not None:
+        return gpu_index, _worker_gpu_uuid
+    uuid_str: str | None = None
+    if torch.cuda.is_available():
+        try:
+            raw_uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
+            if raw_uuid is not None:
+                text = str(raw_uuid).strip()
+                if text:
+                    uuid_str = text
+        except Exception:
+            uuid_str = None
+    if uuid_str is None:
+        uuid_str = _query_gpu_uuid_nvidia_smi(gpu_ref)
+    if _worker_gpu_id is not None and uuid_str is not None:
+        _worker_gpu_uuid = uuid_str
+    return gpu_index, uuid_str
+
+
 def _start_spawned_worker(
     settings: _WorkerSettings,
     parent_pid: int,
@@ -824,17 +885,21 @@ def _start_spawned_worker(
     reaches the parent only as an anonymous ``BrokenProcessPool``. The watcher is a thread, so a worker stuck
     inside a call that holds the GIL for good outlives its parent; the group timeout stops those.
     """
-    global _init_error, _worker_shared
+    global _init_error, _worker_shared, _worker_gpu_id, _worker_gpu_uuid
     _init_error = None
     _worker_shared = _NO_SHARED
+    _worker_gpu_id = None
+    _worker_gpu_uuid = None
     threading.Thread(target=_exit_with_parent, args=(parent_pid,), daemon=True).start()
     try:
         gpu_id = gpu_queue.get() if gpu_queue is not None else None
         if gpu_id is not None:
             _pin_worker_gpu(gpu_id, mps_pipe_prefix)
+            _worker_gpu_id = gpu_id
         _init_spawned_worker(settings)
         if gpu_id is not None and torch.cuda.is_available():
             uuid = str(torch.cuda.get_device_properties(0).uuid)
+            _worker_gpu_uuid = uuid.strip() or None
             print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)
         if shared_payload is not None:
             _worker_shared = pickle.loads(shared_payload)

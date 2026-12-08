@@ -83,6 +83,9 @@ class JobRecord:
     train_loss: NDArray[np.float64]
     payload_sha256: str
     mps: bool = False
+    gpu_index: int | None = None
+    gpu_uuid: str | None = None
+    worker_pid: int | None = None
 
 
 def _utc_now() -> str:
@@ -352,6 +355,9 @@ def write_job_record(
     train_loss: NDArray[np.float64],
     *,
     mps: bool = False,
+    gpu_index: int | None = None,
+    gpu_uuid: str | None = None,
+    worker_pid: int | None = None,
 ) -> Path:
     """Atomically write one immutable job record with embedded payload SHA-256.
 
@@ -360,8 +366,8 @@ def write_job_record(
     :class:`ContractViolation` (identity mismatch) or
     :class:`CorruptJobRecordError` (corrupt/torn file). Uses temp file + fsync +
     ``os.replace`` + directory fsync from :mod:`abacus_core.model.artefacts`.
-    ``mps`` records whether workers ran under CUDA MPS (D-111) in payload
-    metadata outside ``identity`` and ``key``.
+    ``mps``, ``gpu_index``, ``gpu_uuid``, and ``worker_pid`` record run metadata
+    (D-111) in payload metadata outside ``identity`` and ``key``.
     """
     actual_key = job_key(identity)
     if actual_key != key:
@@ -372,6 +378,13 @@ def write_job_record(
         raise ContractViolation(f"train_loss must be 1-D, got shape {loss_array.shape}")
     if type(mps) is not bool:
         raise ContractViolation(f"mps must be a bool, got {mps!r}")
+    if gpu_index is not None and (type(gpu_index) is not int or gpu_index < 0):
+        raise ContractViolation(f"gpu_index must be None or a non-negative int, got {gpu_index!r}")
+    if gpu_uuid is not None and (not isinstance(gpu_uuid, str) or not gpu_uuid.strip()):
+        raise ContractViolation(f"gpu_uuid must be None or a non-empty string, got {gpu_uuid!r}")
+    if worker_pid is not None and (type(worker_pid) is not int or worker_pid <= 0):
+        raise ContractViolation(f"worker_pid must be None or a positive int, got {worker_pid!r}")
+    clean_uuid = gpu_uuid.strip() if gpu_uuid is not None else None
 
     record_dir.mkdir(parents=True, exist_ok=True)
     target = record_dir / f"{key}.pkl"
@@ -386,6 +399,9 @@ def write_job_record(
             "result": result,
             "train_loss": loss_array,
             "mps": mps,
+            "gpu_index": gpu_index,
+            "gpu_uuid": clean_uuid,
+            "worker_pid": worker_pid,
         },
         protocol=pickle.HIGHEST_PROTOCOL,
     )
@@ -401,6 +417,10 @@ def write_job_record(
     _write_durable(target, envelope_bytes)
     _fsync_dir(record_dir)
     return target
+
+
+_BODY_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"schema", "identity", "result", "train_loss", "mps"})
+_BODY_ALLOWED_KEYS: Final[frozenset[str]] = _BODY_REQUIRED_KEYS | frozenset({"gpu_index", "gpu_uuid", "worker_pid"})
 
 
 def read_job_record(
@@ -447,15 +467,32 @@ def read_job_record(
         body_obj: object = pickle.loads(payload_obj)
     except Exception as error:
         raise CorruptJobRecordError(f"{path}: unpicklable job record payload: {error}") from error
-    if not isinstance(body_obj, dict) or set(body_obj.keys()) != {
-        "schema", "identity", "result", "train_loss", "mps",
-    }:
+    if (
+        not isinstance(body_obj, dict)
+        or not _BODY_REQUIRED_KEYS.issubset(body_obj.keys())
+        or not set(body_obj.keys()).issubset(_BODY_ALLOWED_KEYS)
+    ):
         raise CorruptJobRecordError(f"{path}: malformed job record body")
     if body_obj["schema"] != JOB_RECORD_SCHEMA:
         raise CorruptJobRecordError(f"{path}: unexpected job record body schema {body_obj['schema']!r}")
     mps_obj: object = body_obj["mps"]
     if type(mps_obj) is not bool:
         raise CorruptJobRecordError(f"{path}: job record mps flag must be a bool")
+
+    gpu_index_obj: object = body_obj.get("gpu_index")
+    if gpu_index_obj is not None and (type(gpu_index_obj) is not int or gpu_index_obj < 0):
+        raise CorruptJobRecordError(f"{path}: job record gpu_index must be None or a non-negative int")
+    gpu_index: int | None = gpu_index_obj
+
+    gpu_uuid_obj: object = body_obj.get("gpu_uuid")
+    if gpu_uuid_obj is not None and (not isinstance(gpu_uuid_obj, str) or not gpu_uuid_obj.strip()):
+        raise CorruptJobRecordError(f"{path}: job record gpu_uuid must be None or a non-empty string")
+    gpu_uuid: str | None = gpu_uuid_obj.strip() if isinstance(gpu_uuid_obj, str) else None
+
+    worker_pid_obj: object = body_obj.get("worker_pid")
+    if worker_pid_obj is not None and (type(worker_pid_obj) is not int or worker_pid_obj <= 0):
+        raise CorruptJobRecordError(f"{path}: job record worker_pid must be None or a positive int")
+    worker_pid: int | None = worker_pid_obj
 
     identity_obj: object = body_obj["identity"]
     if not isinstance(identity_obj, dict) or not all(isinstance(k, str) for k in identity_obj):
@@ -488,6 +525,9 @@ def read_job_record(
         train_loss=train_loss,
         payload_sha256=actual_sha,
         mps=mps_obj,
+        gpu_index=gpu_index,
+        gpu_uuid=gpu_uuid,
+        worker_pid=worker_pid,
     )
 
 
@@ -591,9 +631,21 @@ class JobRecordStore:
         identity: Mapping[str, object],
         result: object,
         train_loss: NDArray[np.float64],
+        *,
+        gpu_index: int | None = None,
+        gpu_uuid: str | None = None,
+        worker_pid: int | None = None,
     ) -> Path:
         return write_job_record(
-            self.record_dir, key, identity, result, train_loss, mps=self.mps,
+            self.record_dir,
+            key,
+            identity,
+            result,
+            train_loss,
+            mps=self.mps,
+            gpu_index=gpu_index,
+            gpu_uuid=gpu_uuid,
+            worker_pid=worker_pid,
         )
 
 
@@ -606,6 +658,10 @@ class RecordComparison:
     only_in_a: tuple[str, ...]
     only_in_b: tuple[str, ...]
     mismatches: tuple[tuple[str, str], ...]
+    mps_a: tuple[bool, ...] = ()
+    mps_b: tuple[bool, ...] = ()
+    gpu_uuids_a: tuple[str, ...] = ()
+    gpu_uuids_b: tuple[str, ...] = ()
 
 
 def _array_signature(array: NDArray[np.float64] | NDArray[np.bool_]) -> tuple[tuple[int, ...], str, bytes]:
@@ -635,12 +691,29 @@ def _result_bytes_signature(result: object) -> tuple[str, tuple[tuple[object, ..
     raise ContractViolation(f"unsupported job record result type {type(result).__name__}")
 
 
-def compare_record_dirs(dir_a: str | Path, dir_b: str | Path) -> RecordComparison:
+def _record_metadata(record: JobRecord, mps_set: set[bool], uuid_set: set[str]) -> None:
+    mps_set.add(bool(record.mps))
+    if isinstance(record.gpu_uuid, str) and record.gpu_uuid.strip():
+        uuid_set.add(record.gpu_uuid.strip())
+
+
+def compare_record_dirs(
+    dir_a: str | Path,
+    dir_b: str | Path,
+    *,
+    require_mps_differ: bool = False,
+    require_gpus: int | None = None,
+) -> RecordComparison:
     """Compare two job-record directories by key set, result payload bytes, and train_loss bytes.
 
-    Ignores non-scientific metadata (such as ``mps`` flags, ``heartbeat.json`` timestamps,
-    and outer pickle ``payload_sha256``).
+    Ignores non-scientific metadata (such as ``mps`` flags, ``gpu_index``, ``gpu_uuid``,
+    ``worker_pid``, ``heartbeat.json`` timestamps, and outer pickle ``payload_sha256``)
+    when comparing payload bytes, while reporting per-side ``mps`` flags and distinct GPU
+    UUIDs and optionally enforcing ``require_mps_differ`` and ``require_gpus``.
+    Refuses comparing a directory with itself (same resolved path).
     """
+    if require_gpus is not None and (type(require_gpus) is not int or require_gpus < 1):
+        raise ContractViolation(f"require_gpus must be None or a positive int, got {require_gpus!r}")
     path_a, path_b = Path(dir_a), Path(dir_b)
     if not path_a.is_dir() or not path_b.is_dir():
         missing = [str(p) for p in (path_a, path_b) if not p.is_dir()]
@@ -650,6 +723,14 @@ def compare_record_dirs(dir_a: str | Path, dir_b: str | Path) -> RecordCompariso
             only_in_a=(),
             only_in_b=(),
             mismatches=(("<dir>", f"directory does not exist: {', '.join(missing)}"),),
+        )
+    if path_a.resolve() == path_b.resolve():
+        return RecordComparison(
+            ok=False,
+            checked=0,
+            only_in_a=(),
+            only_in_b=(),
+            mismatches=(("<dir>", f"dir_a and dir_b resolve to the same directory: {path_a.resolve()}"),),
         )
     keys_a = {p.stem for p in path_a.glob("*.pkl")}
     keys_b = {p.stem for p in path_b.glob("*.pkl")}
@@ -665,6 +746,10 @@ def compare_record_dirs(dir_a: str | Path, dir_b: str | Path) -> RecordCompariso
     only_in_b = tuple(sorted(keys_b - keys_a))
     common = sorted(keys_a & keys_b)
     mismatches: list[tuple[str, str]] = []
+    mps_seen_a: set[bool] = set()
+    mps_seen_b: set[bool] = set()
+    uuids_seen_a: set[str] = set()
+    uuids_seen_b: set[str] = set()
 
     for key in common:
         try:
@@ -672,15 +757,46 @@ def compare_record_dirs(dir_a: str | Path, dir_b: str | Path) -> RecordCompariso
         except (CorruptJobRecordError, ContractViolation) as error:
             mismatches.append((key, f"dir_a invalid: {error}"))
             continue
+        _record_metadata(rec_a, mps_seen_a, uuids_seen_a)
         try:
             rec_b = read_job_record(path_b / f"{key}.pkl", expected_key=key)
         except (CorruptJobRecordError, ContractViolation) as error:
             mismatches.append((key, f"dir_b invalid: {error}"))
             continue
+        _record_metadata(rec_b, mps_seen_b, uuids_seen_b)
         if _result_bytes_signature(rec_a.result) != _result_bytes_signature(rec_b.result):
             mismatches.append((key, "result payload bytes differ"))
         elif _array_signature(rec_a.train_loss) != _array_signature(rec_b.train_loss):
             mismatches.append((key, "train_loss bytes differ"))
+
+    for key in only_in_a:
+        try:
+            _record_metadata(read_job_record(path_a / f"{key}.pkl", expected_key=key), mps_seen_a, uuids_seen_a)
+        except (CorruptJobRecordError, ContractViolation):
+            pass
+    for key in only_in_b:
+        try:
+            _record_metadata(read_job_record(path_b / f"{key}.pkl", expected_key=key), mps_seen_b, uuids_seen_b)
+        except (CorruptJobRecordError, ContractViolation):
+            pass
+
+    mps_a = tuple(sorted(mps_seen_a))
+    mps_b = tuple(sorted(mps_seen_b))
+    gpu_uuids_a = tuple(sorted(uuids_seen_a))
+    gpu_uuids_b = tuple(sorted(uuids_seen_b))
+
+    if require_mps_differ and not (mps_a == (False,) and mps_b == (True,)):
+        mismatches.append((
+            "<mps>",
+            f"require-mps-differ failed: side A mps={list(mps_a)}, side B mps={list(mps_b)} "
+            "(expected A=[False] and B=[True])",
+        ))
+    if require_gpus is not None and len(gpu_uuids_b) < require_gpus:
+        mismatches.append((
+            "<gpus>",
+            f"require-gpus failed: side B covered {len(gpu_uuids_b)} distinct GPU UUID(s) "
+            f"{list(gpu_uuids_b)}, required >= {require_gpus}",
+        ))
 
     ok = not only_in_a and not only_in_b and not mismatches
     return RecordComparison(
@@ -689,7 +805,17 @@ def compare_record_dirs(dir_a: str | Path, dir_b: str | Path) -> RecordCompariso
         only_in_a=only_in_a,
         only_in_b=only_in_b,
         mismatches=tuple(mismatches),
+        mps_a=mps_a,
+        mps_b=mps_b,
+        gpu_uuids_a=gpu_uuids_a,
+        gpu_uuids_b=gpu_uuids_b,
     )
+
+
+def _format_side_metadata(label: str, mps: tuple[bool, ...], gpu_uuids: tuple[str, ...]) -> str:
+    mps_text = ",".join("true" if flag else "false" for flag in mps) if mps else "none"
+    gpu_text = ",".join(gpu_uuids) if gpu_uuids else "none"
+    return f"  side {label}: mps=[{mps_text}] gpus={len(gpu_uuids)} [{gpu_text}]"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -705,18 +831,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     cmp_parser.add_argument("dir_a", type=Path)
     cmp_parser.add_argument("dir_b", type=Path)
+    cmp_parser.add_argument(
+        "--require-mps-differ",
+        action="store_true",
+        help="Fail unless side A records are all mps=false and side B records are all mps=true.",
+    )
+    cmp_parser.add_argument(
+        "--require-gpus",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Fail unless side B covers at least N distinct GPU UUIDs.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command != "compare":
         parser.error(f"unsupported command {args.command!r}")
-    report = compare_record_dirs(args.dir_a, args.dir_b)
+    if args.require_gpus is not None and args.require_gpus < 1:
+        parser.error("--require-gpus must be >= 1")
+    report = compare_record_dirs(
+        args.dir_a,
+        args.dir_b,
+        require_mps_differ=bool(args.require_mps_differ),
+        require_gpus=args.require_gpus,
+    )
     if report.ok:
         print(f"OK: {report.checked} job records match bit-for-bit ({args.dir_a} vs {args.dir_b})")
+        print(_format_side_metadata("A", report.mps_a, report.gpu_uuids_a))
+        print(_format_side_metadata("B", report.mps_b, report.gpu_uuids_b))
         return 0
     print(
         f"DIFF: checked={report.checked} only_in_a={len(report.only_in_a)} "
         f"only_in_b={len(report.only_in_b)} mismatches={len(report.mismatches)}",
         file=sys.stderr,
     )
+    print(_format_side_metadata("A", report.mps_a, report.gpu_uuids_a), file=sys.stderr)
+    print(_format_side_metadata("B", report.mps_b, report.gpu_uuids_b), file=sys.stderr)
     for key in report.only_in_a:
         print(f"  only in A: {key}", file=sys.stderr)
     for key in report.only_in_b:

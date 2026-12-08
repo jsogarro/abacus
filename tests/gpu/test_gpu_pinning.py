@@ -96,6 +96,51 @@ except walkforward.WorkerSetupError as error:
     print("refused:", error)
 """
 
+_RECORDED_GPU_META_SCRIPT = """
+import json, sys, tempfile, torch
+from pathlib import Path
+sys.path[:0] = json.loads(sys.argv[1])
+from abacus_core.model.fold_fit import HeadSpec, NeuralSpec
+from abacus_core.tuning.job_records import (
+    JobRecordStore,
+    compare_record_dirs,
+    device_class_string,
+    read_job_record,
+)
+from abacus_core.tuning.protocol import Cell
+from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.v2_launch import _dispatch
+
+torch.use_deterministic_algorithms(True)
+torch.set_num_threads(1)
+provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+head = HeadSpec(3, 12)
+neural = NeuralSpec(0.003, 8, 0.0, 20, network="v2", lags=6, weight_decay=0.1, rgat_layers=1)
+cell = Cell(horizon=1, supervision="cpi_only")
+jobs = [
+    ("fit", provider, "cuda", cell, "V2-D1-L6-W8-DR0-LM0-G30", 0, 0, head, neural, 0.0, 30),
+    ("fit", provider, "cuda", cell, "V2-D1-L6-W8-DR0-LM0-G30", 1, 0, head, neural, 0.0, 30),
+]
+dcls = device_class_string("cuda")
+with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+    store_a = JobRecordStore(tmp_a, bundle_digest="a" * 64, code_digest="b" * 64, device_class=dcls, mps=False)
+    store_b = JobRecordStore(tmp_b, bundle_digest="a" * 64, code_digest="b" * 64, device_class=dcls, mps=True)
+    _dispatch(jobs, workers=int(sys.argv[2]), record_store=store_a)
+    _dispatch(jobs, workers=int(sys.argv[2]), record_store=store_b)
+    recs_a = [read_job_record(p) for p in sorted(Path(tmp_a).glob("*.pkl"))]
+    recs_b = [read_job_record(p) for p in sorted(Path(tmp_b).glob("*.pkl"))]
+    rep_ok = compare_record_dirs(tmp_a, tmp_b, require_mps_differ=True, require_gpus=int(sys.argv[3]))
+    rep_too_many = compare_record_dirs(tmp_a, tmp_b, require_mps_differ=True, require_gpus=int(sys.argv[3]) + 1)
+    print(json.dumps({
+        "gpu_indices_a": sorted({r.gpu_index for r in recs_a}),
+        "gpu_uuids_a": sorted({r.gpu_uuid for r in recs_a}),
+        "gpu_indices_b": sorted({r.gpu_index for r in recs_b}),
+        "gpu_uuids_b": sorted({r.gpu_uuid for r in recs_b}),
+        "rep_ok": rep_ok.ok,
+        "rep_too_many": rep_too_many.ok,
+    }))
+"""
+
 
 def _run_gpu_script(
     script: str,
@@ -179,6 +224,24 @@ class GpuPinningTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         self.assertIn("refused:", done.stdout)
+
+    def test_recorded_gpu_dispatch_writes_worker_gpu_index_and_uuid(self) -> None:
+        count = torch.cuda.device_count()
+        gpu_list = ",".join(str(i) for i in range(count))
+        expected_uuids = sorted(str(torch.cuda.get_device_properties(i).uuid) for i in range(count))
+        done = _run_gpu_script(
+            _RECORDED_GPU_META_SCRIPT,
+            [str(max(2, count)), str(count)],
+            env={"ABACUS_WORKER_GPUS": gpu_list},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["gpu_indices_a"], list(range(count)))
+        self.assertEqual(out["gpu_uuids_a"], expected_uuids)
+        self.assertEqual(out["gpu_indices_b"], list(range(count)))
+        self.assertEqual(out["gpu_uuids_b"], expected_uuids)
+        self.assertTrue(out["rep_ok"])
+        self.assertFalse(out["rep_too_many"])
 
 
 if __name__ == "__main__":

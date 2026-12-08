@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.model.fold_fit import (
     V2_APPROVED_DROPOUTS,
     V2_APPROVED_EPOCHS,
@@ -20,19 +21,70 @@ from abacus_core.model.fold_fit import (
     V2_APPROVED_RGAT_LAYERS,
     V2_APPROVED_WEIGHT_DECAYS,
     V2_APPROVED_WIDTHS,
+    FoldGraph,
     HeadSpec,
     NeuralSpec,
 )
 from abacus_core.tuning import job_records, v2_launch
+from abacus_core.tuning.bundle import LoadedBundle, load_bundle, write_bundle
+from abacus_core.tuning.graph import GraphRecord
 from abacus_core.tuning.job_records import job_identity, job_key, write_job_record
 from abacus_core.tuning.protocol import Cell
-from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.providers import CanonicalInputs, SyntheticProvider
 from abacus_core.tuning.search import ResultRecord
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SYNTHETIC_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 BUNDLE_DIGEST = "a" * 64
 CODE_DIGEST = "b" * 64
 DEVICE_CLASS = '{"device":"cpu","torch":"2.8.0"}'
+
+
+def _graph_pairs(graph: FoldGraph, nodes: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((nodes[src], nodes[dst]) for src, dst in graph.edge_index.t().tolist())
+
+
+def _graph_records_for(inputs: CanonicalInputs) -> tuple[GraphRecord, ...]:
+    nodes = tuple(inputs.node_ids)
+    return tuple(
+        GraphRecord(
+            floor=floor,
+            fold_id=fold_id,
+            horizon=horizon,
+            reference="synthetic",
+            row_count=12,
+            node_set=nodes,
+            candidates=edges,
+            tested=edges,
+            excluded=(),
+            family_size=len(edges),
+            p_raw={pair: 0.01 for pair in edges},
+            q_bh={pair: 0.05 for pair in edges},
+            raw_survivors=edges,
+            n_by=len(edges),
+            n_bh_F=len(edges),
+            fallback=False,
+            fallback_edges=(),
+            final_edges=edges,
+            estimator="ols",
+            lag_order=1,
+            cpi_in_degree=sum(1 for _src, dst in edges if dst == nodes[0]),
+            isolated_nodes=(),
+        )
+        for horizon, fold_id, floor in sorted(inputs.graphs)
+        for edges in (_graph_pairs(inputs.graphs[(horizon, fold_id, floor)], nodes),)
+    )
+
+
+def _write_synthetic_bundle(bundle_dir: Path, provider: SyntheticProvider) -> LoadedBundle:
+    write_bundle(
+        provider.canonical_inputs,
+        _graph_records_for(provider.canonical_inputs),
+        bundle_dir,
+        code_commit=SYNTHETIC_COMMIT,
+        project_root=PROJECT_ROOT,
+    )
+    return load_bundle(bundle_dir)
 
 
 def _flip_one_float64_bit(arr: np.ndarray) -> np.ndarray:
@@ -105,24 +157,30 @@ class SentinelSubsetTests(unittest.TestCase):
                 job[5],
                 job[6],
                 job[8].rgat_layers,
+                job[8].lags,
+                job[8].width,
+                job[8].learning_rate,
+                job[8].weight_decay,
                 job[8].shared_dropout,
+                job[8].epochs,
                 job[9],
                 job[10],
+                job[11] if job[0] == "checkpoints" else None,
             )
             for job in first
         ]
         self.assertEqual(
             pinned_summary,
             [
-                ("checkpoints", 1, "cpi_only", "V2A-D1-R003-W01", 0, 0, 1, 0.0, 0.0, 30),
-                ("checkpoints", 1, "cpi_only", "V2A-D1-R003-W01", 1, 0, 1, 0.0, 0.0, 30),
-                ("fit", 1, "cpi_only", "V2B-D1-L06-H08-P01-F00-G30", 0, 0, 1, 0.1, 0.0, 30),
-                ("fit", 1, "cpi_only", "V2B-D1-L06-H08-P01-F00-G30", 1, 0, 1, 0.1, 0.0, 30),
-                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P00-F02-G30", 0, 0, 2, 0.0, 0.2, 30),
-                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P00-F02-G30", 1, 0, 2, 0.0, 0.2, 30),
-                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P01-F02-G30", 0, 0, 2, 0.1, 0.2, 30),
-                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P01-F02-G30", 1, 0, 2, 0.1, 0.2, 30),
-                ("fit", 1, "cpi_only", "V2B-D1-L06-H08-P00-F00-G15", 0, 0, 1, 0.0, 0.0, 15),
+                ("checkpoints", 1, "cpi_only", "V2A-D1-R003-W01", 0, 0, 1, 3, 8, 0.003, 0.1, 0.0, 20, 0.0, 30, (20,)),
+                ("checkpoints", 1, "cpi_only", "V2A-D1-R003-W01", 1, 0, 1, 3, 8, 0.003, 0.1, 0.0, 20, 0.0, 30, (20,)),
+                ("fit", 1, "cpi_only", "V2B-D1-L06-H08-P01-F00-G30", 0, 0, 1, 6, 8, 0.003, 0.1, 0.1, 20, 0.0, 30, None),
+                ("fit", 1, "cpi_only", "V2B-D1-L06-H08-P01-F00-G30", 1, 0, 1, 6, 8, 0.003, 0.1, 0.1, 20, 0.0, 30, None),
+                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P00-F02-G30", 0, 0, 2, 6, 8, 0.003, 0.1, 0.0, 20, 0.2, 30, None),
+                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P00-F02-G30", 1, 0, 2, 6, 8, 0.003, 0.1, 0.0, 20, 0.2, 30, None),
+                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P01-F02-G30", 0, 0, 2, 6, 8, 0.003, 0.1, 0.1, 20, 0.2, 30, None),
+                ("fit", 1, "forecast_all", "V2B-D2-L06-H08-P01-F02-G30", 1, 0, 2, 6, 8, 0.003, 0.1, 0.1, 20, 0.2, 30, None),
+                ("fit", 1, "cpi_only", "V2B-D1-L06-H08-P00-F00-G15", 0, 0, 1, 6, 8, 0.003, 0.1, 0.0, 20, 0.0, 15, None),
             ],
         )
 
@@ -160,28 +218,43 @@ class SentinelSubsetTests(unittest.TestCase):
 
     def test_run_v2_sentinel_writes_to_sentinel_records_and_matches_serial_vs_spawned(self) -> None:
         script = """
-import json, sys, tempfile, torch
+import json, os, sys, tempfile, torch
 from pathlib import Path
 sys.path[:0] = json.loads(sys.argv[1])
+project_root = Path(sys.argv[2])
 from abacus_core.tuning.bundle import load_bundle, write_bundle
-from abacus_core.tuning.job_records import compare_record_dirs
+from abacus_core.tuning.graph import GraphRecord
+from abacus_core.tuning.job_records import compare_record_dirs, read_job_record
 from abacus_core.tuning.providers import SyntheticProvider
 from abacus_core.tuning.v2_launch import run_v2_sentinel
-from test_tuning_v2 import COMMIT, PROJECT_ROOT, records_for
 
 torch.use_deterministic_algorithms(True)
 torch.set_num_threads(1)
 
 provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+inputs = provider.canonical_inputs
+nodes = tuple(inputs.node_ids)
+graph_records = tuple(
+    GraphRecord(
+        floor=floor, fold_id=fold_id, horizon=horizon, reference="synthetic", row_count=12,
+        node_set=nodes, candidates=edges, tested=edges, excluded=(), family_size=len(edges),
+        p_raw={pair: 0.01 for pair in edges}, q_bh={pair: 0.05 for pair in edges},
+        raw_survivors=edges, n_by=len(edges), n_bh_F=len(edges), fallback=False,
+        fallback_edges=(), final_edges=edges, estimator="ols", lag_order=1,
+        cpi_in_degree=sum(1 for _s, t in edges if t == nodes[0]), isolated_nodes=(),
+    )
+    for horizon, fold_id, floor in sorted(inputs.graphs)
+    for edges in (tuple((nodes[s], nodes[t]) for s, t in inputs.graphs[(horizon, fold_id, floor)].edge_index.t().tolist()),)
+)
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     bundle_dir = root / "bundle"
     write_bundle(
-        provider.canonical_inputs,
-        records_for(provider.canonical_inputs),
+        inputs,
+        graph_records,
         bundle_dir,
-        code_commit=COMMIT,
-        project_root=PROJECT_ROOT,
+        code_commit="0123456789abcdef0123456789abcdef01234567",
+        project_root=project_root,
     )
     loaded = load_bundle(bundle_dir)
     run_a = root / "run-a"
@@ -189,7 +262,12 @@ with tempfile.TemporaryDirectory() as tmp:
     dir_a = run_v2_sentinel(bundle=loaded, run_root=run_a, workers=1, device="cpu")
     dir_b = run_v2_sentinel(bundle=loaded, run_root=run_b, workers=2, device="cpu")
     report = compare_record_dirs(dir_a, dir_b)
+    pids_a = sorted({read_job_record(p).worker_pid for p in dir_a.glob("*.pkl")})
+    pids_b = sorted({read_job_record(p).worker_pid for p in dir_b.glob("*.pkl")})
     print(json.dumps({
+        "parent_pid": os.getpid(),
+        "pids_a": pids_a,
+        "pids_b": pids_b,
         "dir_a": dir_a.name,
         "dir_b": dir_b.name,
         "ok": report.ok,
@@ -199,7 +277,7 @@ with tempfile.TemporaryDirectory() as tmp:
     }))
 """
         done = subprocess.run(
-            [sys.executable, "-c", script, json.dumps(sys.path)],
+            [sys.executable, "-c", script, json.dumps(sys.path), str(PROJECT_ROOT)],
             capture_output=True,
             text=True,
             check=False,
@@ -213,6 +291,11 @@ with tempfile.TemporaryDirectory() as tmp:
         self.assertEqual(out["checked"], 9)
         self.assertTrue(out["heartbeat_a"])
         self.assertTrue(out["heartbeat_b"])
+        # Serial ran in parent; workers=2 actually used a spawned pool of 2 child worker PIDs.
+        self.assertEqual(out["pids_a"], [out["parent_pid"]])
+        self.assertNotIn(out["parent_pid"], out["pids_b"])
+        self.assertNotIn(None, out["pids_b"])
+        self.assertEqual(len(out["pids_b"]), 2)
 
     def test_notebook_sentinel_switch_off_leaves_matrix_and_v2_cell_unchanged(self) -> None:
         notebook = json.loads((PROJECT_ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb").read_text(encoding="utf-8"))
@@ -274,6 +357,177 @@ with tempfile.TemporaryDirectory() as tmp:
                 (PROJECT_ROOT / "notebook/Abacus_Unified_STGNN_FINAL.py").read_bytes(),
             )
 
+    def test_sentinel_jobs_scales_default_seeds_for_worker_gpu_count(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+        base_env = {k: v for k, v in os.environ.items() if k != "ABACUS_WORKER_GPUS"}
+
+        for gpu_spec, expected_count, expected_seeds in (
+            (None, 9, (0, 1)),
+            ("0", 9, (0, 1)),
+            ("0,1,2,3", 9, (0, 1)),
+            ("0,1,2,3,4,5,6,7", 17, (0, 1, 2, 3)),
+        ):
+            env = dict(base_env)
+            if gpu_spec is not None:
+                env["ABACUS_WORKER_GPUS"] = gpu_spec
+            with self.subTest(gpus=gpu_spec), mock.patch.dict(os.environ, env, clear=True):
+                jobs = v2_launch.sentinel_jobs(provider, device="cpu")
+                self.assertEqual(len(jobs), expected_count)
+                if gpu_spec is not None:
+                    n_gpus = len(gpu_spec.split(","))
+                    self.assertGreaterEqual(len(jobs), 2 * n_gpus)
+                # Keep full D-111 axis coverage and unique job keys.
+                self.assertEqual({job[8].rgat_layers for job in jobs}, {1, 2})
+                self.assertEqual({job[3].supervision for job in jobs}, {"cpi_only", "forecast_all"})
+                self.assertEqual({job[8].shared_dropout for job in jobs}, {0.0, 0.1})
+                self.assertEqual({job[10] for job in jobs}, {15, 30})
+                self.assertEqual({job[0] for job in jobs}, {"checkpoints", "fit"})
+                self.assertEqual(tuple(sorted({job[5] for job in jobs})), expected_seeds)
+                keys = {
+                    job_key(
+                        job_identity(
+                            job,
+                            bundle_digest=BUNDLE_DIGEST,
+                            code_digest=CODE_DIGEST,
+                            device_class=DEVICE_CLASS,
+                        )
+                    )
+                    for job in jobs
+                }
+                self.assertEqual(len(keys), len(jobs))
+
+    def test_run_v2_sentinel_refuses_nonempty_or_symlink_record_dir(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loaded = _write_synthetic_bundle(root / "bundle", provider)
+
+            # Case 1: non-empty sentinel-records directory (e.g. previous no-MPS run).
+            run_nonempty = root / "run-nonempty"
+            existing = run_nonempty / "sentinel-records"
+            existing.mkdir(parents=True)
+            (existing / "stale.pkl").write_bytes(b"stale")
+            with mock.patch.object(v2_launch, "_dispatch") as dispatch:
+                with self.assertRaisesRegex(ContractViolation, "non-empty|fresh"):
+                    v2_launch.run_v2_sentinel(bundle=loaded, run_root=run_nonempty, workers=1, device="cpu")
+                dispatch.assert_not_called()
+
+            # Case 2: symlink at sentinel-records.
+            run_symlink = root / "run-symlink"
+            run_symlink.mkdir(parents=True)
+            target_dir = root / "target-dir"
+            target_dir.mkdir()
+            (run_symlink / "sentinel-records").symlink_to(target_dir)
+            with mock.patch.object(v2_launch, "_dispatch") as dispatch:
+                with self.assertRaises(ContractViolation):
+                    v2_launch.run_v2_sentinel(bundle=loaded, run_root=run_symlink, workers=1, device="cpu")
+                dispatch.assert_not_called()
+
+    def test_run_v2_sentinel_refuses_stale_bundle_code_digest(self) -> None:
+        from dataclasses import replace
+
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loaded = _write_synthetic_bundle(root / "bundle", provider)
+            stale = replace(loaded, manifest=replace(loaded.manifest, code_digest="0" * 64))
+            with mock.patch.object(v2_launch, "_dispatch") as dispatch:
+                with self.assertRaisesRegex(ContractViolation, "another source tree"):
+                    v2_launch.run_v2_sentinel(bundle=stale, run_root=root / "run-stale", workers=1, device="cpu")
+                dispatch.assert_not_called()
+
+    def test_run_v2_sentinel_defaults_workers_to_max_four_or_worker_gpu_count(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loaded = _write_synthetic_bundle(root / "bundle", provider)
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("ABACUS_WORKER_GPUS", "ABACUS_6A_WORKERS")
+            }
+
+            for idx, (gpu_spec, expected_workers) in enumerate((
+                (None, 4),
+                ("0,1", 4),
+                ("0,1,2,3", 4),
+                ("0,1,2,3,4,5,6,7", 8),
+            )):
+                env = dict(base_env)
+                if gpu_spec is not None:
+                    env["ABACUS_WORKER_GPUS"] = gpu_spec
+                with self.subTest(gpus=gpu_spec), \
+                        mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(v2_launch, "_dispatch", return_value=[]) as dispatch:
+                    v2_launch.run_v2_sentinel(bundle=loaded, run_root=root / f"run-{idx}", device="cpu")
+                    self.assertEqual(dispatch.call_args.kwargs["workers"], expected_workers)
+
+    def test_job_record_stores_gpu_index_and_uuid_outside_key_and_identity(self) -> None:
+        entries = _sample_record_pair()
+        key, identity, result, loss = entries[1]
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            dir_a, dir_b = Path(tmp_a), Path(tmp_b)
+            path_a = write_job_record(
+                dir_a, key, identity, result, loss, mps=False, gpu_index=0, gpu_uuid="uuid-gpu-0",
+            )
+            path_b = write_job_record(
+                dir_b, key, identity, result, loss, mps=True, gpu_index=5, gpu_uuid="uuid-gpu-5",
+            )
+            rec_a = job_records.read_job_record(path_a, expected_key=key, expected_identity=identity)
+            rec_b = job_records.read_job_record(path_b, expected_key=key, expected_identity=identity)
+
+            # Metadata round-trips accurately and never leaks into key or identity.
+            self.assertEqual(rec_a.key, rec_b.key)
+            self.assertEqual(rec_a.identity, rec_b.identity)
+            self.assertNotIn("gpu_index", rec_a.identity)
+            self.assertNotIn("gpu_uuid", rec_a.identity)
+            self.assertEqual(rec_a.gpu_index, 0)
+            self.assertEqual(rec_a.gpu_uuid, "uuid-gpu-0")
+            self.assertEqual(rec_b.gpu_index, 5)
+            self.assertEqual(rec_b.gpu_uuid, "uuid-gpu-5")
+
+            # Dispatch passes worker GPU metadata into JobRecordStore.save.
+            store_dir = dir_a / "dispatched"
+            store = job_records.JobRecordStore(
+                store_dir, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS,
+            )
+            head = HeadSpec(3, 12)
+            neural = NeuralSpec(0.003, 8, 0.0, 20, network="v2", lags=3, weight_decay=0.1, rgat_layers=1)
+            fit_job = (
+                "fit", None, "cpu", Cell(horizon=1, supervision="forecast_all"),
+                "V2B-D1-L03-H08-P00-F02-G30", 0, 0, head, neural, 0.2, 30,
+            )
+            with mock.patch.object(v2_launch, "_run_v2_job_with_losses", return_value=(result, loss)), \
+                    mock.patch("abacus_core.model.walkforward._worker_gpu_metadata", return_value=(3, "uuid-gpu-3")):
+                v2_launch._dispatch([fit_job], workers=1, record_store=store)
+            saved_key = job_key(store.identity_for(fit_job))
+            saved = job_records.read_job_record(store.record_path(saved_key), expected_key=saved_key)
+            self.assertEqual(saved.gpu_index, 3)
+            self.assertEqual(saved.gpu_uuid, "uuid-gpu-3")
+
+    def test_worker_gpu_metadata_uses_torch_properties_and_nvidia_smi_fallback(self) -> None:
+        from abacus_core.model import walkforward
+
+        self.assertEqual(walkforward._worker_gpu_metadata("cpu"), (None, None))
+
+        # Primary path: torch.cuda.get_device_properties(0).uuid after pinning.
+        with mock.patch.object(walkforward, "_worker_gpu_id", "2"), \
+                mock.patch.object(walkforward, "_worker_gpu_uuid", None), \
+                mock.patch("torch.cuda.is_available", return_value=True), \
+                mock.patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(uuid="aaa-bbb-2")):
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (2, "aaa-bbb-2"))
+
+        # Fallback path: nvidia-smi -i <gpu_index> when torch properties are unavailable.
+        fake_smi = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout="GPU-ccc-ddd-5\n", stderr="",
+        )
+        with mock.patch.object(walkforward, "_worker_gpu_id", "5"), \
+                mock.patch.object(walkforward, "_worker_gpu_uuid", None), \
+                mock.patch("torch.cuda.is_available", return_value=False), \
+                mock.patch("abacus_core.model.walkforward.subprocess.run", return_value=fake_smi) as smi_run:
+            self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (5, "ccc-ddd-5"))
+            self.assertIn("-i", smi_run.call_args.args[0])
+            self.assertIn("5", smi_run.call_args.args[0])
+
 
 class JobRecordCompareTests(unittest.TestCase):
     def _write_fixture_dirs(self, dir_a: Path, dir_b: Path) -> list[tuple[str, dict[str, object], object, np.ndarray]]:
@@ -283,9 +537,9 @@ class JobRecordCompareTests(unittest.TestCase):
             write_job_record(dir_b, key, identity, result, loss)
         return entries
 
-    def _run_cli(self, dir_a: Path, dir_b: Path) -> subprocess.CompletedProcess[str]:
+    def _run_cli(self, dir_a: Path, dir_b: Path, *extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-m", "abacus_core.tuning.job_records", "compare", str(dir_a), str(dir_b)],
+            [sys.executable, "-m", "abacus_core.tuning.job_records", "compare", str(dir_a), str(dir_b), *extra],
             capture_output=True,
             text=True,
             check=False,
@@ -402,7 +656,26 @@ class JobRecordCompareTests(unittest.TestCase):
     def test_compare_ignores_mps_metadata_and_timestamp_differences(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
             dir_a, dir_b = Path(tmp_a), Path(tmp_b)
-            self._write_fixture_dirs(dir_a, dir_b)
+            entries = _sample_record_pair()
+            for idx, (key, identity, result, loss) in enumerate(entries):
+                path_a = write_job_record(
+                    dir_a, key, identity, result, loss,
+                    mps=False, gpu_index=0, gpu_uuid=f"uuid-a-{idx}", worker_pid=1001 + idx,
+                )
+                path_b = write_job_record(
+                    dir_b, key, identity, result, loss,
+                    mps=True, gpu_index=1, gpu_uuid=f"uuid-b-{idx}", worker_pid=2001 + idx,
+                )
+                # Raw on-disk pickle bytes and outer payload_sha256 genuinely differ due to metadata.
+                self.assertNotEqual(path_a.read_bytes(), path_b.read_bytes())
+                rec_a = job_records.read_job_record(path_a, expected_key=key)
+                rec_b = job_records.read_job_record(path_b, expected_key=key)
+                self.assertNotEqual(rec_a.payload_sha256, rec_b.payload_sha256)
+                self.assertFalse(rec_a.mps)
+                self.assertTrue(rec_b.mps)
+                self.assertNotEqual(rec_a.gpu_uuid, rec_b.gpu_uuid)
+                self.assertNotEqual(rec_a.worker_pid, rec_b.worker_pid)
+
             (dir_a / "heartbeat.json").write_text(
                 json.dumps({"utc_time": "2026-12-07T01:00:00Z", "pid": 100, "mps": False}) + "\n",
                 encoding="utf-8",
@@ -412,31 +685,139 @@ class JobRecordCompareTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Real CLI ignores heartbeat timestamp differences.
+            report = job_records.compare_record_dirs(dir_a, dir_b)
+            self.assertTrue(report.ok)
+            self.assertEqual(report.checked, 2)
+            self.assertEqual(report.mps_a, (False,))
+            self.assertEqual(report.mps_b, (True,))
+
             cli = self._run_cli(dir_a, dir_b)
             self.assertEqual(cli.returncode, 0, cli.stderr)
             self.assertIn("OK: 2", cli.stdout)
 
-            # Records with differing mps flag, timestamp metadata, and outer payload_sha256 still match.
-            real_read = job_records.read_job_record
+    def test_compare_rejects_missing_dir_empty_dirs_and_corrupt_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_a = root / "valid-a"
+            valid_b = root / "valid-b"
+            entries = self._write_fixture_dirs(valid_a, valid_b)
 
-            def read_with_mps_diff(path: Path, **kwargs: object) -> object:
-                rec = real_read(path, **kwargs)  # type: ignore[arg-type]
-                is_b = path.parent.resolve() == dir_b.resolve()
-                return SimpleNamespace(
-                    key=rec.key,
-                    identity=rec.identity,
-                    result=rec.result,
-                    train_loss=rec.train_loss,
-                    payload_sha256=("2" * 64) if is_b else ("1" * 64),
-                    mps=is_b,
-                    written_at_utc="2026-12-07T02:30:00Z" if is_b else "2026-12-07T01:00:00Z",
-                )
+            # Missing directory (side A and side B).
+            missing = root / "does-not-exist"
+            for left, right in ((missing, valid_b), (valid_a, missing)):
+                with self.subTest(case="missing", left=left.name, right=right.name):
+                    rep = job_records.compare_record_dirs(left, right)
+                    self.assertFalse(rep.ok)
+                    self.assertTrue(any(k == "<dir>" for k, _ in rep.mismatches))
+                    cli = self._run_cli(left, right)
+                    self.assertEqual(cli.returncode, 1)
 
-            with mock.patch.object(job_records, "read_job_record", side_effect=read_with_mps_diff):
-                report = job_records.compare_record_dirs(dir_a, dir_b)
+            # Two empty directories.
+            empty_a = root / "empty-a"
+            empty_b = root / "empty-b"
+            empty_a.mkdir()
+            empty_b.mkdir()
+            rep_empty = job_records.compare_record_dirs(empty_a, empty_b)
+            self.assertFalse(rep_empty.ok)
+            self.assertTrue(any(k == "<empty>" for k, _ in rep_empty.mismatches))
+            cli_empty = self._run_cli(empty_a, empty_b)
+            self.assertEqual(cli_empty.returncode, 1)
+
+            # Corrupt/truncated record in side A and in side B.
+            target_key = entries[0][0]
+            orig_bytes = (valid_a / f"{target_key}.pkl").read_bytes()
+            for side, target_dir in (("dir_a", valid_a), ("dir_b", valid_b)):
+                with self.subTest(case="corrupt", side=side):
+                    (target_dir / f"{target_key}.pkl").write_bytes(b"\x80\x05corrupt-truncated")
+                    try:
+                        rep_corrupt = job_records.compare_record_dirs(valid_a, valid_b)
+                        self.assertFalse(rep_corrupt.ok)
+                        self.assertEqual(len(rep_corrupt.mismatches), 1)
+                        self.assertEqual(rep_corrupt.mismatches[0][0], target_key)
+                        self.assertIn(f"{side} invalid", rep_corrupt.mismatches[0][1])
+                        cli_corrupt = self._run_cli(valid_a, valid_b)
+                        self.assertEqual(cli_corrupt.returncode, 1)
+                        self.assertIn(target_key, cli_corrupt.stderr)
+                    finally:
+                        (target_dir / f"{target_key}.pkl").write_bytes(orig_bytes)
+
+    def test_compare_refuses_same_resolved_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dir_a = root / "records"
+            entries = _sample_record_pair()
+            for key, identity, result, loss in entries:
+                write_job_record(dir_a, key, identity, result, loss)
+            alias = root / "records-symlink"
+            alias.symlink_to(dir_a)
+
+            for other in (dir_a, alias):
+                with self.subTest(other=other.name):
+                    report = job_records.compare_record_dirs(dir_a, other)
+                    self.assertFalse(report.ok)
+                    self.assertTrue(any(k == "<dir>" for k, _ in report.mismatches))
+                    cli = self._run_cli(dir_a, other)
+                    self.assertEqual(cli.returncode, 1)
+                    self.assertIn("same directory", cli.stderr.lower())
+
+    def test_compare_reports_mps_and_gpu_uuids_and_enforces_proof_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            dir_a, dir_b = Path(tmp_a), Path(tmp_b)
+            entries = _sample_record_pair()
+            uuids_a = ("uuid-a-0", "uuid-a-1")
+            uuids_b = ("uuid-b-0", "uuid-b-1")
+            for idx, (key, identity, result, loss) in enumerate(entries):
+                write_job_record(dir_a, key, identity, result, loss, mps=False, gpu_index=idx, gpu_uuid=uuids_a[idx])
+                write_job_record(dir_b, key, identity, result, loss, mps=True, gpu_index=idx, gpu_uuid=uuids_b[idx])
+
+            # Valid proof: A all mps=False, B all mps=True, B covers 2 distinct GPU UUIDs.
+            report = job_records.compare_record_dirs(dir_a, dir_b, require_mps_differ=True, require_gpus=2)
             self.assertTrue(report.ok)
-            self.assertEqual(report.checked, 2)
+            self.assertEqual(report.mps_a, (False,))
+            self.assertEqual(report.mps_b, (True,))
+            self.assertEqual(report.gpu_uuids_a, uuids_a)
+            self.assertEqual(report.gpu_uuids_b, uuids_b)
+
+            cli = self._run_cli(dir_a, dir_b, "--require-mps-differ", "--require-gpus", "2")
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertIn("OK: 2", cli.stdout)
+            self.assertIn("uuid-a-0", cli.stdout)
+            self.assertIn("uuid-b-1", cli.stdout)
+            self.assertIn("false", cli.stdout.lower())
+            self.assertIn("true", cli.stdout.lower())
+
+            # --require-gpus fails when side B covers fewer than N distinct GPU UUIDs.
+            too_many = job_records.compare_record_dirs(dir_a, dir_b, require_gpus=3)
+            self.assertFalse(too_many.ok)
+            self.assertTrue(any(k == "<gpus>" for k, _ in too_many.mismatches))
+            cli_gpus_fail = self._run_cli(dir_a, dir_b, "--require-gpus", "3")
+            self.assertEqual(cli_gpus_fail.returncode, 1)
+            self.assertIn("uuid-b-0", cli_gpus_fail.stderr)
+
+            # Reversed sides (A=True, B=False) fail --require-mps-differ.
+            reversed_mps = job_records.compare_record_dirs(dir_b, dir_a, require_mps_differ=True)
+            self.assertFalse(reversed_mps.ok)
+            self.assertTrue(any(k == "<mps>" for k, _ in reversed_mps.mismatches))
+            cli_rev_fail = self._run_cli(dir_b, dir_a, "--require-mps-differ")
+            self.assertEqual(cli_rev_fail.returncode, 1)
+
+        # Both sides mps=False fail --require-mps-differ; missing GPU UUIDs fail --require-gpus 1.
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            dir_a, dir_b = Path(tmp_a), Path(tmp_b)
+            for key, identity, result, loss in _sample_record_pair():
+                write_job_record(dir_a, key, identity, result, loss, mps=False)
+                write_job_record(dir_b, key, identity, result, loss, mps=False)
+
+            both_false = job_records.compare_record_dirs(dir_a, dir_b, require_mps_differ=True)
+            self.assertFalse(both_false.ok)
+            self.assertTrue(any(k == "<mps>" for k, _ in both_false.mismatches))
+
+            no_gpu_uuids = job_records.compare_record_dirs(dir_a, dir_b, require_gpus=1)
+            self.assertFalse(no_gpu_uuids.ok)
+            self.assertTrue(any(k == "<gpus>" for k, _ in no_gpu_uuids.mismatches))
+
+            cli_both_false = self._run_cli(dir_a, dir_b, "--require-mps-differ", "--require-gpus", "1")
+            self.assertEqual(cli_both_false.returncode, 1)
 
 
 if __name__ == "__main__":

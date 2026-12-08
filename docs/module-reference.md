@@ -5950,10 +5950,10 @@ on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
 - `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
   new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
-- `sentinel_jobs(provider, *, device="cuda", horizon=1, fold_id=None, seeds=(0, 1), epochs=20, head=None) -> tuple[tuple[object, ...], ...]`:
-  fixed, deterministic 9-job dev subset for D-111 MPS byte-identity checks (both depths, both supervision cases, dropout 0 and 0.1, both `checkpoints` and `fit` kinds, and one floor-cross fit at floor 15).
+- `sentinel_jobs(provider, *, device="cuda", horizon=1, fold_id=None, seeds=None, epochs=20, head=None) -> tuple[tuple[object, ...], ...]`:
+  fixed, deterministic dev subset for D-111 MPS byte-identity checks (both depths, both supervision cases, dropout 0 and 0.1, both `checkpoints` and `fit` kinds, and one floor-cross fit at floor 15). Default `seeds` scales with `ABACUS_WORKER_GPUS` so job count is at least `2 * len(ABACUS_WORKER_GPUS)` (minimum `(0, 1)` -> 9 jobs; 8 GPUs -> `(0, 1, 2, 3)` -> 17 jobs).
 - `run_v2_sentinel(*, bundle=None, run_root=None, validation_options=None, workers=None, device=None) -> Path`:
-  dispatches only `sentinel_jobs` into `<run_root>/sentinel-records` through `JobRecordStore`. Called by the notebook's `t6a-v2-run` cell when `ABACUS_6A_SENTINEL=1` (skipping the full matrix).
+  verifies the bundle `code_digest` against the running source tree, refuses an existing non-empty or symlinked `<run_root>/sentinel-records` directory, defaults `workers` to `max(4, len(ABACUS_WORKER_GPUS))`, and dispatches only `sentinel_jobs` into `<run_root>/sentinel-records` through `JobRecordStore`. Called by the notebook's `t6a-v2-run` cell when `ABACUS_6A_SENTINEL=1` (skipping the full matrix).
 - `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ..., record_dir=None) -> V2Selection`.
   The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
   When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Each Pass 1 horizon and Pass 2 cell then prints when its fits start, the first finished fit, every 500 fits, and the last, so a search of about 20 hours shows which cell is in progress. When `record_dir` is set, non-pilot jobs are persisted per job in the parent via `tuning/job_records.py` (with resume and parent heartbeat); `None` preserves the exact original path. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
@@ -6120,15 +6120,15 @@ the freeze.
   config/base id, seed, fold id, head, full resolved `NeuralSpec` including
   locked lr/wd/epochs, lambda, floor, checkpoints, bundle digest,
   `code_digest`, and device class) and its SHA-256 hex key.
-- `write_job_record(record_dir, key, identity, result, train_loss, *, mps=False)`
+- `write_job_record(record_dir, key, identity, result, train_loss, *, mps=False, gpu_index=None, gpu_uuid=None, worker_pid=None)`
   and `read_job_record(path, *, expected_key=None, expected_identity=None)`:
   atomic durable writer (a second write to an existing key is a no-op when the
   existing file verifies with the same identity, and raises on a different
-  identity or a corrupt file; `mps` is stored in payload metadata outside
-  `identity`/`key` for the D-111 audit) and verifying reader (raises
-  `CorruptJobRecordError` on torn/hash-mismatched files, `ContractViolation`
-  when a hash-verified file's embedded identity disagrees with its filename or
-  expected key).
+  identity or a corrupt file; `mps`, `gpu_index`, `gpu_uuid`, and `worker_pid`
+  are stored in payload metadata outside `identity`/`key` for the D-111 audit)
+  and verifying reader (raises `CorruptJobRecordError` on torn/hash-mismatched
+  files, `ContractViolation` when a hash-verified file's embedded identity
+  disagrees with its filename or expected key).
 - `class HeartbeatWriter(record_dir, *, interval_seconds=30.0, ...)`: atomically
   rewrites `<record_dir>/heartbeat.json` (`utc_time`, `pid`, `cell`, `done`,
   `total`, `cumulative_done`) at each cell start/end and at most every 30 s.
@@ -6137,15 +6137,19 @@ the freeze.
   MPS audit flag (derived from `CUDA_MPS_PIPE_DIRECTORY` or
   `ABACUS_MPS_PIPE_PREFIX` + `ABACUS_WORKER_GPUS` when omitted), and heartbeat
   for `_dispatch` resume and per-result writes.
-- `class RecordComparison(ok, checked, only_in_a, only_in_b, mismatches)` and
-  `compare_record_dirs(dir_a, dir_b) -> RecordComparison`: compares two
-  job-record directories by key set, per-record `ResultRecord` payload bytes,
-  and `train_loss` bytes, ignoring non-scientific metadata (`mps`, timestamps,
-  `heartbeat.json`, outer `payload_sha256`).
+- `class RecordComparison(ok, checked, only_in_a, only_in_b, mismatches, mps_a=(), mps_b=(), gpu_uuids_a=(), gpu_uuids_b=())`
+  and `compare_record_dirs(dir_a, dir_b, *, require_mps_differ=False, require_gpus=None) -> RecordComparison`:
+  compares two distinct job-record directories (refusing the same resolved
+  path) by key set, per-record `ResultRecord` payload bytes, and `train_loss`
+  bytes, ignoring non-scientific metadata (`mps`, `gpu_index`, `gpu_uuid`,
+  `worker_pid`, timestamps, `heartbeat.json`, outer `payload_sha256`) during
+  byte comparison while reporting per-side `mps` flags and GPU UUIDs and
+  optionally enforcing `require_mps_differ` (side A all `False`, side B all
+  `True`) and `require_gpus` (side B covers at least `N` distinct GPU UUIDs).
 - `main(argv=None) -> int`: CLI entry point for
-  `python -m abacus_core.tuning.job_records compare DIR_A DIR_B`, printing a
-  summary and exiting 0 only when all records match bit-for-bit (1 on any
-  difference).
+  `python -m abacus_core.tuning.job_records compare DIR_A DIR_B [--require-mps-differ] [--require-gpus N]`,
+  printing per-side `mps` flags and GPU UUIDs and exiting 0 only when all
+  records match bit-for-bit and any requested gates hold (1 otherwise).
 
 **Tests:** `tests/shared/test_tuning_job_records.py`, `tests/shared/test_mps_sentinel.py`.
 
