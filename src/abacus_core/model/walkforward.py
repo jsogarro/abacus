@@ -36,6 +36,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from dataclasses import dataclass, replace
 from multiprocessing.queues import SimpleQueue
+from pathlib import Path
 from typing import Final, NamedTuple, TypeVar, cast
 
 import numpy as np
@@ -581,12 +582,12 @@ def _outcome(call: Callable[[], object]) -> bytes:
     """
     try:
         return pickle.dumps((True, call()))
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001  # transports any worker exception back to parent via pickle
         text = traceback.format_exc()
         try:
-            same = pickle.loads(pickle.dumps(error))
+            same = pickle.loads(pickle.dumps(error))  # noqa: S301  # round-trips exception just pickled in this process
             carried = same if type(same) is type(error) and str(same) == str(error) else None
-        except Exception:
+        except (pickle.PickleError, TypeError, AttributeError, EOFError, ValueError, LookupError, RuntimeError):
             carried = None
         return pickle.dumps((False, carried, f"{type(error).__qualname__}: {error}", text))
 
@@ -874,7 +875,7 @@ def _resolve_worker_gpu_uuid(gpu_ref: str, *, mps_active: bool) -> str | None:
 
 def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
     """Return ``(gpu_index, gpu_uuid)`` for this worker after pinning, or ``(None, None)`` on CPU."""
-    global _worker_gpu_uuid
+    global _worker_gpu_uuid  # noqa: PLW0603  # per-process worker GPU UUID cache set once per worker
     if device != "cuda":
         return None, None
     gpu_index: int | None
@@ -906,9 +907,9 @@ def _worker_mps_metadata() -> tuple[str | None, bool]:
     if raw_pipe is None or not raw_pipe.strip():
         return None, False
     pipe_dir = raw_pipe.strip()
-    control = os.path.join(pipe_dir, "control")
+    control = Path(pipe_dir) / "control"
     try:
-        live = os.path.exists(control) and not os.path.isdir(control)
+        live = control.exists() and not control.is_dir()
     except OSError:
         live = False
     return pipe_dir, live
@@ -927,7 +928,7 @@ def _start_spawned_worker(
     reaches the parent only as an anonymous ``BrokenProcessPool``. The watcher is a thread, so a worker stuck
     inside a call that holds the GIL for good outlives its parent; the group timeout stops those.
     """
-    global _init_error, _worker_shared, _worker_gpu_id, _worker_gpu_uuid
+    global _init_error, _worker_shared, _worker_gpu_id, _worker_gpu_uuid  # noqa: PLW0603  # per-process worker globals initialized once by pool initializer
     _init_error = None
     _worker_shared = _NO_SHARED
     _worker_gpu_id = None
@@ -944,10 +945,10 @@ def _start_spawned_worker(
             uuid = _resolve_worker_gpu_uuid(gpu_id, mps_active=mps_active)
             _worker_gpu_uuid = uuid
             if uuid is not None:
-                print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)
+                print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)  # noqa: T201  # one-line worker GPU UUID notice to stderr
         if shared_payload is not None:
-            _worker_shared = pickle.loads(shared_payload)
-    except Exception as error:
+            _worker_shared = pickle.loads(shared_payload)  # noqa: S301  # shared payload pickled by parent in-process for its own spawned workers
+    except Exception as error:  # noqa: BLE001  # captures any initializer failure so first task raises WorkerSetupError
         _init_error = str(error)
 
 
@@ -999,21 +1000,26 @@ def _is_pool_infra_error(error: BaseException) -> bool:
 _last_probe_failed_gpu: str | None = None
 
 
+def _execute_cuda_probe(gpu_id: str | None, mps_pipe_prefix: str | None) -> None:
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    if gpu_id is not None:
+        _pin_worker_gpu(gpu_id, mps_pipe_prefix)
+    result = _cuda_probe(0)
+    if result != 2.0:
+        raise RuntimeError(f"CUDA probe returned {result!r}, expected 2.0")
+
+
 def _run_cuda_probe_child(gpu_id: str | None, mps_pipe_prefix: str | None) -> None:
     target = f"GPU {gpu_id}" if gpu_id is not None else "GPU default"
     try:
-        os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        if gpu_id is not None:
-            _pin_worker_gpu(gpu_id, mps_pipe_prefix)
-        result = _cuda_probe(0)
-        if result != 2.0:
-            raise RuntimeError(f"CUDA probe returned {result!r}, expected 2.0")
-    except Exception as error:
-        print(
+        _execute_cuda_probe(gpu_id, mps_pipe_prefix)
+    except Exception as error:  # noqa: BLE001  # probe child must log and exit 1 on any failure
+        print(  # noqa: T201  # pinned one-line probe failure diagnostic to stderr
             f"CUDA probe failed on {target}: {_error_summary(error)}",
             file=sys.stderr,
             flush=True,
         )
+        # Avoid C exit() / C++ CUDA and MPS atexit teardown, which can hang on a wedged driver or MPS pipe.
         os._exit(1)
     os._exit(0)
 
@@ -1045,7 +1051,7 @@ def _probe_cuda_spawned(
     timeout: float = _CUDA_PROBE_TIMEOUT_SECONDS,
 ) -> bool:
     """Run one CUDA kernel per target GPU in fresh spawned processes so the parent never initialises CUDA."""
-    global _last_probe_failed_gpu
+    global _last_probe_failed_gpu  # noqa: PLW0603  # records last failed GPU id for caller error reporting
     _last_probe_failed_gpu = None
     targets: tuple[str | None, ...] = tuple(dict.fromkeys(gpu_ids)) if gpu_ids else (None,)
     for gpu_id in targets:
@@ -1126,7 +1132,7 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
         phase: str = "waiting for",
     ) -> tuple[bool, str | None]:
         nonlocal pool, gpu_queue, rebuilt
-        global _last_probe_failed_gpu
+        global _last_probe_failed_gpu  # noqa: PLW0603  # resets last failed GPU id before rebuild probe
         if rebuilt:
             return False, None
         close_pool(abort=True)
@@ -1137,7 +1143,7 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
             )
             return False, failed_gpu
         rebuilt = True
-        print(
+        print(  # noqa: T201  # one-line pool rebuild notice to stderr
             f"rebuilding spawn pool once while {phase} {label}: {_error_summary(error)}",
             file=sys.stderr,
             flush=True,
@@ -1192,7 +1198,8 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
         pool, gpu_queue = open_pool()
         for item in items:
             raw = pickle.dumps(item)
-            assert pool is not None
+            if pool is None:
+                raise RuntimeError("spawned pool was not opened")
             try:
                 future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), raw)
             except BrokenProcessPool as error:   # a worker died while the parent was building this item

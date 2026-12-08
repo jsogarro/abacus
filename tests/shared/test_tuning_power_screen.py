@@ -1,17 +1,25 @@
 """DU-015 power screen: p = 3, two BH thresholds, the screen fold, the MDE gate."""
 from __future__ import annotations
 
-from dataclasses import replace
 import hashlib
-from unittest import mock
 import unittest
+from dataclasses import replace
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 import torch
 
-from abacus_core.experiment_contracts import ContractViolation, EdgeSet, last_label_eligible_origin
-from abacus_core.model.edges import RELATION_MACRO_TO_CORPORATE, RELATION_MACRO_TO_MACRO, build_edge_index
+from abacus_core.experiment_contracts import (
+    ContractViolation,
+    EdgeSet,
+    last_label_eligible_origin,
+)
+from abacus_core.model.edges import (
+    RELATION_MACRO_TO_CORPORATE,
+    RELATION_MACRO_TO_MACRO,
+    build_edge_index,
+)
 from abacus_core.timing import FoldWindow, TimingError, TimingPolicy
 from abacus_core.tuning.controls import (
     POWER_REWIRE_NAMESPACE_RELATION_1,
@@ -27,7 +35,6 @@ from abacus_core.tuning.graph import (
     load_graph_definitions,
 )
 from abacus_core.tuning.power_screen import (
-    POWER_BH_Q,
     POWER_BH_Q_RELAXED,
     POWER_CAUSE_COLS,
     POWER_DESIGN_WIDTH,
@@ -134,7 +141,6 @@ class OriginalScreenUnchangedTests(unittest.TestCase):
         self.assertTrue((tested["reference"] == "wild_hc3").all())
         self.assertEqual(int(self.definitions.constants["GRANGER_P"]), 6)
 
-        inputs_h3 = family_inputs(synthetic_fold(60, 3), 3)
         with mock.patch.object(type(self.definitions), "run_family", wraps=self.definitions.run_family):
             keys = self.definitions.primary_reference(3, 30)
         self.assertEqual(keys, "fixedb")
@@ -393,7 +399,7 @@ class PowerRewireTests(unittest.TestCase):
     def fold(self) -> FoldWindow:
         months = tuple(pd.date_range("1990-01-31", periods=140, freq="ME"))
         return FoldWindow(
-            train_positions=tuple(range(0, 109)),
+            train_positions=tuple(range(109)),
             validation_positions=(),
             test_positions=tuple(range(120, 132)),
             purge_positions=tuple(range(109, 115)),

@@ -206,7 +206,7 @@ class ProviderStagedRunner:
         with_losses: Literal[True],
     ) -> tuple[ResultRecord, NDArray[np.float64]]: ...
 
-    def run_spec(
+    def run_spec(  # noqa: PLR0913  # keyword-only fit specification parameters
         self,
         cell: Cell,
         config_id: str,

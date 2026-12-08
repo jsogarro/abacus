@@ -226,8 +226,8 @@ class GpuPinningTests(unittest.TestCase):
             [],
             env={
                 "ABACUS_WORKER_GPUS": "0",
-                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",
-                "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",
+                "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-",  # noqa: S108  # literal /tmp fixture path, never opened
+                "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-1",  # noqa: S108  # literal /tmp fixture path, never opened
             },
         )
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])

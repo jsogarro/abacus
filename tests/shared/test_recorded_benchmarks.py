@@ -798,26 +798,32 @@ class ReplayCarryoverTests(unittest.TestCase):
                         bad_freeze, target_digest=computed_target, tuning_freeze=v1_freeze,
                     )
 
-            with self.subTest("wrong_explicit_freeze_digest"):
-                with self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"):
-                    load_recorded_benchmark_freeze(
-                        RECORDED_ROOT,
-                        target_digest=computed_target,
-                        tuning_freeze=v1_freeze,
-                        freeze_digest="0" * 64,
-                    )
+            with (
+                self.subTest("wrong_explicit_freeze_digest"),
+                self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"),
+            ):
+                load_recorded_benchmark_freeze(
+                    RECORDED_ROOT,
+                    target_digest=computed_target,
+                    tuning_freeze=v1_freeze,
+                    freeze_digest="0" * 64,
+                )
 
-            with self.subTest("wrong_target_digest"):
-                with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
-                    load_recorded_benchmark_freeze(
-                        RECORDED_ROOT, target_digest="e" * 64, tuning_freeze=v1_freeze,
-                    )
+            with (
+                self.subTest("wrong_target_digest"),
+                self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"),
+            ):
+                load_recorded_benchmark_freeze(
+                    RECORDED_ROOT, target_digest="e" * 64, tuning_freeze=v1_freeze,
+                )
 
-            with self.subTest("empty_target_digest"):
-                with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
-                    load_recorded_benchmark_freeze(
-                        RECORDED_ROOT, target_digest="", tuning_freeze=v1_freeze,
-                    )
+            with (
+                self.subTest("empty_target_digest"),
+                self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"),
+            ):
+                load_recorded_benchmark_freeze(
+                    RECORDED_ROOT, target_digest="", tuning_freeze=v1_freeze,
+                )
 
     def test_load_recorded_benchmark_freeze_refuses_consistently_resealed_foreign_root(self):
         v1_freeze = load_frozen(RECORDED_TUNING_FREEZE)
@@ -877,14 +883,16 @@ class ReplayCarryoverTests(unittest.TestCase):
         computed_target = validation_target_digest(self._real_validation_bundle())
         v1_freeze = load_frozen(RECORDED_TUNING_FREEZE)
 
-        with self.subTest("periods_without_validation"):
-            with self.assertRaisesRegex(RecordedBenchmarkError, r"periods must include 'validation'"):
-                load_recorded_benchmark_freeze(
-                    RECORDED_ROOT,
-                    target_digest=computed_target,
-                    tuning_freeze=v1_freeze,
-                    periods=("test",),
-                )
+        with (
+            self.subTest("periods_without_validation"),
+            self.assertRaisesRegex(RecordedBenchmarkError, r"periods must include 'validation'"),
+        ):
+            load_recorded_benchmark_freeze(
+                RECORDED_ROOT,
+                target_digest=computed_target,
+                tuning_freeze=v1_freeze,
+                periods=("test",),
+            )
 
         with self.subTest("missing_benchmark_freeze_file"):
             empty_dir = Path(tempfile.mkdtemp())

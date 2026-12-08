@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from ..model.run_specs import RunSpec
+    from .bundle import LoadedBundle
     from .freeze import ExpectedContext, FreezeRecord
 
 from .v2_registry import (
@@ -76,15 +77,15 @@ __all__ = (
     "V2HorizonLock",
     "V2Selection",
     "authorize_v2_test",
-    "sentinel_jobs",
-    "run_v2_sentinel",
-    "run_v2_validation",
-    "run_v2_test",
     "report_pass1_budget",
     "report_pass2_budget",
-    "write_v2_selection",
-    "write_v2_panels",
+    "run_v2_sentinel",
+    "run_v2_test",
+    "run_v2_validation",
     "selection_fingerprint",
+    "sentinel_jobs",
+    "write_v2_panels",
+    "write_v2_selection",
 )
 
 #: 96 settings × 40 folds × 3 seeds, each trained to 200 epochs.
@@ -522,7 +523,7 @@ def _run_v2_job_recorded(
     return result, train_loss, gpu_index, gpu_uuid, os.getpid(), mps_pipe, mps_pipe_live
 
 
-def _collect_recorded(
+def _collect_recorded(  # noqa: PLR0913  # keyword-only recording and progress state
     results: list[object],
     pending_indices: Sequence[int],
     pending_meta: Sequence[tuple[str, dict[str, object]]],
@@ -579,7 +580,7 @@ def _dispatch(
 
     if record_store is None or (jobs and all(job[0] == "pilot" for job in jobs)):
         if progress is not None:
-            print(f"{progress}: starting {len(jobs)} fits", flush=True)
+            print(f"{progress}: starting {len(jobs)} fits", flush=True)  # noqa: T201  # launcher progress output
         if workers == 1 and all(job[2] == "cpu" for job in jobs):
             return _collect_with_progress(
                 (_run_v2_job(job) for job in jobs), label=progress, total=len(jobs),
@@ -616,12 +617,12 @@ def _dispatch(
 
     if progress is not None:
         if cached_count:
-            print(
+            print(  # noqa: T201  # launcher progress output
                 f"{progress}: starting {len(pending_jobs)} fits ({cached_count}/{total} resumed)",
                 flush=True,
             )
         else:
-            print(f"{progress}: starting {total} fits", flush=True)
+            print(f"{progress}: starting {total} fits", flush=True)  # noqa: T201  # launcher progress output
 
     record_store.heartbeat.cell_start(cell=label, done=cached_count, total=total)
     done = cached_count
@@ -840,7 +841,147 @@ def _sentinel_min_jobs() -> int:
     return max(9, 2 * n_gpus)
 
 
-def sentinel_jobs(
+_SentinelSlot = tuple[str, Cell, str, NeuralSpec, float, int, tuple[int, ...] | None]
+
+
+@dataclass(frozen=True)
+class _SentinelContext:
+    provider: DataProvider
+    device: str
+    head: HeadSpec
+    horizon: int
+    epochs: int
+
+
+def _validate_sentinel_inputs(
+    provider: DataProvider,
+    *,
+    device: str,
+    horizon: int,
+    fold_id: int | None,
+    seeds: Sequence[int] | None,
+) -> tuple[tuple[int, ...], int, tuple[int, ...]]:
+    from ..model.device import check_device
+
+    check_device(device)
+    fold_ids = tuple(provider.fold_ids(horizon))
+    if not fold_ids:
+        raise ContractViolation(f"sentinel_jobs requires at least one fold at horizon {horizon}")
+    chosen_fold = fold_ids[0] if fold_id is None else fold_id
+    if chosen_fold not in fold_ids:
+        raise ContractViolation(f"sentinel fold {chosen_fold} is not available at horizon {horizon}")
+    if seeds is None:
+        return fold_ids, chosen_fold, (0, 1)
+    seed_tuple = tuple(seeds)
+    if (
+        not seed_tuple
+        or len(set(seed_tuple)) != len(seed_tuple)
+        or any(type(s) is not int or s not in VALIDATION_SEEDS for s in seed_tuple)
+    ):
+        raise ContractViolation(
+            f"sentinel_jobs seeds must be unique entries from {VALIDATION_SEEDS}; got {seed_tuple!r}"
+        )
+    return fold_ids, chosen_fold, seed_tuple
+
+
+def _sentinel_slot_templates(horizon: int, epochs: int) -> tuple[_SentinelSlot, ...]:
+    cpi_cell = _cpi_cell(horizon)
+    all_cell = Cell(horizon=horizon, supervision="forecast_all")
+    return (
+        (
+            "checkpoints", cpi_cell,
+            pass1_base_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1),
+            _pass1_neural(layers=1, learning_rate=0.003, weight_decay=0.1, epochs=epochs),
+            0.0, 30, (epochs,),
+        ),
+        (
+            "fit", cpi_cell,
+            pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.1, lam=0.0, df_floor=30),
+            NeuralSpec(0.003, 8, 0.1, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=1),
+            0.0, 30, None,
+        ),
+        (
+            "fit", all_cell,
+            pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.0, lam=0.2, df_floor=30),
+            NeuralSpec(0.003, 8, 0.0, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2),
+            0.2, 30, None,
+        ),
+        (
+            "fit", all_cell,
+            pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.1, lam=0.2, df_floor=30),
+            NeuralSpec(0.003, 8, 0.1, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2),
+            0.2, 30, None,
+        ),
+        (
+            "fit", cpi_cell,
+            pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=0.0, df_floor=15),
+            NeuralSpec(0.003, 8, 0.0, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=1),
+            0.0, 15, None,
+        ),
+    )
+
+
+def _build_sentinel_slot_job(
+    template: _SentinelSlot,
+    ctx: _SentinelContext,
+    *,
+    seed: int,
+    fid: int,
+) -> tuple[object, ...]:
+    kind, cell, cfg_id, neural, lam, floor, checkpoints = template
+    if checkpoints is not None:
+        return (kind, ctx.provider, ctx.device, cell, cfg_id, seed, fid, ctx.head, neural, lam, floor, checkpoints)
+    return (kind, ctx.provider, ctx.device, cell, cfg_id, seed, fid, ctx.head, neural, lam, floor)
+
+
+def _sentinel_extra_candidates(
+    slots: tuple[_SentinelSlot, ...],
+    ctx: _SentinelContext,
+    *,
+    fold_ids: tuple[int, ...],
+    chosen_fold: int,
+    fold_id: int | None,
+) -> list[tuple[object, ...]]:
+    cpi_cell = _cpi_cell(ctx.horizon)
+    all_cell = Cell(horizon=ctx.horizon, supervision="forecast_all")
+    # 1. Remaining legal VALIDATION_SEEDS on the primary fold for the same 5 D-111 configs.
+    extra_candidates = [
+        _build_sentinel_slot_job(slots[slot], ctx, seed=2, fid=chosen_fold)
+        for slot in range(4)
+    ]
+    extra_candidates.extend(
+        _build_sentinel_slot_job(slots[4], ctx, seed=seed, fid=chosen_fold)
+        for seed in (1, 2)
+    )
+    # 2. Additional folds of the same 5 D-111 configs across VALIDATION_SEEDS.
+    other_folds = [fid for fid in fold_ids if fid != chosen_fold] if fold_id is None else []
+    extra_candidates.extend(
+        _build_sentinel_slot_job(slots[slot], ctx, seed=seed, fid=fid)
+        for fid in other_folds
+        for seed in VALIDATION_SEEDS
+        for slot in range(5)
+    )
+    # 3. Fallback legal approved v2 configs on chosen_fold when only one fold is available.
+    extra_configs = (
+        (all_cell, pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.0, lam=0.2, df_floor=15),
+         NeuralSpec(0.003, 8, 0.0, ctx.epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2), 0.2, 15),
+        (cpi_cell, pass2_id(rgat_layers=1, lags=3, hidden=8, dropout=0.1, lam=0.0, df_floor=30),
+         NeuralSpec(0.003, 8, 0.1, ctx.epochs, network="v2", lags=3, weight_decay=0.1, rgat_layers=1), 0.0, 30),
+        (all_cell, pass2_id(rgat_layers=2, lags=3, hidden=8, dropout=0.0, lam=0.2, df_floor=30),
+         NeuralSpec(0.003, 8, 0.0, ctx.epochs, network="v2", lags=3, weight_decay=0.1, rgat_layers=2), 0.2, 30),
+    )
+    extra_candidates.extend(
+        (
+            "fit", ctx.provider, ctx.device, cell_cfg, cfg_id, seed, chosen_fold,
+            ctx.head, neural_cfg, lam_cfg, floor_cfg,
+        )
+        for cell_cfg, cfg_id, neural_cfg, lam_cfg, floor_cfg in extra_configs
+        for seed in VALIDATION_SEEDS
+    )
+    return extra_candidates
+
+
+def sentinel_jobs(  # noqa: PLR0913  # keyword-only sentinel job options
     provider: DataProvider,
     *,
     device: str = "cuda",
@@ -860,141 +1001,39 @@ def sentinel_jobs(
     legal jobs (9 jobs for ``<=4`` GPUs; >=16 jobs for 8 GPUs using legal seeds across
     folds/configs of the same D-111 subset).
     """
-    from ..model.device import check_device
-
-    check_device(device)
-    fold_ids = tuple(provider.fold_ids(horizon))
-    if not fold_ids:
-        raise ContractViolation(f"sentinel_jobs requires at least one fold at horizon {horizon}")
-    chosen_fold = fold_ids[0] if fold_id is None else fold_id
-    if chosen_fold not in fold_ids:
-        raise ContractViolation(f"sentinel fold {chosen_fold} is not available at horizon {horizon}")
-    if seeds is not None:
-        seed_tuple = tuple(seeds)
-        if (
-            not seed_tuple
-            or len(set(seed_tuple)) != len(seed_tuple)
-            or any(type(s) is not int or s not in VALIDATION_SEEDS for s in seed_tuple)
-        ):
-            raise ContractViolation(
-                f"sentinel_jobs seeds must be unique entries from {VALIDATION_SEEDS}; got {seed_tuple!r}"
-            )
-    else:
-        seed_tuple = (0, 1)
-
-    resolved_head = HeadSpec(3, 12) if head is None else head
-    cpi_cell = _cpi_cell(horizon)
-    all_cell = Cell(horizon=horizon, supervision="forecast_all")
-
-    d1_p1_base = pass1_base_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1)
-    d1_p1_neural = _pass1_neural(layers=1, learning_rate=0.003, weight_decay=0.1, epochs=epochs)
-    d1_drop01_id = pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.1, lam=0.0, df_floor=30)
-    d1_drop01_neural = NeuralSpec(
-        0.003, 8, 0.1, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=1,
+    fold_ids, chosen_fold, seed_tuple = _validate_sentinel_inputs(
+        provider, device=device, horizon=horizon, fold_id=fold_id, seeds=seeds,
     )
-    d2_drop00_id = pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.0, lam=0.2, df_floor=30)
-    d2_drop00_neural = NeuralSpec(
-        0.003, 8, 0.0, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2,
+    ctx = _SentinelContext(
+        provider=provider,
+        device=device,
+        head=HeadSpec(3, 12) if head is None else head,
+        horizon=horizon,
+        epochs=epochs,
     )
-    d2_drop01_id = pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.1, lam=0.2, df_floor=30)
-    d2_drop01_neural = NeuralSpec(
-        0.003, 8, 0.1, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2,
-    )
-    floor_cross_id = pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=0.0, df_floor=15)
-    floor_cross_neural = NeuralSpec(
-        0.003, 8, 0.0, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=1,
-    )
+    slots = _sentinel_slot_templates(horizon, epochs)
 
-    def _base_job(slot: int, seed: int, fid: int) -> tuple[object, ...]:
-        if slot == 0:
-            return (
-                "checkpoints", provider, device, cpi_cell, d1_p1_base, seed, fid,
-                resolved_head, d1_p1_neural, 0.0, 30, (epochs,),
-            )
-        if slot == 1:
-            return (
-                "fit", provider, device, cpi_cell, d1_drop01_id, seed, fid,
-                resolved_head, d1_drop01_neural, 0.0, 30,
-            )
-        if slot == 2:
-            return (
-                "fit", provider, device, all_cell, d2_drop00_id, seed, fid,
-                resolved_head, d2_drop00_neural, 0.2, 30,
-            )
-        if slot == 3:
-            return (
-                "fit", provider, device, all_cell, d2_drop01_id, seed, fid,
-                resolved_head, d2_drop01_neural, 0.2, 30,
-            )
-        return (
-            "fit", provider, device, cpi_cell, floor_cross_id, seed, fid,
-            resolved_head, floor_cross_neural, 0.0, 15,
-        )
-
-    jobs: list[tuple[object, ...]] = []
-    for slot in range(4):
-        for seed in seed_tuple:
-            jobs.append(_base_job(slot, seed, chosen_fold))
-    jobs.append(_base_job(4, seed_tuple[0], chosen_fold))
+    jobs = [
+        _build_sentinel_slot_job(slots[slot], ctx, seed=seed, fid=chosen_fold)
+        for slot in range(4)
+        for seed in seed_tuple
+    ]
+    jobs.append(_build_sentinel_slot_job(slots[4], ctx, seed=seed_tuple[0], fid=chosen_fold))
 
     if seeds is None:
         min_jobs = _sentinel_min_jobs()
         if len(jobs) < min_jobs:
-            extra_candidates: list[tuple[object, ...]] = []
-            # 1. Remaining legal VALIDATION_SEEDS on the primary fold for the same 5 D-111 configs.
-            for slot in range(4):
-                extra_candidates.append(_base_job(slot, 2, chosen_fold))
-            for seed in (1, 2):
-                extra_candidates.append(_base_job(4, seed, chosen_fold))
-            # 2. Additional folds of the same 5 D-111 configs across VALIDATION_SEEDS.
-            other_folds = [fid for fid in fold_ids if fid != chosen_fold] if fold_id is None else []
-            for fid in other_folds:
-                for seed in VALIDATION_SEEDS:
-                    for slot in range(5):
-                        extra_candidates.append(_base_job(slot, seed, fid))
-            # 3. Fallback legal approved v2 configs on chosen_fold when only one fold is available.
-            extra_configs = (
-                (all_cell, pass2_id(rgat_layers=2, lags=6, hidden=8, dropout=0.0, lam=0.2, df_floor=15),
-                 NeuralSpec(0.003, 8, 0.0, epochs, network="v2", lags=6, weight_decay=0.1, rgat_layers=2), 0.2, 15),
-                (cpi_cell, pass2_id(rgat_layers=1, lags=3, hidden=8, dropout=0.1, lam=0.0, df_floor=30),
-                 NeuralSpec(0.003, 8, 0.1, epochs, network="v2", lags=3, weight_decay=0.1, rgat_layers=1), 0.0, 30),
-                (all_cell, pass2_id(rgat_layers=2, lags=3, hidden=8, dropout=0.0, lam=0.2, df_floor=30),
-                 NeuralSpec(0.003, 8, 0.0, epochs, network="v2", lags=3, weight_decay=0.1, rgat_layers=2), 0.2, 30),
+            extra_candidates = _sentinel_extra_candidates(
+                slots, ctx, fold_ids=fold_ids, chosen_fold=chosen_fold, fold_id=fold_id,
             )
-            for cell_cfg, cfg_id, neural_cfg, lam_cfg, floor_cfg in extra_configs:
-                for seed in VALIDATION_SEEDS:
-                    extra_candidates.append((
-                        "fit", provider, device, cell_cfg, cfg_id, seed, chosen_fold,
-                        resolved_head, neural_cfg, lam_cfg, floor_cfg,
-                    ))
-            for candidate in extra_candidates:
-                if len(jobs) >= min_jobs:
-                    break
-                jobs.append(candidate)
+            jobs.extend(extra_candidates[: min_jobs - len(jobs)])
 
     return tuple(jobs)
 
 
-def run_v2_sentinel(
-    *,
-    bundle: object | None = None,
-    run_root: str | Path | None = None,
-    validation_options: Mapping[str, object] | None = None,
-    workers: int | None = None,
-    device: str | None = None,
-) -> Path:
-    """Run only :func:`sentinel_jobs` and write durable records to ``<run_root>/sentinel-records``.
-
-    Used by the notebook's ``t6a-v2-run`` cell when ``ABACUS_6A_SENTINEL=1`` so the
-    unattended execution path can run the D-111 MPS sentinel without running the full matrix.
-    Requires a fresh (absent or empty) ``sentinel-records`` directory and a bundle whose
-    ``code_digest`` matches the running source tree.
-    """
-    from ..model.device import check_device
-    from ..model.walkforward import _worker_gpu_ids
+def _resolve_sentinel_bundle(bundle: object | None, opts: Mapping[str, object]) -> LoadedBundle:
     from .bundle import LoadedBundle, code_digest, load_bundle
 
-    opts = validation_options or {}
     loaded = bundle if bundle is not None else opts.get("bundle")
     if loaded is None:
         env_bundle = os.environ.get("ABACUS_6A_SENTINEL_BUNDLE")
@@ -1008,7 +1047,10 @@ def run_v2_sentinel(
     project_root = Path(__file__).resolve().parents[3]
     if code_digest(project_root) != loaded.manifest.code_digest:
         raise ContractViolation("the v2 bundle was built from another source tree")
+    return loaded
 
+
+def _resolve_sentinel_record_dir(run_root: str | Path | None, opts: Mapping[str, object]) -> Path:
     out_root_raw: object = run_root
     if out_root_raw is None:
         env_root = os.environ.get("ABACUS_6A_ROOT")
@@ -1028,6 +1070,11 @@ def run_v2_sentinel(
         raise ContractViolation(
             f"{record_dir} already exists and is non-empty; sentinel requires a fresh directory"
         )
+    return record_dir
+
+
+def _resolve_sentinel_device(device: str | None, opts: Mapping[str, object]) -> str:
+    from ..model.device import check_device
 
     if device is not None:
         resolved_device = device
@@ -1036,6 +1083,11 @@ def run_v2_sentinel(
     else:
         resolved_device = os.environ.get("ABACUS_6A_DEVICE", "cuda")
     check_device(resolved_device)
+    return resolved_device
+
+
+def _resolve_sentinel_workers(workers: int | None, opts: Mapping[str, object]) -> int:
+    from ..model.walkforward import _worker_gpu_ids
 
     gpu_ids = _worker_gpu_ids()
     default_workers = max(V2_DEFAULT_WORKERS, 2 * len(gpu_ids) if gpu_ids is not None else 0)
@@ -1048,6 +1100,29 @@ def run_v2_sentinel(
     else:
         resolved_workers = default_workers
     _workers(resolved_workers)
+    return resolved_workers
+
+
+def run_v2_sentinel(
+    *,
+    bundle: object | None = None,
+    run_root: str | Path | None = None,
+    validation_options: Mapping[str, object] | None = None,
+    workers: int | None = None,
+    device: str | None = None,
+) -> Path:
+    """Run only :func:`sentinel_jobs` and write durable records to ``<run_root>/sentinel-records``.
+
+    Used by the notebook's ``t6a-v2-run`` cell when ``ABACUS_6A_SENTINEL=1`` so the
+    unattended execution path can run the D-111 MPS sentinel without running the full matrix.
+    Requires a fresh (absent or empty) ``sentinel-records`` directory and a bundle whose
+    ``code_digest`` matches the running source tree.
+    """
+    opts = validation_options or {}
+    loaded = _resolve_sentinel_bundle(bundle, opts)
+    record_dir = _resolve_sentinel_record_dir(run_root, opts)
+    resolved_device = _resolve_sentinel_device(device, opts)
+    resolved_workers = _resolve_sentinel_workers(workers, opts)
 
     provider = canonical_provider(loaded.inputs)
     jobs = sentinel_jobs(provider, device=resolved_device)
@@ -1069,7 +1144,7 @@ def run_v2_sentinel(
         device_class=dcls,
     )
     _dispatch(jobs, workers=resolved_workers, progress="v2.1 sentinel", record_store=store)
-    print(f"v2.1 sentinel: {len(jobs)} jobs recorded in {record_dir}", flush=True)
+    print(f"v2.1 sentinel: {len(jobs)} jobs recorded in {record_dir}", flush=True)  # noqa: T201  # launcher progress output
     return record_dir
 
 
@@ -1407,7 +1482,11 @@ def write_v2_selection(
     entry per Pass 2 block carrying that horizon's lock and the Pass 2 trace.
     Returns the file SHA-256.
     """
-    from .freeze_build import SELECTION_SEAL_FIELD, selection_seal, write_selection_receipt
+    from .freeze_build import (
+        SELECTION_SEAL_FIELD,
+        selection_seal,
+        write_selection_receipt,
+    )
 
     if not isinstance(bundle_content_digest, str) or not bundle_content_digest.strip():
         raise ContractViolation("bundle_content_digest must be a nonempty string")

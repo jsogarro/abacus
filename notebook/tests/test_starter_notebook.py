@@ -3,19 +3,22 @@
 import contextlib
 import io
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import torch
 
 from abacus_core.benchmarks.tuning import TRACE_COLUMNS
-from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
-
+from abacus_core.timing import (
+    TimingPolicy,
+    build_monthly_folds,
+    scoreable_validation_origins,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
@@ -203,8 +206,8 @@ class StarterNotebookTest(unittest.TestCase):
         self.assertEqual(missing, [])
 
     def test_python_export_matches_without_ipython(self):
-        from unittest import mock
         import warnings
+        from unittest import mock
 
         import nbformat
         from nbconvert import PythonExporter
@@ -616,7 +619,6 @@ class JointExecutionCellsTest(unittest.TestCase):
     def gate(self, rows, matrix=None):
         import dataclasses
         import json
-        import os
 
         from abacus_core.model.run_specs import enumerate_runs
 
@@ -835,7 +837,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                 mock.patch.object(controls, "write_rewire_report", write_rewire), \
                 mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen), \
                 mock.patch("abacus_core.tuning.graph.PairFamilyInputs", SimpleNamespace), \
-                mock.patch("abacus_core.tuning.graph.load_graph_definitions", lambda: {}), \
+                mock.patch("abacus_core.tuning.graph.load_graph_definitions", dict), \
                 mock.patch("abacus_core.tuning.graph.fixedb_keys_for", lambda _pair, _definitions: set()), \
                 mock.patch("abacus_core.tuning.graph.build_graphs_for_floors", built_floor_graphs), \
                 mock.patch("abacus_core.model.graph_parallel.parallel_map", lambda fn, keys, _workers: [fn(key) for key in keys]), \
@@ -1262,8 +1264,7 @@ class JointExecutionCellsTest(unittest.TestCase):
     def test_the_run_reports_exclusions_and_rank_deficient_folds(self):
         import json
 
-        from abacus_core.model.run_specs import CASES, enumerate_runs
-        from abacus_core.seeding import SEEDS
+        from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0,)))
         with tempfile.TemporaryDirectory() as directory:
@@ -1382,7 +1383,10 @@ class JointExecutionCellsTest(unittest.TestCase):
         from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
-        short = lambda path, *, freeze_digest: SimpleNamespace(panel=pd.DataFrame({"fold_id": []}))
+
+        def short(path, *, freeze_digest):
+            return SimpleNamespace(panel=pd.DataFrame({"fold_id": []}))
+
         with self.assertRaisesRegex(RuntimeError, "stored panel holds 0 rows"):
             self.with_root(FROZEN, matrix, overrides={"read_panel": short})
 
@@ -1528,13 +1532,13 @@ class JointExecutionCellsTest(unittest.TestCase):
         }
         patches = {
             "abacus_core.tuning.graph.PairFamilyInputs": SimpleNamespace,
-            "abacus_core.tuning.graph.load_graph_definitions": lambda: {},
+            "abacus_core.tuning.graph.load_graph_definitions": dict,
             "abacus_core.tuning.graph.fixedb_keys_for": lambda _pair, _definitions: frozenset({key}),
             "abacus_core.tuning.graph.build_graphs_for_floors": graphs,
             "abacus_core.tuning.protocol.FIRST_TEST_FOLD_ID": 2,
             "abacus_core.model.graph_parallel.parallel_map": parallel or (lambda fn, items, _workers: [fn(i) for i in items]),
             "abacus_core.model.graph_parallel.build_fixedb_refs": refs,
-            "abacus_core.model.graph_parallel.environment_record": lambda: {},
+            "abacus_core.model.graph_parallel.environment_record": dict,
             "abacus_core.model.walkforward.map_forked": lambda fn, items, _workers: [None for _ in items],
             "abacus_core.tuning.bundle.fold_graph_from_record": lambda record, _nodes: record,
             "abacus_core.tuning.bundle.write_bundle": lambda *_a, **_k: "digest",
@@ -1630,7 +1634,11 @@ class ComparisonRunCellTest(unittest.TestCase):
         import numpy as np
 
         from abacus_core.benchmarks.harness import (
-            comparison_table, coverage_table, describe_missing, headline_table, split_validation_test,
+            comparison_table,
+            coverage_table,
+            describe_missing,
+            headline_table,
+            split_validation_test,
         )
 
         folds = h2_folds(3)
@@ -2099,14 +2107,13 @@ class ArmControlCellsTest(unittest.TestCase):
         ), mock.patch(
             "abacus_core.tuning.oos.load_authority",
             return_value=(SimpleNamespace(freeze_digest="f" * 64), None),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "no rewire report"):
-                run_standalone_cell(ATTRIBUTION_CELL_ID, {
-                    "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
-                    "ABACUS_6A_ARM1_ROOTS": "arm1-root",
-                    "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
-                    "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
-                })
+        ), self.assertRaisesRegex(RuntimeError, "no rewire report"):
+            run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
+                "ABACUS_6A_ARM1_ROOTS": "arm1-root",
+                "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
+            })
 
     def test_the_attribution_cell_reads_a_recorded_control_root(self):
         # A recorded control run's root cannot be ABACUS_6A_ROOT: the 6a-root cell refuses one that exists.

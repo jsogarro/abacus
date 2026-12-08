@@ -21,7 +21,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ DEFAULT_CONFIG = Path("infra/vast/instance.json")
 # Directly under $HOME, in a directory this tool creates 0700: ~/.local is not
 # guaranteed private on every teammate's machine.
 DEFAULT_STATE = Path.home() / ".abacus" / "vast" / "vast-instance.json"
-FORBIDDEN_KEY = re.compile(r"(?:api[_-]?key|token|private[_-]?key|password|secret)", re.I)
+FORBIDDEN_KEY = re.compile(r"(?:api[_-]?key|token|private[_-]?key|password|secret)", re.IGNORECASE)
 HEX_SHA1_OR_SHA256 = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 SAFE_LABEL = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$")
@@ -268,6 +268,108 @@ def _find_forbidden_keys(value: object, path: str = "config") -> list[str]:
     return found
 
 
+def _validate_template_section(template: object, errors: list[str]) -> None:
+    _check_keys(
+        template,
+        "template",
+        {"name", "image", "hash", "image_digest", "disk_gb"},
+        errors,
+    )
+    if not isinstance(template, dict):
+        return
+    _required_string(template.get("name"), "template.name", errors)
+    _required_string(template.get("image"), "template.image", errors)
+    _required_string(template.get("hash"), "template.hash", errors)
+    disk = template.get("disk_gb")
+    try:
+        valid_disk = (
+            isinstance(disk, int)
+            and not isinstance(disk, bool)
+            and disk >= 130
+            and math.isfinite(float(disk))
+        )
+    except (OverflowError, ValueError):
+        valid_disk = False
+    if not valid_disk:
+        errors.append("template.disk_gb must be an integer of at least 130 GB")
+    digest = template.get("image_digest")
+    if digest is not None and (
+        not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)
+    ):
+        errors.append("template.image_digest must be null or sha256:<64 hex characters>")
+
+
+def _validate_rental_section(
+    rental: object,
+    errors: list[str],
+    *,
+    max_hourly_usd_ceiling: float | None,
+    max_total_usd_ceiling: float | None,
+) -> None:
+    _check_keys(
+        rental,
+        "rental",
+        {"type", "max_hourly_usd", "max_total_usd", "max_runtime_hours"},
+        errors,
+    )
+    if not isinstance(rental, dict):
+        return
+    if rental.get("type") != "on-demand":
+        errors.append("rental.type must be on-demand")
+    if max_hourly_usd_ceiling is not None or rental.get("max_hourly_usd") is not None:
+        _positive_number(rental.get("max_hourly_usd"), "rental.max_hourly_usd", errors)
+    if max_total_usd_ceiling is not None or rental.get("max_total_usd") is not None:
+        _positive_number(rental.get("max_total_usd"), "rental.max_total_usd", errors)
+    _positive_number(rental.get("max_runtime_hours"), "rental.max_runtime_hours", errors)
+    for field, ceiling in (
+        ("max_hourly_usd", max_hourly_usd_ceiling),
+        ("max_runtime_hours", MAX_RUNTIME_HOURS_CEILING),
+        ("max_total_usd", max_total_usd_ceiling),
+    ):
+        if ceiling is None:
+            continue
+        value = rental.get(field)
+        if _is_number(value) and value > ceiling:
+            errors.append(f"rental.{field} must not exceed {ceiling}")
+
+
+def _validate_requirements_section(requirements: object, errors: list[str]) -> None:
+    _check_keys(
+        requirements,
+        "requirements",
+        {
+            "gpu_name", "num_gpus", "gpu_ram_mb", "cpu_ram_mb",
+            "cpu_cores_effective", "vms_enabled", "verified", "rentable",
+        },
+        errors,
+    )
+    if not isinstance(requirements, dict):
+        return
+    gpu_name = requirements.get("gpu_name")
+    if not isinstance(gpu_name, str) or not SAFE_GPU_NAME.fullmatch(gpu_name):
+        errors.append("requirements.gpu_name must use the Vast CLI token form, such as RTX_5090")
+    for field in ("num_gpus", "gpu_ram_mb", "cpu_ram_mb", "cpu_cores_effective"):
+        _positive_integer(requirements.get(field), f"requirements.{field}", errors)
+    errors.extend(
+        f"requirements.{field} must be true"
+        for field in ("vms_enabled", "verified", "rentable")
+        if requirements.get(field) is not True
+    )
+
+
+def _validate_top_level_fields(config: dict[str, Any], errors: list[str]) -> None:
+    if config.get("schema_version") != 1 or isinstance(config.get("schema_version"), bool):
+        errors.append("schema_version must be 1")
+    label = config.get("label")
+    if not isinstance(label, str) or not SAFE_LABEL.fullmatch(label):
+        errors.append("label must contain 1-63 safe letters, digits, dots, underscores, or hyphens")
+    if config.get("vast_cli_version") != PINNED_CLI_VERSION:
+        errors.append(f"vast_cli_version must be pinned to {PINNED_CLI_VERSION}")
+    fingerprint = config.get("operator_ssh_key_fingerprint")
+    if not isinstance(fingerprint, str) or not OPENSSH_FINGERPRINT.fullmatch(fingerprint):
+        errors.append("operator_ssh_key_fingerprint must be an OpenSSH SHA256 fingerprint")
+
+
 def validate_config(
     config: object,
     *,
@@ -289,97 +391,15 @@ def validate_config(
         "operator_ssh_key_fingerprint",
     }
     _check_keys(config, "config", top_keys, errors)
-    if config.get("schema_version") != 1 or isinstance(config.get("schema_version"), bool):
-        errors.append("schema_version must be 1")
-    label = config.get("label")
-    if not isinstance(label, str) or not SAFE_LABEL.fullmatch(label):
-        errors.append("label must contain 1-63 safe letters, digits, dots, underscores, or hyphens")
-    if config.get("vast_cli_version") != PINNED_CLI_VERSION:
-        errors.append(f"vast_cli_version must be pinned to {PINNED_CLI_VERSION}")
-    fingerprint = config.get("operator_ssh_key_fingerprint")
-    if not isinstance(fingerprint, str) or not OPENSSH_FINGERPRINT.fullmatch(fingerprint):
-        errors.append("operator_ssh_key_fingerprint must be an OpenSSH SHA256 fingerprint")
-
-    template = config.get("template")
-    _check_keys(
-        template,
-        "template",
-        {"name", "image", "hash", "image_digest", "disk_gb"},
+    _validate_top_level_fields(config, errors)
+    _validate_template_section(config.get("template"), errors)
+    _validate_rental_section(
+        config.get("rental"),
         errors,
+        max_hourly_usd_ceiling=max_hourly_usd_ceiling,
+        max_total_usd_ceiling=max_total_usd_ceiling,
     )
-    if isinstance(template, dict):
-        _required_string(template.get("name"), "template.name", errors)
-        _required_string(template.get("image"), "template.image", errors)
-        _required_string(template.get("hash"), "template.hash", errors)
-        disk = template.get("disk_gb")
-        try:
-            valid_disk = (
-                isinstance(disk, int)
-                and not isinstance(disk, bool)
-                and disk >= 130
-                and math.isfinite(float(disk))
-            )
-        except (OverflowError, ValueError):
-            valid_disk = False
-        if not valid_disk:
-            errors.append("template.disk_gb must be an integer of at least 130 GB")
-        digest = template.get("image_digest")
-        if digest is not None and (
-            not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)
-        ):
-            errors.append("template.image_digest must be null or sha256:<64 hex characters>")
-
-    rental = config.get("rental")
-    _check_keys(
-        rental,
-        "rental",
-        {"type", "max_hourly_usd", "max_total_usd", "max_runtime_hours"},
-        errors,
-    )
-    if isinstance(rental, dict):
-        if rental.get("type") != "on-demand":
-            errors.append("rental.type must be on-demand")
-        if max_hourly_usd_ceiling is None:
-            if rental.get("max_hourly_usd") is not None:
-                _positive_number(rental.get("max_hourly_usd"), "rental.max_hourly_usd", errors)
-        else:
-            _positive_number(rental.get("max_hourly_usd"), "rental.max_hourly_usd", errors)
-        if max_total_usd_ceiling is None:
-            if rental.get("max_total_usd") is not None:
-                _positive_number(rental.get("max_total_usd"), "rental.max_total_usd", errors)
-        else:
-            _positive_number(rental.get("max_total_usd"), "rental.max_total_usd", errors)
-        _positive_number(rental.get("max_runtime_hours"), "rental.max_runtime_hours", errors)
-        for field, ceiling in (
-            ("max_hourly_usd", max_hourly_usd_ceiling),
-            ("max_runtime_hours", MAX_RUNTIME_HOURS_CEILING),
-            ("max_total_usd", max_total_usd_ceiling),
-        ):
-            if ceiling is None:
-                continue
-            value = rental.get(field)
-            if _is_number(value) and value > ceiling:
-                errors.append(f"rental.{field} must not exceed {ceiling}")
-
-    requirements = config.get("requirements")
-    _check_keys(
-        requirements,
-        "requirements",
-        {
-            "gpu_name", "num_gpus", "gpu_ram_mb", "cpu_ram_mb",
-            "cpu_cores_effective", "vms_enabled", "verified", "rentable",
-        },
-        errors,
-    )
-    if isinstance(requirements, dict):
-        gpu_name = requirements.get("gpu_name")
-        if not isinstance(gpu_name, str) or not SAFE_GPU_NAME.fullmatch(gpu_name):
-            errors.append("requirements.gpu_name must use the Vast CLI token form, such as RTX_5090")
-        for field in ("num_gpus", "gpu_ram_mb", "cpu_ram_mb", "cpu_cores_effective"):
-            _positive_integer(requirements.get(field), f"requirements.{field}", errors)
-        for field in ("vms_enabled", "verified", "rentable"):
-            if requirements.get(field) is not True:
-                errors.append(f"requirements.{field} must be true")
+    _validate_requirements_section(config.get("requirements"), errors)
 
     source_sha = config.get("source_sha")
     if not isinstance(source_sha, str) or not HEX_SHA1_OR_SHA256.fullmatch(source_sha):
@@ -876,7 +896,7 @@ def _write_state(path: Path, state: dict[str, Any]) -> None:
     path = _validated_state_path(path)
     if path.is_symlink():
         raise PlanError("private lifecycle state must not be a symbolic link")
-    state["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    state["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
     descriptor = -1
     temporary_path: Path | None = None
     try:
@@ -1149,7 +1169,7 @@ def _validate_credit_gate_args(
     planned_hours: float | None,
     planned_boxes: int | None,
     pilot_usd: float | None,
-    default_planned_hours: float | int,
+    default_planned_hours: float,
 ) -> tuple[Decimal, int, Decimal]:
     if (planned_boxes is not None or pilot_usd is not None) and planned_hours is None:
         raise PlanError("credit gate requires --planned-hours")
@@ -1233,7 +1253,7 @@ def _other_running_boxes_remaining_burn(current_state_path: Path, now: datetime)
     return total_burn
 
 
-def _check_credit_gate(
+def _check_credit_gate(  # noqa: PLR0913  # keyword-only credit gate inputs
     offer: dict[str, Any],
     *,
     planned_hours: Decimal,
@@ -1249,15 +1269,15 @@ def _check_credit_gate(
     new_box_spend = hourly * planned_hours * Decimal(planned_boxes) + pilot_usd
     other_burn = _other_running_boxes_remaining_burn(state_path, now)
     projected_spend = new_box_spend + other_burn
-    reserve_fraction = Decimal("1") - CREDIT_GATE_USABLE_FRACTION
-    usable_pct = int(CREDIT_GATE_USABLE_FRACTION * Decimal("100"))
-    reserve_pct = int(reserve_fraction * Decimal("100"))
+    reserve_fraction = Decimal(1) - CREDIT_GATE_USABLE_FRACTION
+    usable_pct = int(CREDIT_GATE_USABLE_FRACTION * Decimal(100))
+    reserve_pct = int(reserve_fraction * Decimal(100))
     usable_credit = credit * CREDIT_GATE_USABLE_FRACTION
     reserve = credit * reserve_fraction
     passed = projected_spend <= usable_credit
     status = "PASS" if passed else "FAIL"
     other_note = f", other_running_burn=${other_burn:.2f}" if other_burn > 0 else ""
-    print(
+    print(  # noqa: T201  # operator CLI credit gate report to stderr
         f"Credit gate {status}: credit=${credit:.2f}, projected_spend=${projected_spend:.2f}"
         f"{other_note}, reserve=${reserve:.2f} ({reserve_pct}%), usable=${usable_credit:.2f}",
         file=sys.stderr,
@@ -1283,9 +1303,8 @@ def _parse_manifest_entry(raw: str, *, context: str) -> tuple[str, str]:
     if match is None:
         raise PlanError(f"destroy refused: malformed entry in {context}")
     digest, rel = match.group(1).lower(), match.group(2)
-    if rel.startswith("./"):
-        rel = rel[2:]
-    if not rel or rel == "VERIFIED" or os.path.isabs(rel) or ".." in rel.split("/"):
+    rel = rel.removeprefix("./")
+    if not rel or rel == "VERIFIED" or Path(rel).is_absolute() or ".." in rel.split("/"):
         raise PlanError(f"destroy refused: unsafe path {rel!r} in {context}")
     return rel, digest
 
@@ -1316,6 +1335,95 @@ def _hash_local_output_dir(output_dir: Path) -> dict[str, str]:
     return local
 
 
+def _parse_verified_header(
+    header: str,
+    marker: Path,
+    recorded: dict[str, int | str | None],
+) -> None:
+    if header.startswith("instance_id="):
+        if recorded["instance_id"] is not None:
+            raise PlanError(f"destroy refused: duplicate instance_id in VERIFIED manifest ({marker})")
+        instance_id = _positive_id(header.split("=", 1)[1].strip())
+        if instance_id is None:
+            raise PlanError(f"destroy refused: invalid instance_id in VERIFIED manifest ({marker})")
+        recorded["instance_id"] = instance_id
+        return
+    if header.startswith("run="):
+        if recorded["run"] is not None:
+            raise PlanError(f"destroy refused: duplicate run name in VERIFIED manifest ({marker})")
+        candidate_run = header.split("=", 1)[1].strip()
+        if not SAFE_RUN_NAME.fullmatch(candidate_run):
+            raise PlanError(f"destroy refused: invalid run name in VERIFIED manifest ({marker})")
+        recorded["run"] = candidate_run
+        return
+    if header == "provenance: missing":
+        if recorded["provenance"] is not None:
+            raise PlanError(f"destroy refused: duplicate provenance header in VERIFIED manifest ({marker})")
+        recorded["provenance"] = "missing"
+        return
+    raise PlanError(f"destroy refused: unexpected header in VERIFIED manifest ({marker})")
+
+
+def _parse_verified_marker(
+    content: str,
+    marker: Path,
+) -> tuple[int | None, str | None, dict[str, str]]:
+    recorded: dict[str, int | str | None] = {"instance_id": None, "run": None, "provenance": None}
+    expected: dict[str, str] = {}
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            _parse_verified_header(line[1:].strip(), marker, recorded)
+            continue
+        rel, digest = _parse_manifest_entry(raw, context=f"VERIFIED manifest ({marker})")
+        if rel in expected:
+            raise PlanError(f"destroy refused: duplicate path {rel!r} in VERIFIED manifest ({marker})")
+        expected[rel] = digest
+    rec_inst = recorded["instance_id"]
+    rec_run = recorded["run"]
+    return (
+        rec_inst if isinstance(rec_inst, int) else None,
+        rec_run if isinstance(rec_run, str) else None,
+        expected,
+    )
+
+
+def _verify_local_manifest_files(output_dir: Path, expected: dict[str, str]) -> None:
+    local = _hash_local_output_dir(output_dir)
+    missing = sorted(set(expected) - set(local))
+    extra = sorted(set(local) - set(expected))
+    mismatched = sorted(k for k in set(expected) & set(local) if expected[k] != local[k])
+    if missing:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has missing files: {missing}")
+    if extra:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has extra unverified files: {extra}")
+    if mismatched:
+        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has digest mismatch for: {mismatched}")
+
+
+def _verify_remote_manifest(output_dir: Path, expected: dict[str, str], remote_manifest: str) -> None:
+    remote: dict[str, str] = {}
+    for raw in remote_manifest.splitlines():
+        if not raw.strip():
+            continue
+        rel, digest = _parse_manifest_entry(raw, context="remote VM manifest")
+        if rel in remote:
+            raise PlanError(f"destroy refused: duplicate path {rel!r} in remote VM manifest")
+        remote[rel] = digest
+    if not remote:
+        raise PlanError("destroy refused: remote VM manifest is empty")
+    r_missing = sorted(set(remote) - set(expected))
+    r_extra = sorted(set(expected) - set(remote))
+    r_mismatched = sorted(k for k in set(remote) & set(expected) if remote[k] != expected[k])
+    if r_missing or r_extra or r_mismatched:
+        raise PlanError(
+            f"destroy refused: local VERIFIED outputs in {output_dir} do not match VM "
+            f"(remote_only={r_missing}, local_only={r_extra}, changed={r_mismatched})"
+        )
+
+
 def _verify_output_marker(
     output_dir: Path,
     *,
@@ -1333,40 +1441,7 @@ def _verify_output_marker(
         content = marker.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} is unreadable") from error
-    recorded_instance: int | None = None
-    recorded_run: str | None = None
-    recorded_provenance: str | None = None
-    expected: dict[str, str] = {}
-    for raw in content.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("#"):
-            header = line[1:].strip()
-            if header.startswith("instance_id="):
-                if recorded_instance is not None:
-                    raise PlanError(f"destroy refused: duplicate instance_id in VERIFIED manifest ({marker})")
-                recorded_instance = _positive_id(header.split("=", 1)[1].strip())
-                if recorded_instance is None:
-                    raise PlanError(f"destroy refused: invalid instance_id in VERIFIED manifest ({marker})")
-            elif header.startswith("run="):
-                if recorded_run is not None:
-                    raise PlanError(f"destroy refused: duplicate run name in VERIFIED manifest ({marker})")
-                candidate_run = header.split("=", 1)[1].strip()
-                if not SAFE_RUN_NAME.fullmatch(candidate_run):
-                    raise PlanError(f"destroy refused: invalid run name in VERIFIED manifest ({marker})")
-                recorded_run = candidate_run
-            elif header == "provenance: missing":
-                if recorded_provenance is not None:
-                    raise PlanError(f"destroy refused: duplicate provenance header in VERIFIED manifest ({marker})")
-                recorded_provenance = "missing"
-            else:
-                raise PlanError(f"destroy refused: unexpected header in VERIFIED manifest ({marker})")
-            continue
-        rel, digest = _parse_manifest_entry(raw, context=f"VERIFIED manifest ({marker})")
-        if rel in expected:
-            raise PlanError(f"destroy refused: duplicate path {rel!r} in VERIFIED manifest ({marker})")
-        expected[rel] = digest
+    recorded_instance, recorded_run, expected = _parse_verified_marker(content, marker)
     if not expected:
         raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} contains no verified files")
     if recorded_instance != expected_instance_id:
@@ -1380,35 +1455,9 @@ def _verify_output_marker(
             f"destroy refused: VERIFIED manifest in {output_dir} is stamped for run {recorded_run!r}, "
             f"not run {want_run!r}"
         )
-    local = _hash_local_output_dir(output_dir)
-    missing = sorted(set(expected) - set(local))
-    extra = sorted(set(local) - set(expected))
-    mismatched = sorted(k for k in set(expected) & set(local) if expected[k] != local[k])
-    if missing:
-        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has missing files: {missing}")
-    if extra:
-        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has extra unverified files: {extra}")
-    if mismatched:
-        raise PlanError(f"destroy refused: VERIFIED manifest in {output_dir} has digest mismatch for: {mismatched}")
+    _verify_local_manifest_files(output_dir, expected)
     if remote_manifest is not None:
-        remote: dict[str, str] = {}
-        for raw in remote_manifest.splitlines():
-            if not raw.strip():
-                continue
-            rel, digest = _parse_manifest_entry(raw, context="remote VM manifest")
-            if rel in remote:
-                raise PlanError(f"destroy refused: duplicate path {rel!r} in remote VM manifest")
-            remote[rel] = digest
-        if not remote:
-            raise PlanError("destroy refused: remote VM manifest is empty")
-        r_missing = sorted(set(remote) - set(expected))
-        r_extra = sorted(set(expected) - set(remote))
-        r_mismatched = sorted(k for k in set(remote) & set(expected) if remote[k] != expected[k])
-        if r_missing or r_extra or r_mismatched:
-            raise PlanError(
-                f"destroy refused: local VERIFIED outputs in {output_dir} do not match VM "
-                f"(remote_only={r_missing}, local_only={r_extra}, changed={r_mismatched})"
-            )
+        _verify_remote_manifest(output_dir, expected, remote_manifest)
 
 
 def _default_box_output_dir(box: str | None) -> Path:
@@ -1485,7 +1534,7 @@ def _status(instance: dict[str, Any]) -> str | None:
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _billing_warning(instance_id: object) -> str:
@@ -1894,7 +1943,6 @@ def _run_create_locked(
                 "resource label collision or ambiguous inventory identity; "
                 f"candidate instance IDs: {candidate_ids}; no create was issued"
             )
-        existing_id = _instance_id(labeled[0])
         state = _state_for_create(
             config, None, status="inventory_reconciled", instance=labeled[0]
         )
@@ -2373,7 +2421,7 @@ def run_destroy(
                 ) from inventory_error
             remaining = [item for item in inventory if _instance_id(item) == instance_id]
             state["reconciliation"] = {
-                "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
                 "recorded_instance_present": bool(remaining),
                 "operator_confirmed_absent_after_authoritative_review": False,
             }
@@ -2438,7 +2486,7 @@ def run_reconcile(
             raise PlanError("private lifecycle state belongs to a different configured label")
         inventory = _list_instances(binary, runner=runner)
         labeled = _label_instances(inventory, config["label"])
-        checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        checked_at = datetime.now(UTC).isoformat(timespec="seconds")
 
         if state.get("instance_id") is not None:
             instance_id = state["instance_id"]
@@ -2512,7 +2560,7 @@ def run_reconcile(
             state["status"] = "resolved_absent"
             state["resolved_previous_instance_id"] = previous_instance_id
             state["reconciliation"]["operator_confirmed_absent_after_authoritative_review"] = True
-            state["reconciliation"]["confirmed_at"] = datetime.now(timezone.utc).isoformat(
+            state["reconciliation"]["confirmed_at"] = datetime.now(UTC).isoformat(
                 timespec="seconds"
             )
             _write_state(path, state)
@@ -2599,7 +2647,7 @@ def run_reconcile(
         }
         state["status"] = "resolved_absent"
         state["reconciliation"]["operator_confirmed_absent_after_authoritative_review"] = True
-        state["reconciliation"]["confirmed_at"] = datetime.now(timezone.utc).isoformat(
+        state["reconciliation"]["confirmed_at"] = datetime.now(UTC).isoformat(
             timespec="seconds"
         )
         _write_state(path, state)
@@ -2743,7 +2791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if uncapped:
             hourly_text = "none" if config["rental"]["max_hourly_usd"] is None else f"${config['rental']['max_hourly_usd']}"
             total_text = "none" if config["rental"]["max_total_usd"] is None else f"${config['rental']['max_total_usd']}"
-            print(
+            print(  # noqa: T201  # operator CLI warning to stderr
                 f"WARNING: --no-price-ceiling active (max_hourly_usd={hourly_text}, max_total_usd={total_text})",
                 file=sys.stderr,
             )

@@ -72,8 +72,8 @@ FORWARDED_VARS = (
     "OPENBLAS_NUM_THREADS",
 )
 DEFAULT_OMP_NUM_THREADS = "1"
-MPS_PIPE_PREFIX = "/tmp/nvidia-mps-"
-MPS_LOG_PREFIX = "/tmp/nvidia-mps-log-"
+MPS_PIPE_PREFIX = "/tmp/nvidia-mps-"  # noqa: S108  # NVIDIA documented MPS pipe directory inside container
+MPS_LOG_PREFIX = "/tmp/nvidia-mps-log-"  # noqa: S108  # NVIDIA documented MPS log directory inside container
 MPS_START_WAIT_SECONDS = 30
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 DEV_DIR = Path("/dev")
@@ -183,7 +183,7 @@ def _runtime_env_args(
     return [arg for k, v in sorted(env.items()) for arg in ("--env", f"{k}={v}")]
 
 
-def _container_prefix(
+def _container_prefix(  # noqa: PLR0913  # keyword-only container launch options
     root: Path,
     *,
     container_name: str,
@@ -401,7 +401,7 @@ def run_h4_proof(container_name: str, gpu_count: int) -> int:
         result = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
-            print(f"h4-proof failed ({' '.join(cmd)}): {detail}", file=sys.stderr)
+            print(f"h4-proof failed ({' '.join(cmd)}): {detail}", file=sys.stderr)  # noqa: T201  # operator CLI diagnostic to stderr
             return result.returncode
     return 0
 
@@ -425,7 +425,7 @@ def canary_probe(container_name: str, *, now: Callable[[], str] | None = None) -
     return result.returncode, line
 
 
-def run_canary(
+def run_canary(  # noqa: PLR0913  # keyword-only canary loop options
     container_name: str,
     *,
     interval_seconds: float = CANARY_INTERVAL_SECONDS,
@@ -450,7 +450,7 @@ def run_canary(
                 handle.write(line + "\n")
                 handle.flush()
         else:
-            print(line, flush=True)
+            print(line, flush=True)  # noqa: T201  # operator CLI canary output
         iteration += 1
         if max_iterations is None or iteration < max_iterations:
             sleep(interval_seconds)
@@ -501,7 +501,7 @@ def mps_start(container_name: str, gpu_count: int, *, mps: bool = False) -> int:
     for i, cmd in enumerate(mps_start_commands(container_name, gpu_count, mps=mps)):
         result = subprocess.run(cmd, check=False, timeout=30)
         if result.returncode != 0:
-            print(
+            print(  # noqa: T201  # operator CLI MPS error to stderr
                 f"error: MPS daemon failed to start on GPU {i} in container {container_name} "
                 f"(exit {result.returncode}); rolling back {i} started daemon(s)",
                 file=sys.stderr,
@@ -534,42 +534,52 @@ def mps_check_commands(container_name: str) -> tuple[list[str], list[str]]:
     )
 
 
-def run_mps_check(container_name: str) -> int:
-    """Print per-GPU MPS server status inside `container_name`; return 0 only if every GPU has one."""
-    gpus_cmd, apps_cmd = mps_check_commands(container_name)
-    gpus_res = subprocess.run(gpus_cmd, check=False, capture_output=True, text=True, timeout=30)
-    if gpus_res.returncode != 0:
-        detail = (gpus_res.stderr or gpus_res.stdout).strip()
-        print(f"mps-check failed ({' '.join(gpus_cmd)}): {detail}", file=sys.stderr)
-        return gpus_res.returncode
+def _parse_mps_gpus(stdout: str) -> list[tuple[str, str]]:
     gpus: list[tuple[str, str]] = []
-    for line in gpus_res.stdout.splitlines():
+    for line in stdout.splitlines():
         parts = [part.strip() for part in line.split(",", 1)]
         if len(parts) == 2 and parts[0] and parts[1]:
             gpus.append((parts[0], parts[1]))
-    if not gpus:
-        print("mps-check failed: no GPUs reported by nvidia-smi", file=sys.stderr)
-        return 1
-    apps_res = subprocess.run(apps_cmd, check=False, capture_output=True, text=True, timeout=30)
-    if apps_res.returncode != 0:
-        detail = (apps_res.stderr or apps_res.stdout).strip()
-        print(f"mps-check failed ({' '.join(apps_cmd)}): {detail}", file=sys.stderr)
-        return apps_res.returncode
+    return gpus
+
+
+def _parse_mps_pids(stdout: str, gpus: list[tuple[str, str]]) -> dict[str, list[str]]:
     mps_pids: dict[str, list[str]] = {uuid: [] for _, uuid in gpus}
-    for line in apps_res.stdout.splitlines():
+    for line in stdout.splitlines():
         parts = [part.strip() for part in line.split(",")]
         if len(parts) < 3:
             continue
         pid, proc_name, gpu_uuid = parts[0], parts[1], parts[2]
         if "nvidia-cuda-mps-server" in proc_name and gpu_uuid in mps_pids:
             mps_pids[gpu_uuid].append(pid)
+    return mps_pids
+
+
+def run_mps_check(container_name: str) -> int:
+    """Print per-GPU MPS server status inside `container_name`; return 0 only if every GPU has one."""
+    gpus_cmd, apps_cmd = mps_check_commands(container_name)
+    gpus_res = subprocess.run(gpus_cmd, check=False, capture_output=True, text=True, timeout=30)
+    if gpus_res.returncode != 0:
+        detail = (gpus_res.stderr or gpus_res.stdout).strip()
+        print(f"mps-check failed ({' '.join(gpus_cmd)}): {detail}", file=sys.stderr)  # noqa: T201  # operator CLI error to stderr
+        return gpus_res.returncode
+    gpus = _parse_mps_gpus(gpus_res.stdout)
+    if not gpus:
+        print("mps-check failed: no GPUs reported by nvidia-smi", file=sys.stderr)  # noqa: T201  # operator CLI error to stderr
+        return 1
+    apps_res = subprocess.run(apps_cmd, check=False, capture_output=True, text=True, timeout=30)
+    if apps_res.returncode != 0:
+        detail = (apps_res.stderr or apps_res.stdout).strip()
+        print(f"mps-check failed ({' '.join(apps_cmd)}): {detail}", file=sys.stderr)  # noqa: T201  # operator CLI error to stderr
+        return apps_res.returncode
+    mps_pids = _parse_mps_pids(apps_res.stdout, gpus)
     all_present = True
     for index, uuid in gpus:
         pids = mps_pids[uuid]
         if pids:
-            print(f"GPU {index} ({uuid}): MPS OK (pids={','.join(pids)})", flush=True)
+            print(f"GPU {index} ({uuid}): MPS OK (pids={','.join(pids)})", flush=True)  # noqa: T201  # operator CLI status output
         else:
-            print(f"GPU {index} ({uuid}): MPS MISSING", flush=True)
+            print(f"GPU {index} ({uuid}): MPS MISSING", flush=True)  # noqa: T201  # operator CLI status output
             all_present = False
     return 0 if all_present else 1
 
@@ -617,6 +627,51 @@ TIMEOUT_EXIT_CODE = 124  # as timeout(1)
 STOP_GRACE_SECONDS = 60  # SIGTERM to the notebook runner, which saves the notebook before it exits
 
 
+def _query_gpu_names() -> list[str]:
+    gpus = subprocess.run(
+        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+        check=False, capture_output=True, text=True, timeout=30,
+    )
+    return [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else []
+
+
+def _query_gpu_driver() -> str | None:
+    try:
+        driver = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+        driver_lines = driver.stdout.splitlines() if driver.returncode == 0 else []
+        return driver_lines[0].strip() or None if driver_lines else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _stop_timed_out_container(run_name: str) -> bool:
+    try:
+        stop_failed = subprocess.run(
+            ["docker", "stop", "--time", str(STOP_GRACE_SECONDS), f"abacus-run-{run_name}"],
+            check=False, capture_output=True, text=True, timeout=STOP_GRACE_SECONDS + 60,
+        ).returncode != 0
+    except subprocess.TimeoutExpired:
+        stop_failed = True
+    if stop_failed:
+        print(f"warning: docker stop abacus-run-{run_name} failed; the GPU container may still "  # noqa: T201  # operator CLI warning to stderr
+              "be running: check `docker ps`", file=sys.stderr)
+    return stop_failed
+
+
+def _stop_sampler(sampler: subprocess.Popen[str] | None) -> None:
+    if sampler is None:
+        return
+    sampler.terminate()
+    try:
+        sampler.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        sampler.kill()
+        sampler.wait()
+
+
 def timed_execute(
     root: Path,
     run_name: str,
@@ -635,11 +690,7 @@ def timed_execute(
         raise NotebookError(f"run directory already exists: {run_dir}")
     command = execute_command(root, run_name, detach=False, mps=mps)
     source = runtime_for(root)
-    gpus = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-        check=False, capture_output=True, text=True, timeout=30,
-    )
-    gpu_names = [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else []
+    gpu_names = _query_gpu_names()
     raw_worker_gpus = os.environ.get("ABACUS_WORKER_GPUS", "").strip()
     if raw_worker_gpus:
         gpu_ids = _parse_worker_gpus(raw_worker_gpus)
@@ -648,15 +699,7 @@ def timed_execute(
     image_idx = command.index(source[1])
     if gpu_ids and not any(part.startswith("ABACUS_WORKER_GPUS=") for part in command[:image_idx]):
         command[image_idx:image_idx] = ["--env", f"ABACUS_WORKER_GPUS={','.join(gpu_ids)}"]
-    try:
-        driver = subprocess.run(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-            check=False, capture_output=True, text=True, timeout=30,
-        )
-        driver_lines = driver.stdout.splitlines() if driver.returncode == 0 else []
-        gpu_driver = driver_lines[0].strip() or None if driver_lines else None
-    except (OSError, subprocess.SubprocessError):
-        gpu_driver = None
+    gpu_driver = _query_gpu_driver()
     run_dir.mkdir()
     started_at = datetime.now(timezone.utc).isoformat()
     start = monotonic()
@@ -680,24 +723,9 @@ def timed_execute(
                 except subprocess.TimeoutExpired:
                     # Killing the docker client leaves the container running, so stop it by name.
                     timed_out, exit_code = True, TIMEOUT_EXIT_CODE
-                    try:
-                        stop_failed = subprocess.run(
-                            ["docker", "stop", "--time", str(STOP_GRACE_SECONDS), f"abacus-run-{run_name}"],
-                            check=False, capture_output=True, text=True, timeout=STOP_GRACE_SECONDS + 60,
-                        ).returncode != 0
-                    except subprocess.TimeoutExpired:
-                        stop_failed = True
-                    if stop_failed:
-                        print(f"warning: docker stop abacus-run-{run_name} failed; the GPU container may still "
-                              "be running: check `docker ps`", file=sys.stderr)
+                    stop_failed = _stop_timed_out_container(run_name)
         finally:
-            if sampler is not None:
-                sampler.terminate()
-                try:
-                    sampler.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    sampler.kill()
-                    sampler.wait()
+            _stop_sampler(sampler)
     wall = round(monotonic() - start, 3)
     record = {
         "notebook": NOTEBOOK,
@@ -731,6 +759,30 @@ def positive_hours(value: str) -> float:
     if not (math.isfinite(hours) and hours > 0):
         raise argparse.ArgumentTypeError(f"hours must be a positive number, not {value!r}")
     return hours
+
+
+def _launch_subcommand(args: argparse.Namespace) -> int:
+    body = args.command[1:] if args.command and args.command[0] == "--" else args.command
+    if args.mps:
+        if args.gpus is None:
+            raise NotebookError("--mps requires --gpus N")
+        _validate_gpu_count(args.gpus)
+    cmd = detached_command(args.root.expanduser().resolve(), args.name, body or None, mps=args.mps)
+    code = subprocess.run(cmd, check=False).returncode
+    if code != 0:
+        return code
+    if args.mps:
+        mps_code = mps_start(args.name, args.gpus, mps=True)
+        if mps_code != 0:
+            stop_res = subprocess.run(
+                ["docker", "stop", args.name],
+                check=False, capture_output=True, text=True, timeout=STOP_GRACE_SECONDS + 60,
+            )
+            if stop_res.returncode != 0:
+                print(f"warning: docker stop {args.name} failed after MPS start failure", file=sys.stderr)  # noqa: T201  # operator CLI warning to stderr
+            print(f"error: launch --mps aborted for container {args.name}; container stopped", file=sys.stderr)  # noqa: T201  # operator CLI error to stderr
+            return mps_code
+    return 0
 
 
 def _run_subcommand(argv: list[str]) -> int:
@@ -787,27 +839,24 @@ def _run_subcommand(argv: list[str]) -> int:
         return mps_stop(args.container, args.gpus)
     if args.subcommand == "mps-check":
         return run_mps_check(args.container)
-    body = args.command[1:] if args.command and args.command[0] == "--" else args.command
-    if args.mps:
-        if args.gpus is None:
-            raise NotebookError("--mps requires --gpus N")
-        _validate_gpu_count(args.gpus)
-    cmd = detached_command(args.root.expanduser().resolve(), args.name, body or None, mps=args.mps)
-    code = subprocess.run(cmd, check=False).returncode
-    if code != 0:
+    return _launch_subcommand(args)
+
+
+def _run_main_action(args: argparse.Namespace) -> int:
+    if args.execute:
+        max_hours = args.max_hours or configured_max_hours()
+        if max_hours is None:
+            print(f"warning: no time limit: pass --max-hours, or stage {CONFIG_PATH} with rental.max_runtime_hours; "  # noqa: T201  # operator CLI warning to stderr
+                  "a hung cell will bill until you stop the box", file=sys.stderr)
+        code = timed_execute(args.root.expanduser().resolve(), args.execute, max_hours=max_hours, mps=args.mps)
+        print(f"timing written to outputs/{args.execute}/timing.json (exit {code})", flush=True)  # noqa: T201  # operator CLI status output
         return code
     if args.mps:
-        mps_code = mps_start(args.name, args.gpus, mps=True)
-        if mps_code != 0:
-            stop_res = subprocess.run(
-                ["docker", "stop", args.name],
-                check=False, capture_output=True, text=True, timeout=STOP_GRACE_SECONDS + 60,
-            )
-            if stop_res.returncode != 0:
-                print(f"warning: docker stop {args.name} failed after MPS start failure", file=sys.stderr)
-            print(f"error: launch --mps aborted for container {args.name}; container stopped", file=sys.stderr)
-            return mps_code
-    return 0
+        raise NotebookError("--mps is only supported with --execute")
+    command = docker_command(args.root.expanduser().resolve(), args.port)
+    _remove_stale_container(f"abacus-jupyter-{args.port}")
+    print(f"JupyterLab will listen on VM localhost:{args.port}; open an SSH tunnel from your laptop.", flush=True)  # noqa: T201  # operator CLI status output
+    return subprocess.run(command, check=False).returncode
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -816,7 +865,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return _run_subcommand(raw_argv)
         except (NotebookError, OSError, subprocess.TimeoutExpired) as error:
-            print(f"error: {error}", file=sys.stderr)
+            print(f"error: {error}", file=sys.stderr)  # noqa: T201  # operator CLI error to stderr
             return 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.home() / "abacus")
@@ -838,20 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(raw_argv)
     try:
-        if args.execute:
-            max_hours = args.max_hours or configured_max_hours()
-            if max_hours is None:
-                print(f"warning: no time limit: pass --max-hours, or stage {CONFIG_PATH} with rental.max_runtime_hours; "
-                      "a hung cell will bill until you stop the box", file=sys.stderr)
-            code = timed_execute(args.root.expanduser().resolve(), args.execute, max_hours=max_hours, mps=args.mps)
-            print(f"timing written to outputs/{args.execute}/timing.json (exit {code})", flush=True)
-            return code
-        if args.mps:
-            raise NotebookError("--mps is only supported with --execute")
-        command = docker_command(args.root.expanduser().resolve(), args.port)
-        _remove_stale_container(f"abacus-jupyter-{args.port}")
-        print(f"JupyterLab will listen on VM localhost:{args.port}; open an SSH tunnel from your laptop.", flush=True)
-        return subprocess.run(command, check=False).returncode
+        return _run_main_action(args)
     except (NotebookError, OSError, subprocess.TimeoutExpired) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
