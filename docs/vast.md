@@ -37,12 +37,15 @@ max runtime). To override the price caps for a run, pass `--max-hourly-usd` /
 `none` removes a price ceiling only when paired with `--no-price-ceiling`,
 which is logged and recorded in state.
 
-Before renting, `manage.py create` (and `session.sh up`) always runs a
-pre-launch credit gate against `vastai show user --raw`: projected spend
-(the new box's hourly rate × `--planned-hours` × `--planned-boxes` +
-`--pilot-usd`, plus the remaining worst-case burn of every other running box
-tracked in `~/.abacus/vast/*.json`) must stay at or below 85% of the account's
-prepaid credit (leaving a 15% reserve), and unreadable credit fails closed.
+Before renting a new box, `manage.py create` (and `session.sh up` on the
+create path) always runs a pre-launch credit gate against
+`vastai show user --raw`: projected spend (the new box's hourly rate ×
+`--planned-hours` × `--planned-boxes` + `--pilot-usd`, plus the remaining
+worst-case burn of every other running box tracked in `~/.abacus/vast/*.json`)
+must stay at or below 85% of the account's prepaid credit (leaving a 15%
+reserve), and unreadable credit fails closed. Restarting or reusing an
+existing box via `session.sh up` (`manage.py start`) skips the credit gate and
+uses `manage.py start`'s cumulative `max_total_usd` check instead.
 
 Starting a stopped box counts the estimated spend so far against
 `max_total_usd`, not just that start, and restarting or reusing a box past its
@@ -91,8 +94,9 @@ flowchart LR
 1. **Rent.** `bash scripts/vast/session.sh up` verifies on your computer that
    `source_sha` is an ancestor of `origin/main` (pass `--provisional` only for
    non-`main` autofix runs, which logs `PROVISIONAL` and records
-   `"provisional": true` in `provenance.json`), checks the offer against your
-   caps and the always-on 15%-reserve credit gate, shows the offer and caps,
+   `"provisional": true` in provenance), checks the offer against your caps
+   (and, when renting a new box, the always-on 15%-reserve credit gate;
+   restarting an existing box skips the credit gate), shows the offer and caps,
    and asks before renting. To run multiple boxes concurrently without their
    state or outputs colliding, pass `--box LABEL` (uses
    `~/.abacus/vast/<LABEL>.json` and `vast-outputs/<LABEL>/`) or
@@ -101,25 +105,33 @@ flowchart LR
 2. **Prepare.** It installs what the VM image lacks (`host_prep.sh`), creates
    the `abacus` user, sends the exact commit in `source_sha` as a git bundle so
    no GitHub credentials reach the box, verifies `HEAD == source_sha` on the
-   VM, and writes `ABACUS_SOURCE_SHA` and `ABACUS_SOURCE_TREE` into
-   `outputs/<run>/provenance.json` and the container environment.
+   VM, writes `ABACUS_SOURCE_SHA` and `ABACUS_SOURCE_TREE` (plus
+   `"provisional": true` under `--provisional`) to
+   `~/abacus/provenance/<source_sha>.json` outside `outputs/`, and exports both
+   into the container environment.
 3. **Check.** `setup.sh` builds the pinned GPU runtime and `preflight.sh` runs
    the GPU test tier. A failing preflight is fixed before any real run.
 4. **Run.** Either attach VS Code to the box's Jupyter server over an SSH
    tunnel, or run the notebook headless with
-   `serve_notebook.py --execute <run-name>`. A headless run saves the executed
-   notebook after every cell and writes `notebook.log`, `run.log`,
-   `nvidia-smi.csv` and `timing.json` to `~/abacus/outputs/<run-name>/`.
-5. **Copy back.** `session.sh down --run <run-name>` copies the outputs to
-   `vast-outputs/<run-name>/` (or `vast-outputs/<box>/<run-name>/`), checks
-   file count, bytes, and per-file SHA-256 against the VM (`sha256sum`), and
-   writes a `VERIFIED` manifest stamped with the instance ID and run name
-   before stopping the box (polling until the box actually reaches `stopped`).
-   Add `--destroy` when you will not reuse the box: `destroy` refuses unless
-   the target `--run` / `--output-dir` has a matching `VERIFIED` manifest (if
-   already fetched and verified for that instance and run, `down --destroy
-   --run` skips the copy), or you explicitly pass `--force-unverified` (or
-   `--no-outputs` in `session.sh`) in addition to `--ack-data-loss`.
+   `serve_notebook.py --execute <run-name>` (optionally `--mps` for CUDA MPS;
+   see [CUDA MPS and the watcher](#cuda-mps-and-the-watcher)). A headless run
+   saves the executed notebook after every cell and writes `notebook.log`,
+   `run.log`, `nvidia-smi.csv` and `timing.json` to
+   `~/abacus/outputs/<run-name>/`.
+5. **Copy back.** `session.sh down --run <run-name>` (or `session.sh fetch
+   --run <run-name>`) copies the outputs (plus `provenance/<source_sha>.json`
+   as `provenance.json`) into a temporary sibling directory, checks file count,
+   bytes, and per-file SHA-256 against the VM (`sha256sum`), writes a
+   `VERIFIED` manifest stamped with the instance ID and run name, and only then
+   renames the directory into `vast-outputs/<run-name>/` (or
+   `vast-outputs/<box>/<run-name>/`). When stopping, `down` re-issues `stop`
+   and polls status until the box reaches `stopped` (failing non-zero naming
+   the instance if it stays running). Add `--destroy` when you will not reuse
+   the box: `destroy` refuses unless the target `--run` / `--output-dir` has a
+   matching `VERIFIED` manifest (`down --destroy --run` skips re-copying only
+   after re-hashing every local file against `VERIFIED`), or you explicitly
+   pass `--force-unverified` (or `--no-outputs` in `session.sh`) in addition to
+   `--ack-data-loss`.
 
 Host prep also turns off automatic upgrades and holds the NVIDIA driver and
 kernel, because an unattended upgrade once broke the GPU mid-session. That
@@ -128,6 +140,46 @@ take security updates (see development.md).
 
 The box runs the commit you staged, not your local edits. To try a change on
 the GPU, commit it and stage that commit.
+
+## CUDA MPS and the watcher
+
+**CUDA MPS (off by default).** Passing `--mps` to `serve_notebook.py --execute`
+(or `serve_notebook.py launch --mps --gpus N`, or `watch_run.py --mps`) starts
+one `nvidia-cuda-mps-control` daemon per GPU inside the container
+(`/tmp/nvidia-mps-<i>`, logs in `/tmp/nvidia-mps-log-<i>`), forwards
+`ABACUS_MPS_PIPE_PREFIX` and `ABACUS_WORKER_GPUS`, and stops every daemon on
+exit. `serve_notebook.py` also exposes `mps-start`, `mps-stop`, and
+`mps-check --container <name>`, which verifies that an `nvidia-cuda-mps-server`
+process is running on every visible GPU. Under `watch_run.py --mps`, the
+watcher runs `mps-check` 5 minutes after launch and raises an alarm if any GPU
+lacks MPS. If an attempt fails with an MPS infrastructure error
+(`nvidia-cuda-mps`, `CUDA_ERROR_MPS`, `all CUDA-capable devices are busy`, or
+standalone `MPS`), the watcher automatically disables MPS, removes
+`ABACUS_MPS_PIPE_PREFIX`, alerts, and relaunches without MPS unless
+`--no-mps-fallback` is passed.
+
+**D-111 proof gate.** Before any registered fit runs under MPS, each box must
+pass two proofs recorded in the run's `proofs.log`: (1) **G2-MPS** under full
+multi-GPU load for at least 5 minutes — every GPU's mean utilisation is at
+least 50% and none is below 0.5× the box mean, one `nvidia-cuda-mps-server`
+runs per GPU, workers report distinct evenly spread GPU UUIDs, and a worker
+with a mismatched GPU/pipe pair is refused; and (2) the **9-job sentinel** dev
+subset run under MPS produces job records byte-identical to `main` without MPS
+on one GPU. Each job record carries `mps: true/false` for the audit.
+
+**Watcher flags (`scripts/vast/watch_run.py`).** Required: `--run NAME` and
+`--max-hours H`. Environment and runtime: `--env KEY=VALUE` (repeatable;
+accepts `ABACUS_6A_*` plus `serve_notebook.FORWARDED_VARS`), `--mps`,
+`--no-mps-fallback`. Multi-box and caps: `--box LABEL`, `--max-hourly-usd`,
+`--max-total-usd`, `--no-price-ceiling`, `--extra-usd` (default `$50`).
+Polling, sync, and alarms: `--interval` (default `120` s), `--stall-minutes`
+(default `45`), `--heartbeat-file`, `--heartbeat-max-age-minutes` (default
+`10`), `--heartbeat-grace-minutes` (default `20`), `--sync-dir` (default
+`vast-outputs/sync[/<box>]`), `--no-sync`, `--hc-target`, `--log` (default
+`vast-outputs[/<box>]/<run>.watch.md`). Retries and autofix:
+`--infra-retries` (default `3`), `--code-fixes` (default `1`), `--fix-model`
+(default `sonnet`). Full details are in
+[Watch a run unattended](development.md#watch-a-run-unattended).
 
 ## Two ways to work
 

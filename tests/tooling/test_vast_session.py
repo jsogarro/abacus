@@ -171,7 +171,17 @@ case "$1" in
           cat "{fake}/status.json" ;;
   create) echo '{{"action": "create", "instance_id": 123}}' ;;
   start) [[ -f "{fake}/start_fails" ]] && {{ echo 'start failed' >&2; exit 1; }}; echo '{{"action": "start"}}' ;;
-  stop) [[ -f "{fake}/stop_stays_running" || -f "{fake}/stop_poll_count" ]] && {{ echo 'stop still pending' >&2; exit 2; }}
+  stop) if [[ -f "{fake}/stop_fail_count" ]]; then
+          n=$(cat "{fake}/stop_fail_count")
+          if [[ $n -gt 0 ]]; then
+            echo $((n-1)) > "{fake}/stop_fail_count"
+            echo 'stop transiently failed' >&2
+            exit 2
+          fi
+          echo '{{"action": "stop", "actual_status": "stopped"}}'
+          exit 0
+        fi
+        [[ -f "{fake}/stop_stays_running" || -f "{fake}/stop_poll_count" ]] && {{ echo 'stop still pending' >&2; exit 2; }}
         echo '{{"action": "stop", "actual_status": "stopped"}}' ;;
   *) echo '{{"action": "'"$1"'"}}' ;;
 esac""")
@@ -197,7 +207,7 @@ if [[ "$*" == *"rev-parse HEAD"* ]]; then
 fi
 [[ "$*" == *"cat-file -e"* && -f "%(f)s/no_commit" ]] && exit 1
 exit 0""" % {"f": fake})
-        stub(self.bin, "sleep", "exit 0")
+        stub(self.bin, "sleep", log + "\nexit 0")
         summary = (
             "import os,sys\n"
             "n=b=0\n"
@@ -210,6 +220,15 @@ exit 0""" % {"f": fake})
         (fake / "remote_home").mkdir(parents=True, exist_ok=True)
         stub(self.bin, "ssh", log + r"""
 inp="%(f)s/stdin.$$.$RANDOM"; cat > "$inp" 2>/dev/null || true
+if [[ "$*" == *"abacus/provenance/"* && "$*" == *"sha256sum"* ]]; then
+  rm -f "$inp"
+  prov_file="$(echo "${@: -1}" | sed -n 's#.*abacus/provenance/\([0-9a-f]\{40,64\}\)\.json.*#\1#p')"
+  p="%(f)s/remote_home/abacus/provenance/${prov_file}.json"
+  if [[ -n "$prov_file" && -f "$p" ]]; then
+    printf '%%s  ./provenance.json\n' "$(sha256sum "$p" | awk '{print $1}')"
+  fi
+  exit 0
+fi
 if [[ "$*" == *"sha256sum"* ]]; then
   rm -f "$inp"
   name="$(echo "${@: -1}" | sed -n 's#.*abacus/outputs/\([^"'"'"' /]*\).*#\1#p')"
@@ -237,9 +256,19 @@ fi
 exit 0""" % {"f": fake})
         stub(self.bin, "scp", log + r"""
 dest="${@: -1}"
+if [[ "$*" == *"abacus/provenance/"* ]]; then
+  prov_file="$(echo "$*" | sed -n 's#.*abacus/provenance/\([0-9a-f]\{40,64\}\)\.json.*#\1#p')"
+  cp "%(f)s/remote_home/abacus/provenance/${prov_file}.json" "$dest"
+  exit $?
+fi
 if [[ "$*" == *"abacus/outputs/"* ]]; then
   name="$(echo "$*" | sed 's/.*abacus.outputs.\([^ ]*\) .*/\1/')"
+  printf '%%s\n' "$dest" > "%(f)s/scp_dest_seen"
   cp -R "%(f)s/remote/$name" "$dest/"
+  if [[ -f "%(f)s/scp_kill_parent" ]]; then
+    kill -9 "$PPID"
+    exit 137
+  fi
   if [[ -f "%(f)s/scp_fail_partial" ]]; then
     exit 1
   fi
@@ -276,7 +305,12 @@ exit 0""" % {"f": fake})
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
 
-    def session(self, *arguments: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+    def session(
+        self,
+        *arguments: str,
+        stdin: str = "",
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "HOME": str(self.home),
@@ -289,6 +323,8 @@ exit 0""" % {"f": fake})
             "ABACUS_VAST_STOP_ATTEMPTS": "3",
             "VASTAI_BIN": str(self.bin / "vastai"),
         }
+        if extra_env:
+            env.update(extra_env)
         # Guard: never allow a test to reach the operator's real ~/.abacus state or real vastai CLI.
         for key in ("HOME", "ABACUS_VAST_MANAGE", "ABACUS_VAST_CONFIG", "ABACUS_VAST_OUTPUTS", "VASTAI_BIN"):
             self.assertTrue(Path(env[key]).is_relative_to(self.tmp), f"{key}={env[key]} escaped tmpdir")
@@ -766,11 +802,31 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
             SHA in c and self.EXPECTED_TREE in c for c in self.called("ssh")
         ))
 
-        prov_path = self.fake / "remote_home/abacus/outputs/v21-run/provenance.json"
+        prov_path = self.fake / f"remote_home/abacus/provenance/{SHA}.json"
         self.assertTrue(prov_path.is_file(), f"missing {prov_path}")
+        self.assertFalse((self.fake / "remote_home/abacus/outputs/v21-run").exists())
         prov = json.loads(prov_path.read_text(encoding="utf-8"))
         self.assertEqual(prov["ABACUS_SOURCE_SHA"], SHA)
         self.assertEqual(prov["ABACUS_SOURCE_TREE"], self.EXPECTED_TREE)
+
+    def test_up_writes_provenance_outside_outputs_and_fetch_copies_it_into_run_dir(self) -> None:
+        # Neither `up --yes` nor `up --yes --run X` may pre-create outputs/<run> or outputs/stage.
+        ok = self.session("up", "--yes")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        prov_path = self.fake / f"remote_home/abacus/provenance/{SHA}.json"
+        self.assertTrue(prov_path.is_file(), f"missing {prov_path}")
+        self.assertFalse((self.fake / "remote_home/abacus/outputs").exists())
+
+        # Subsequent headless run writes outputs/v21-run; fetch --run v21-run copies provenance.json too.
+        self.remote_run("v21-run", {"timing.json": json.dumps({"source_sha": SHA}), "nb/out.ipynb": "ok"})
+        fetched = self.session("fetch", "--run", "v21-run")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        local_prov = self.outputs / "v21-run/provenance.json"
+        self.assertTrue(local_prov.is_file(), f"missing {local_prov}")
+        prov = json.loads(local_prov.read_text(encoding="utf-8"))
+        self.assertEqual(prov["ABACUS_SOURCE_SHA"], SHA)
+        self.assertEqual(prov["ABACUS_SOURCE_TREE"], self.EXPECTED_TREE)
+        self.assertIn("./provenance.json", (self.outputs / "v21-run/VERIFIED").read_text(encoding="utf-8"))
 
     def test_wrong_head_sha_aborts_before_container_starts(self) -> None:
         (self.fake / "fake_head_sha").write_text("9" * 40 + "\n", encoding="utf-8")
@@ -781,7 +837,7 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
             'bash scripts/vast/setup.sh --root "$HOME/abacus"' in p.read_text(encoding="utf-8")
             for p in self.fake.glob("stdin.*")
         ))
-        self.assertFalse((self.fake / "remote_home/abacus/outputs/v21-run/provenance.json").exists())
+        self.assertFalse((self.fake / f"remote_home/abacus/provenance/{SHA}.json").exists())
 
     def test_commit_not_on_main_aborts_before_container_starts(self) -> None:
         (self.fake / "not_on_main").touch()
@@ -792,7 +848,7 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
             'bash scripts/vast/setup.sh --root "$HOME/abacus"' in p.read_text(encoding="utf-8")
             for p in self.fake.glob("stdin.*")
         ))
-        self.assertFalse((self.fake / "remote_home/abacus/outputs/v21-run/provenance.json").exists())
+        self.assertFalse((self.fake / f"remote_home/abacus/provenance/{SHA}.json").exists())
 
     def test_not_on_main_checked_on_operator_before_rent_new_and_vm_never_fetches_origin(self) -> None:
         # Remove ready state so up would otherwise call rent_new -> manage create.
@@ -832,7 +888,8 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("PROVISIONAL", ok.stderr + ok.stdout)
         self.assertFalse(any("merge-base --is-ancestor" in c for c in self.called("git")))
-        prov = json.loads((self.fake / "remote_home/abacus/outputs/v21-autofix1/provenance.json").read_text(encoding="utf-8"))
+        prov = json.loads((self.fake / f"remote_home/abacus/provenance/{SHA}.json").read_text(encoding="utf-8"))
+        self.assertFalse((self.fake / "remote_home/abacus/outputs/v21-autofix1").exists())
         self.assertIs(prov.get("provisional"), True)
         self.assertEqual(prov["ABACUS_SOURCE_SHA"], SHA)
         self.assertEqual(prov["ABACUS_SOURCE_TREE"], self.EXPECTED_TREE)
@@ -852,18 +909,33 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
         self.assertRegex(ref_calls[0], r"refs/abacus-vast/stage-head-[0-9]+")
 
     def test_down_stop_fails_nonzero_when_box_stays_running_and_succeeds_after_polling(self) -> None:
+        poll_env = {"ABACUS_VAST_STOP_ATTEMPTS": "4", "ABACUS_VAST_STOP_INTERVAL": "7"}
         (self.fake / "stop_stays_running").touch()
-        stuck = self.session("down")
+        stuck = self.session("down", extra_env=poll_env)
         self.assertNotEqual(stuck.returncode, 0)
         self.assertIn("123", stuck.stderr)
-        self.assertTrue(self.called("manage reconcile"))
+        # Re-issues stop on every poll cycle (bounded by STOP_ATTEMPTS) and sleeps STOP_INTERVAL between attempts.
+        self.assertEqual(len(self.called("manage stop")), 4)
+        self.assertEqual(len(self.called("manage reconcile")), 4)
+        self.assertEqual(len(self.called("manage status")), 4)
+        self.assertEqual(self.called("sleep"), ["sleep 7", "sleep 7", "sleep 7"])
 
-        # If status transitions to stopped on a later poll, down succeeds.
+        # If the first stop fails transiently, re-issuing stop on the next poll cycle succeeds.
         (self.fake / "stop_stays_running").unlink()
-        (self.fake / "stop_poll_count").write_text("1", encoding="utf-8")
+        (self.fake / "stop_fail_count").write_text("1", encoding="utf-8")
         self.log.write_text("", encoding="utf-8")
-        ok = self.session("down")
+        recovered = self.session("down", extra_env=poll_env)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(len(self.called("manage stop")), 2)
+        self.assertEqual(self.called("sleep"), ["sleep 7"])
+        (self.fake / "stop_fail_count").unlink()
+
+        # If status transitions to stopped on a later poll, down succeeds with exact poll sleep count.
+        (self.fake / "stop_poll_count").write_text("2", encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        ok = self.session("down", extra_env=poll_env)
         self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.called("sleep"), ["sleep 7", "sleep 7"])
 
     def test_failed_scp_removes_partial_dest_so_retry_succeeds(self) -> None:
         self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
@@ -877,6 +949,24 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
         self.assertEqual(retried.returncode, 0, retried.stderr)
         self.assertTrue((self.outputs / "run-1/VERIFIED").is_file())
 
+    def test_fetch_stages_in_temp_sibling_dir_and_renames_only_after_hash_check(self) -> None:
+        self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
+        (self.fake / "scp_kill_parent").touch()
+        killed = self.session("fetch", "--run", "run-1")
+        self.assertNotEqual(killed.returncode, 0)
+        # Even after SIGKILL (no trap cleanup), the final dest dir must never have been created.
+        self.assertFalse((self.outputs / "run-1").exists())
+        staged_dest = Path((self.fake / "scp_dest_seen").read_text(encoding="utf-8").strip())
+        self.assertEqual(staged_dest.parent.resolve(), self.outputs.resolve())
+        self.assertNotEqual(staged_dest.resolve(), self.outputs.resolve())
+
+        # Retrying fetch succeeds without any manual cleanup of the final destination.
+        (self.fake / "scp_kill_parent").unlink()
+        retried = self.session("fetch", "--run", "run-1")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertTrue((self.outputs / "run-1/VERIFIED").is_file())
+        self.assertEqual(list(self.outputs.glob(".run-1.fetching.*")), [staged_dest])
+
     def test_down_destroy_reuses_already_verified_run_and_rejects_mismatched_verified(self) -> None:
         self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
         # Pre-fetch (as watcher would), leaving run-1 with valid VERIFIED for instance 123 + run-1.
@@ -889,6 +979,35 @@ class SessionSourceVerificationTests(SessionLifecycleHarness):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertEqual(self.called("scp"), [])
         self.assertEqual(len(self.called("manage destroy")), 1)
+
+        # Corrupted local file (same byte size, VERIFIED untouched) must NOT skip copy or destroy.
+        nb_file = self.outputs / "run-1/nb/out.ipynb"
+        original_bytes = nb_file.read_bytes()
+        nb_file.write_bytes(b"y" + original_bytes[1:])
+        self.log.write_text("", encoding="utf-8")
+        corrupt = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(corrupt.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
+        nb_file.write_bytes(original_bytes)
+
+        # Extra unverified local file must NOT skip copy or destroy.
+        extra = self.outputs / "run-1/unverified.txt"
+        extra.write_text("rogue", encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        with_extra = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(with_extra.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
+        extra.unlink()
+
+        # Missing verified local file must NOT skip copy or destroy.
+        timing = self.outputs / "run-1/timing.json"
+        timing_bytes = timing.read_bytes()
+        timing.unlink()
+        self.log.write_text("", encoding="utf-8")
+        missing = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
+        timing.write_bytes(timing_bytes)
 
         # A VERIFIED stamped for a different instance (999) must still be refused.
         (self.outputs / "run-1/VERIFIED").write_text(

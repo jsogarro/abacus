@@ -83,37 +83,70 @@ with open(tmp, "w", encoding="utf-8") as out:
     out.flush()
     os.fsync(out.fileno())
 os.replace(tmp, os.path.join(root, "VERIFIED"))'
-# Exits 0 iff <dir>/VERIFIED is a valid regular manifest stamped for <instance_id> and <run>.
-readonly CHECK_VERIFIED_PY='import os, re, sys
+# Exits 0 iff <dir>/VERIFIED is a valid regular manifest stamped for <instance_id> and <run>
+# AND every local file in <dir> matches the manifest's SHA-256 digests with no missing or extra files.
+readonly CHECK_VERIFIED_PY='import hashlib, os, re, sys
 root, want_inst, want_run = sys.argv[1], sys.argv[2], sys.argv[3]
 marker = os.path.join(root, "VERIFIED")
 if os.path.islink(marker) or not os.path.isfile(marker):
     sys.exit(1)
-line_re = re.compile(r"^[0-9a-fA-F]{64} [ *]\S.*$")
+line_re = re.compile(r"^([0-9a-fA-F]{64}) [ *](\S.*)$")
 inst = run = None
-count = 0
-with open(marker, encoding="utf-8") as stream:
-    for raw in stream.read().splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        if s.startswith("#"):
-            hdr = s[1:].strip()
-            if hdr.startswith("instance_id="):
-                if inst is not None:
-                    sys.exit(1)
-                inst = hdr.split("=", 1)[1].strip()
-            elif hdr.startswith("run="):
-                if run is not None:
-                    sys.exit(1)
-                run = hdr.split("=", 1)[1].strip()
-            else:
+expected = {}
+try:
+    with open(marker, encoding="utf-8") as stream:
+        raw_lines = stream.read().splitlines()
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+for raw in raw_lines:
+    s = raw.strip()
+    if not s:
+        continue
+    if s.startswith("#"):
+        hdr = s[1:].strip()
+        if hdr.startswith("instance_id="):
+            if inst is not None:
                 sys.exit(1)
-            continue
-        if not line_re.fullmatch(raw):
+            inst = hdr.split("=", 1)[1].strip()
+        elif hdr.startswith("run="):
+            if run is not None:
+                sys.exit(1)
+            run = hdr.split("=", 1)[1].strip()
+        else:
             sys.exit(1)
-        count += 1
-sys.exit(0 if count > 0 and inst == want_inst and run == want_run else 1)'
+        continue
+    match = line_re.fullmatch(raw)
+    if match is None:
+        sys.exit(1)
+    digest, rel = match.group(1).lower(), match.group(2)
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel == "VERIFIED" or os.path.isabs(rel) or ".." in rel.split("/") or rel in expected:
+        sys.exit(1)
+    expected[rel] = digest
+if not expected or inst != want_inst or run != want_run:
+    sys.exit(1)
+local = {}
+for dirpath, dirnames, filenames in os.walk(root):
+    for dname in dirnames:
+        if os.path.islink(os.path.join(dirpath, dname)):
+            sys.exit(1)
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        if rel == "VERIFIED":
+            continue
+        if os.path.islink(full) or not os.path.isfile(full):
+            sys.exit(1)
+        h = hashlib.sha256()
+        try:
+            with open(full, "rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    h.update(chunk)
+        except OSError:
+            sys.exit(1)
+        local[rel] = h.hexdigest()
+sys.exit(0 if local == expected else 1)'
 
 YES=0
 BUDGET_REVIEWED=0
@@ -124,6 +157,7 @@ PORT=""
 INSTANCE_ID=""
 OFFER_ID=""
 WORK_DIR=""
+FETCH_STAGE_DIR=""
 STATE_FILE_ARG=""
 BOX_LABEL=""
 MAX_HOURLY_ARG=""
@@ -211,6 +245,7 @@ install_cli() {
 cleanup() {
     local status=$?
     if [[ -n "$WORK_DIR" ]]; then rm -rf "$WORK_DIR"; fi
+    if [[ -n "$FETCH_STAGE_DIR" ]]; then rm -rf "$FETCH_STAGE_DIR"; fi
     if [[ -n "$STAGE_REF" ]]; then
         git -C "$REPO_ROOT" update-ref -d "$STAGE_REF" >/dev/null 2>&1 || true
     fi
@@ -496,9 +531,9 @@ resume_existing() {
 }
 
 # Send the exact source_sha as a git bundle (no GitHub credentials reach the VM),
-# then verify HEAD == source_sha and record provenance before any container starts.
+# then verify HEAD == source_sha and record provenance outside outputs/ before any container starts.
 stage_source() {
-    local sha="$1" run_name="$2" provisional="$3"
+    local sha="$1" provisional="$2"
     WORK_DIR="$(mktemp -d)"
     git -C "$REPO_ROOT" update-ref "$STAGE_REF" "$sha"
     git -C "$REPO_ROOT" bundle create "$WORK_DIR/abacus-src.bundle" "$STAGE_REF" >/dev/null 2>&1 \
@@ -506,13 +541,12 @@ stage_source() {
     install -m 600 "$CONFIG" "$WORK_DIR/abacus-instance.json"
     scp "${SSH_OPTS[@]}" -P "$PORT" "$WORK_DIR/abacus-src.bundle" "$WORK_DIR/abacus-instance.json" "$OPERATOR@$HOST:" >/dev/null \
         || die "scp to $OPERATOR@$HOST failed"
-    ssh_as "$OPERATOR" bash -s -- "$sha" "$ORIGIN_URL" "$run_name" "$STAGE_REF" "$provisional" <<'REMOTE' > "$WORK_DIR/source-tree" || die "staging the source on the VM failed"
+    ssh_as "$OPERATOR" bash -s -- "$sha" "$ORIGIN_URL" "$STAGE_REF" "$provisional" <<'REMOTE' > "$WORK_DIR/source-tree" || die "staging the source on the VM failed"
 set -euo pipefail
 sha=$1
 origin=$2
-run_name=$3
-stage_ref=$4
-provisional=$5
+stage_ref=$3
+provisional=$4
 src=$HOME/abacus-src
 trap 'rm -f "$HOME/abacus-src.bundle" "$HOME/abacus-instance.json"' EXIT
 [ -d "$src/.git" ] || git init -q "$src"
@@ -532,8 +566,8 @@ if [[ ! "$source_tree" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
 fi
 mkdir -p "$src/infra/vast"
 install -m 600 "$HOME/abacus-instance.json" "$src/infra/vast/instance.json"
-out_dir="$HOME/abacus/outputs/$run_name"
-mkdir -p "$out_dir"
+prov_dir="$HOME/abacus/provenance"
+mkdir -p "$prov_dir"
 python3 -c '
 import json, os, sys
 path = sys.argv[3]
@@ -547,7 +581,7 @@ with open(tmp, "w", encoding="utf-8") as stream:
     stream.flush()
     os.fsync(stream.fileno())
 os.replace(tmp, path)
-' "$sha" "$source_tree" "$out_dir/provenance.json" "$provisional"
+' "$sha" "$source_tree" "$prov_dir/${sha}.json" "$provisional"
 printf '%s\n' "$source_tree"
 REMOTE
     SOURCE_TREE="$(head -n 1 "$WORK_DIR/source-tree")"
@@ -611,7 +645,7 @@ up() {
     resolve_ssh "$INSTANCE_ID"
     wait_for_ssh
     ssh_as root "bash -s -- --operator $OPERATOR" < "$SESSION_DIR/host_prep.sh" || die "host_prep.sh failed"
-    stage_source "$sha" "$run_name" "$PROVISIONAL"
+    stage_source "$sha" "$PROVISIONAL"
     ssh_as "$OPERATOR" bash -s -- "$sha" "$SOURCE_TREE" <<'REMOTE' || die "setup or preflight failed on the VM"
 set -euo pipefail
 export ABACUS_SOURCE_SHA=$1
@@ -635,7 +669,7 @@ EOF
 }
 
 fetch_outputs() {
-    local run="$1" allow_verified="${2:-0}" remote local_summary actual remote_manifest dest_dir="$BOX_OUTPUTS_DIR/$1"
+    local run="$1" allow_verified="${2:-0}" remote local_summary actual remote_manifest prov_sha prov_line stage_run dest_dir="$BOX_OUTPUTS_DIR/$1"
     if [[ -e "$dest_dir" ]]; then
         if [[ "$allow_verified" == 1 ]] && [[ -d "$dest_dir" && ! -L "$dest_dir" ]] \
             && python3 -c "$CHECK_VERIFIED_PY" "$dest_dir" "$INSTANCE_ID" "$run"; then
@@ -653,21 +687,44 @@ fetch_outputs() {
         || die "could not inspect outputs/$run on the VM"
     [[ "${remote%% *}" != 0 ]] || die "outputs/$run on the VM has no files; nothing was copied or stopped"
     mkdir -p "$BOX_OUTPUTS_DIR"
-    if ! scp -r "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/outputs/$run" "$BOX_OUTPUTS_DIR/" >/dev/null; then
-        rm -rf "${dest_dir:?}"
+    FETCH_STAGE_DIR="$(mktemp -d "$BOX_OUTPUTS_DIR/.${run}.fetching.XXXXXX")"
+    stage_run="$FETCH_STAGE_DIR/$run"
+    if ! scp -r "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/outputs/$run" "$FETCH_STAGE_DIR/" >/dev/null; then
         die "copying outputs/$run failed; the VM was left as it is"
     fi
-    local_summary="$(python3 -c "$SUMMARY_PY" "$dest_dir")"
+    local_summary="$(python3 -c "$SUMMARY_PY" "$stage_run")"
     if [[ "$local_summary" != "$remote" ]]; then
-        rm -rf "${dest_dir:?}"
         die "copy mismatch for $run (VM: $remote files/bytes, local: $local_summary); nothing was stopped or destroyed"
     fi
     remote_manifest="$(ssh_as "$OPERATOR" 'cd "$HOME/abacus/outputs/'"$run"'" && find . -type f ! -name VERIFIED -exec sha256sum {} + | LC_ALL=C sort -k 2')" \
-        || { rm -rf "${dest_dir:?}"; die "could not compute SHA-256 manifest for outputs/$run on the VM"; }
-    if ! printf '%s\n' "$remote_manifest" | python3 -c "$VERIFY_SHA256_PY" "$dest_dir" "$INSTANCE_ID" "$run"; then
-        rm -rf "${dest_dir:?}"
+        || die "could not compute SHA-256 manifest for outputs/$run on the VM"
+    prov_sha="$(python3 -c '
+import json, re, sys
+pat = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+for path in sys.argv[1:]:
+    try:
+        val = json.loads(open(path, encoding="utf-8").read()).get("source_sha", "")
+    except Exception:
+        continue
+    if isinstance(val, str) and pat.fullmatch(val):
+        print(val)
+        break
+' "$stage_run/timing.json" "$CONFIG" 2>/dev/null || true)"
+    if [[ -n "$prov_sha" && ! -e "$stage_run/provenance.json" ]]; then
+        prov_line="$(ssh_as "$OPERATOR" 'p="$HOME/abacus/provenance/'"$prov_sha"'.json"; if [ -f "$p" ]; then set -- $(sha256sum "$p"); printf "%s  ./provenance.json\n" "$1"; fi')" \
+            || die "could not inspect provenance/$prov_sha.json on the VM"
+        if [[ -n "$prov_line" ]]; then
+            scp "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/provenance/$prov_sha.json" "$stage_run/provenance.json" >/dev/null \
+                || die "copying provenance/$prov_sha.json failed; the VM was left as it is"
+            remote_manifest="${remote_manifest}"$'\n'"${prov_line}"
+        fi
+    fi
+    if ! printf '%s\n' "$remote_manifest" | python3 -c "$VERIFY_SHA256_PY" "$stage_run" "$INSTANCE_ID" "$run"; then
         die "SHA-256 verification failed for $run; no VERIFIED marker written; nothing was stopped or destroyed"
     fi
+    mv "$stage_run" "$dest_dir"
+    rm -rf "$FETCH_STAGE_DIR"
+    FETCH_STAGE_DIR=""
     printf 'Copied %s to %s: %s files, %s bytes, SHA-256 verified against the VM.\n' \
         "$run" "$dest_dir" "${remote%% *}" "${remote##* }"
 }
@@ -730,14 +787,14 @@ down() {
         printf 'Instance %s destroyed; billing ended.\n' "$INSTANCE_ID"
         return 0
     fi
-    if stop_out="$(manage stop)"; then
-        stop_actual="$(printf '%s' "$stop_out" | jget actual_status || true)"
-        if [[ "$stop_actual" == stopped ]]; then
-            print_costs
-            return 0
-        fi
-    fi
     while (( attempt <= STOP_ATTEMPTS )); do
+        if stop_out="$(manage stop)"; then
+            stop_actual="$(printf '%s' "$stop_out" | jget actual_status || true)"
+            if [[ "$stop_actual" == stopped ]]; then
+                print_costs
+                return 0
+            fi
+        fi
         manage reconcile >/dev/null 2>&1 || true
         actual="$(manage status 2>/dev/null | jget actual_status || true)"
         if [[ "$actual" == stopped ]]; then
