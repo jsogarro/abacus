@@ -477,9 +477,9 @@ print(json.dumps(rows))
         self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
 
     def test_mps_prefix_pins_visible_device_zero_and_reports_physical_gpu_metadata(self) -> None:
-        # With MPS prefix: GPU '3' must set CUDA_VISIBLE_DEVICES='0' and pipe '/tmp/nvidia-mps-3',
-        # keep CUDA_DEVICE_ORDER='PCI_BUS_ID', and resolve physical GPU 3's UUID via nvidia-smi -i 3
-        # rather than torch device 0's view.
+        # With MPS prefix: GPU '3' must set CUDA_VISIBLE_DEVICES='0', pipe '/tmp/nvidia-mps-3',
+        # CUDA_DEVICE_ORDER='PCI_BUS_ID'; take actual UUID from torch.cuda.get_device_properties(0).uuid,
+        # cross-check against nvidia-smi -i 3 after normalizing, and store the nvidia-smi form.
         events: list[tuple[str | None, str | None, str | None]] = []
 
         def fake_is_available() -> bool:
@@ -501,6 +501,7 @@ print(json.dumps(rows))
             k: v for k, v in os.environ.items()
             if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
         }
+        # Match case (different casing and GPU- prefix normalize equal; nvidia-smi form is stored).
         with mock.patch.dict(os.environ, clean_env, clear=True), \
                 mock.patch.object(walkforward, "_exit_with_parent", return_value=None), \
                 mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
@@ -508,7 +509,7 @@ print(json.dumps(rows))
                 mock.patch.object(
                     torch.cuda,
                     "get_device_properties",
-                    return_value=SimpleNamespace(uuid="wrong-torch-device-0-uuid"),
+                    return_value=SimpleNamespace(uuid=" GPU-PHYS-3333-UUID "),
                 ), \
                 mock.patch.object(walkforward.subprocess, "run", return_value=fake_smi) as smi_run, \
                 redirect_stderr(stderr_buf):
@@ -524,17 +525,58 @@ print(json.dumps(rows))
             self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")
             self.assertEqual(os.environ.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
             self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
-            # Even with cached UUID cleared, _worker_gpu_metadata must still query physical GPU 3 via nvidia-smi.
+            # Uncached _worker_gpu_metadata also cross-checks and returns the nvidia-smi form.
             walkforward._worker_gpu_uuid = None
             self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
+            # Fallback when torch gives no UUID still uses nvidia-smi -i 3.
+            walkforward._worker_gpu_uuid = None
+            with mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(uuid=None)):
+                self.assertEqual(walkforward._worker_gpu_metadata("cuda"), (3, "phys-3333-uuid"))
 
-        self.assertEqual(events, [("0", "/tmp/nvidia-mps-3", "PCI_BUS_ID")])
-        self.assertGreaterEqual(smi_run.call_count, 2)
+        self.assertEqual(events[0], ("0", "/tmp/nvidia-mps-3", "PCI_BUS_ID"))
+        self.assertGreaterEqual(smi_run.call_count, 3)
         for call in smi_run.call_args_list:
             cmd = call.args[0]
             self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "3"])
         expected_line = f"worker {os.getpid()} gpu 3 uuid phys-3333-uuid"
         self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
+
+    def test_mps_uuid_mismatch_between_torch_and_nvidia_smi_raises_worker_setup_error(self) -> None:
+        fake_smi = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout="GPU-3333-expected-uuid\n", stderr="",
+        )
+        gpu_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        gpu_queue.put("3")
+        settings = walkforward._worker_settings()
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
+        }
+        expected_msg = "worker on GPU 3 reports UUID 0000-actual-uuid, expected 3333-expected-uuid"
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch.object(walkforward, "_exit_with_parent", return_value=None), \
+                mock.patch.object(torch.cuda, "is_initialized", return_value=False), \
+                mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(uuid="GPU-0000-ACTUAL-UUID"),
+                ), \
+                mock.patch.object(walkforward.subprocess, "run", return_value=fake_smi):
+            walkforward._start_spawned_worker(
+                settings,
+                os.getpid(),
+                gpu_queue,  # type: ignore[arg-type]
+                "/tmp/nvidia-mps-",
+                None,
+            )
+            self.assertEqual(walkforward._init_error, expected_msg)
+            with self.assertRaisesRegex(walkforward.WorkerSetupError, expected_msg):
+                walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(1)))
+            # Direct _worker_gpu_metadata call must also raise WorkerSetupError on mismatch.
+            walkforward._worker_gpu_uuid = None
+            with self.assertRaisesRegex(walkforward.WorkerSetupError, expected_msg):
+                walkforward._worker_gpu_metadata("cuda")
 
     def test_already_initialised_cuda_is_refused(self) -> None:
         gpu_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
