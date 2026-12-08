@@ -966,20 +966,23 @@ def _validate_control_dirs(
         res_a, res_b = ctrl_path_a.resolve(), ctrl_path_b.resolve()
         if res_a == res_b:
             return f"control[{idx_ctrl}] dirs resolve to the same directory: {res_a}"
-        if res_a == resolved_b or res_b == resolved_b:
+        if resolved_b in (res_a, res_b):
             return f"control[{idx_ctrl}] directory resolves to dir_b: {resolved_b}"
         pair_key = frozenset((res_a, res_b))
         if pair_key in seen_pairs:
             return f"control[{idx_ctrl}] duplicates control[{seen_pairs[pair_key]}]: {res_a} vs {res_b}"
         seen_pairs[pair_key] = idx_ctrl
         endpoints.update((res_a, res_b))
-    if require_mps_differ and normalized_controls:
-        if len(seen_pairs) != 3 or len(endpoints) != 3 or resolved_a not in endpoints:
-            return (
-                "D-111 --require-mps-differ requires 3 control pairs forming the triangle (AB, AC, BC) "
-                f"over 3 distinct no-MPS dirs including dir_a (got {len(seen_pairs)} pair(s), "
-                f"{len(endpoints)} distinct dir(s), dir_a_in_controls={resolved_a in endpoints})"
-            )
+    if (
+        require_mps_differ
+        and normalized_controls
+        and (len(seen_pairs) != 3 or len(endpoints) != 3 or resolved_a not in endpoints)
+    ):
+        return (
+            "D-111 --require-mps-differ requires 3 control pairs forming the triangle (AB, AC, BC) "
+            f"over 3 distinct no-MPS dirs including dir_a (got {len(seen_pairs)} pair(s), "
+            f"{len(endpoints)} distinct dir(s), dir_a_in_controls={resolved_a in endpoints})"
+        )
     return None
 
 
