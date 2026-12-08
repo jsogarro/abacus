@@ -5,6 +5,7 @@ import fnmatch
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -310,9 +311,40 @@ class LaunchAndArgumentTests(unittest.TestCase):
                     watch.main(["--run", "run-1", "--max-hours", "24"])
                 self.assertEqual(cm.exception.code, 2)
 
-                rc = watch.main(["--run", "run-1", "--max-hours", "24", "--max-total-usd", "500"])
+                # Price flags alone must NOT bypass max_runtime_hours.
+                for extra in (
+                    ["--max-total-usd", "500"],
+                    ["--max-hourly-usd", "10"],
+                    ["--no-price-ceiling"],
+                ):
+                    with self.assertRaises(SystemExit) as cm_price:
+                        watch.main(["--run", "run-1", "--max-hours", "24", *extra])
+                    self.assertEqual(cm_price.exception.code, 2, extra)
+
+                # Only explicit --allow-over-max-runtime overrides configured max_runtime_hours.
+                rc = watch.main([
+                    "--run", "run-1", "--max-hours", "24",
+                    "--max-total-usd", "500", "--allow-over-max-runtime",
+                ])
                 self.assertEqual(rc, 0)
                 self.assertNotIn("max_runtime_hours", captured)
+
+    def test_configured_hourly_cap_precedence_and_no_price_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "instance.json"
+            config.write_text(json.dumps({"rental": {"max_hourly_usd": 4.5}}), encoding="utf-8")
+            with unittest.mock.patch.object(watch, "CONFIG", config):
+                self.assertEqual(watch.configured_hourly_cap(environ={}), 4.5)
+                self.assertEqual(
+                    watch.configured_hourly_cap(environ={"ABACUS_VAST_MAX_HOURLY_USD": "8.0"}),
+                    8.0,
+                )
+                self.assertEqual(
+                    watch.configured_hourly_cap("12.5", environ={"ABACUS_VAST_MAX_HOURLY_USD": "8.0"}),
+                    12.5,
+                )
+                self.assertIsNone(watch.configured_hourly_cap(no_price_ceiling=True, environ={}))
+                self.assertIsNone(watch.configured_hourly_cap("none", no_price_ceiling=True, environ={}))
 
     def test_cli_honours_abacus_vast_outputs_env_and_validates_workers(self) -> None:
         captured: dict[str, Any] = {}
@@ -343,11 +375,19 @@ class LaunchAndArgumentTests(unittest.TestCase):
 
 
 class ProbeScriptTests(unittest.TestCase):
-    def run_probe(self, home: Path, bin_dir: str = "empty-bin", heartbeat_file: str | None = None) -> dict:
+    def run_probe(
+        self,
+        home: Path,
+        bin_dir: str = "empty-bin",
+        heartbeat_file: str | None = None,
+        records_root: str | None = None,
+    ) -> dict:
         env = {"HOME": str(home), "PATH": str(home / bin_dir)}
         cmd = [sys.executable, "-", "run-1"]
-        if heartbeat_file is not None:
-            cmd.append(heartbeat_file)
+        if heartbeat_file is not None or records_root is not None:
+            cmd.append(heartbeat_file or "")
+        if records_root is not None:
+            cmd.append(records_root)
         result = subprocess.run(cmd, input=watch.PROBE_PY, capture_output=True,
                                 text=True, env=env, check=True)
         return json.loads(result.stdout)
@@ -430,6 +470,27 @@ class ProbeScriptTests(unittest.TestCase):
             with_exited = self.run_probe(home, "bin")
             self.assertFalse(with_exited["alive"])
             self.assertTrue(with_exited["container_exists"])
+
+    def test_probe_detects_records_and_reads_launch_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            run = home / "abacus/outputs/run-1"
+            run.mkdir(parents=True)
+            empty = self.run_probe(home)
+            self.assertFalse(empty["has_records"])
+            self.assertIsNone(empty["launch_meta"])
+
+            # Hidden temp file does not count as a record; real job/sentinel record does.
+            rec_dir = home / "abacus/outputs/run-1/root/sentinel-records"
+            rec_dir.mkdir(parents=True)
+            (rec_dir / ".job1.pkl.tmp").write_bytes(b"tmp")
+            self.assertFalse(self.run_probe(home, records_root="outputs/run-1/root")["has_records"])
+            (rec_dir / "job1.pkl").write_bytes(b"done")
+            self.assertTrue(self.run_probe(home, records_root="outputs/run-1/root")["has_records"])
+
+            meta = {"env": {"ABACUS_6A_WORKERS": "4"}, "mps": True, "max_hours": 5.0, "source_sha": "a" * 40}
+            (run / "launch.json").write_text(json.dumps(meta), encoding="utf-8")
+            self.assertEqual(self.run_probe(home)["launch_meta"], meta)
 
 
 class BoxTests(unittest.TestCase):
@@ -671,6 +732,7 @@ class LaunchConfirmTests(unittest.TestCase):
         state = tmp / "state.json"
         state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
         launch_cmds: list[str] = []
+        written_meta: list[dict[str, Any]] = []
         sleeps: list[float] = []
         queue = list(probes)
         status_json = json.dumps(
@@ -694,6 +756,11 @@ class LaunchConfirmTests(unittest.TestCase):
                 if item is None:
                     return subprocess.CompletedProcess(command, 255, "", "ssh unreachable")
                 return subprocess.CompletedProcess(command, 0, json.dumps(item), "")
+            if command[0] == "ssh" and kwargs.get("input") == getattr(watch, "WRITE_LAUNCH_META_PY", object()):
+                # Remote cmd is: python3 - <run> <json>
+                parts = shlex.split(command[-1])
+                written_meta.append(json.loads(parts[-1]))
+                return subprocess.CompletedProcess(command, 0, "", "")
             if command[0] == "ssh" and "serve_notebook.py" in command[-1]:
                 launch_cmds.append(command[-1])
                 return subprocess.CompletedProcess(command, launch_rc, "", "ssh dropped" if launch_rc else "")
@@ -702,6 +769,7 @@ class LaunchConfirmTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "", "")
 
         box = watch.Box(runner, sleep=sleeps.append)
+        box._test_written_meta = written_meta  # type: ignore[attr-defined]
         return (box, state), launch_cmds, sleeps
 
     def _probe_dict(
@@ -711,6 +779,7 @@ class LaunchConfirmTests(unittest.TestCase):
         run_log_exists: bool = False,
         container_exists: bool = False,
         timing: dict[str, Any] | None = None,
+        launch_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return {
             "timing": timing,
@@ -721,6 +790,7 @@ class LaunchConfirmTests(unittest.TestCase):
             "heartbeat_age_seconds": 5.0 if alive else None,
             "run_log_exists": run_log_exists,
             "container_exists": container_exists,
+            "launch_meta": launch_meta,
         }
 
     def test_launch_rc_255_confirmed_by_probe_watches_run_to_success(self) -> None:
@@ -808,13 +878,18 @@ class LaunchConfirmTests(unittest.TestCase):
     def test_launch_never_relaunches_while_container_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            # Running container already exists -> adopt without issuing launch_script
+            cfg = tmp_path / "instance.json"
+            cfg.write_text(json.dumps({"source_sha": "a" * 40}), encoding="utf-8")
+            matching = {"env": {}, "mps": False, "max_hours": 5.0, "source_sha": "a" * 40}
+            # Running container already exists with matching launch.json -> adopt without issuing launch_script
             probes_alive: list[dict[str, Any] | None] = [
-                self._probe_dict(alive=True, container_exists=True, run_log_exists=True),
+                self._probe_dict(alive=True, container_exists=True, run_log_exists=True, launch_meta=matching),
             ]
             (box_a, state_a), cmds_a, sleeps_a = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_alive)
+            box_a.config = cfg
             with unittest.mock.patch.object(watch, "STATE_FILE", state_a):
                 self.assertTrue(box_a.launch("run-1", {}, 5.0))
+                self.assertTrue(box_a.last_launch_adopted)
             self.assertEqual(cmds_a, [])
             self.assertEqual(sleeps_a, [])
 
@@ -823,10 +898,91 @@ class LaunchConfirmTests(unittest.TestCase):
                 self._probe_dict(alive=False, container_exists=True),
             ]
             (box_d, state_d), cmds_d, sleeps_d = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_dead)
+            box_d.config = cfg
             with unittest.mock.patch.object(watch, "STATE_FILE", state_d):
                 self.assertFalse(box_d.launch("run-1", {}, 5.0))
             self.assertEqual(cmds_d, [])
             self.assertEqual(sleeps_d, [])
+
+    def test_launch_writes_metadata_and_adoption_verifies_or_alarms_on_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "instance.json"
+            cfg.write_text(json.dumps({"source_sha": "b" * 40}), encoding="utf-8")
+            expected_meta = {
+                "env": {"ABACUS_6A_WORKERS": "4"},
+                "mps": True,
+                "max_hours": 5.0,
+                "source_sha": "b" * 40,
+            }
+
+            # 1. Fresh launch writes launch.json and logs 'launched'.
+            probes_fresh: list[dict[str, Any] | None] = [
+                self._probe_dict(),
+                self._probe_dict(alive=True, run_log_exists=True, container_exists=True),
+                self._probe_dict(timing=OK, run_log_exists=True, container_exists=True),
+            ]
+            (box_f, state_f), cmds_f, _ = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_fresh)
+            box_f.config = cfg
+            with unittest.mock.patch.object(watch, "STATE_FILE", state_f):
+                w_fresh = watch.Watcher(
+                    run="run-1", env={"ABACUS_6A_WORKERS": "4"}, max_hours=5.0, mps=True, box=box_f,
+                    log_path=tmp_path / "fresh.md", outputs_dir=tmp_path,
+                    fixer=lambda *_: None, set_sha=lambda *_: tmp_path / "bak",
+                    notifier=lambda _: None, sleep=lambda _: None, clock=lambda: 0.0, interval=120.0,
+                )
+                self.assertEqual(w_fresh.loop(), "success")
+            self.assertEqual(len(cmds_f), 1)
+            self.assertEqual(box_f._test_written_meta, [expected_meta])  # type: ignore[attr-defined]
+            fresh_log = (tmp_path / "fresh.md").read_text(encoding="utf-8")
+            self.assertIn("launched `run-1`", fresh_log)
+            self.assertNotIn("adopted `run-1`", fresh_log)
+
+            # 2. Adopting a live run with matching launch.json logs 'adopted' (not 'launched') and watches.
+            probes_adopt: list[dict[str, Any] | None] = [
+                self._probe_dict(alive=True, container_exists=True, run_log_exists=True, launch_meta=expected_meta),
+                self._probe_dict(timing=OK, container_exists=True, run_log_exists=True, launch_meta=expected_meta),
+            ]
+            (box_a, state_a), cmds_a, _ = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_adopt)
+            box_a.config = cfg
+            with unittest.mock.patch.object(watch, "STATE_FILE", state_a):
+                w_adopt = watch.Watcher(
+                    run="run-1", env={"ABACUS_6A_WORKERS": "4"}, max_hours=5.0, mps=True, box=box_a,
+                    log_path=tmp_path / "adopt.md", outputs_dir=tmp_path,
+                    fixer=lambda *_: None, set_sha=lambda *_: tmp_path / "bak",
+                    notifier=lambda _: None, sleep=lambda _: None, clock=lambda: 0.0, interval=120.0,
+                )
+                self.assertEqual(w_adopt.loop(), "success")
+            self.assertEqual(cmds_a, [])
+            adopt_log = (tmp_path / "adopt.md").read_text(encoding="utf-8")
+            self.assertIn("adopted `run-1`", adopt_log)
+            self.assertNotIn("launched `run-1`", adopt_log)
+
+            # 3. Adopting a live run with mismatched or missing launch.json halts with ALARM.
+            for label, bad_meta in (
+                ("missing launch.json", None),
+                ("mps mismatch", {**expected_meta, "mps": False}),
+                ("env mismatch", {**expected_meta, "env": {"ABACUS_6A_WORKERS": "2"}}),
+                ("max_hours mismatch", {**expected_meta, "max_hours": 10.0}),
+                ("source_sha mismatch", {**expected_meta, "source_sha": "c" * 40}),
+            ):
+                with self.subTest(label):
+                    probes_bad: list[dict[str, Any] | None] = [
+                        self._probe_dict(alive=True, container_exists=True, run_log_exists=True, launch_meta=bad_meta),
+                    ]
+                    (box_b, state_b), cmds_b, _ = self._make_box_and_runner(tmp_path, launch_rc=0, probes=probes_bad)
+                    box_b.config = cfg
+                    alerts_b: list[str] = []
+                    with unittest.mock.patch.object(watch, "STATE_FILE", state_b):
+                        w_bad = watch.Watcher(
+                            run="run-1", env={"ABACUS_6A_WORKERS": "4"}, max_hours=5.0, mps=True, box=box_b,
+                            log_path=tmp_path / f"bad-{label.replace(' ', '_')}.md", outputs_dir=tmp_path,
+                            fixer=lambda *_: None, set_sha=lambda *_, p=tmp_path: p / "bak",
+                            notifier=alerts_b.append, sleep=lambda _: None, clock=lambda: 0.0, interval=120.0,
+                        )
+                        self.assertEqual(w_bad.loop(), "halt")
+                    self.assertEqual(cmds_b, [])
+                    self.assertTrue(any("ALARM" in a and "launch.json" in a for a in alerts_b), alerts_b)
 
     def test_launch_refuses_stale_run_dir_with_run_log_or_timing_and_no_live_container(self) -> None:
         for label, stale_probe in (
@@ -931,6 +1087,8 @@ class FakeBox:
         self.restage_ok = True
         self.fetch_ok = True
         self.last_launch_error: str | None = None
+        self.last_launch_adopted: bool = False
+        self.probe_calls: list[tuple[str, str | None, str | None]] = []
 
     def status(self) -> dict:
         return {"actual_status": self.actual, "spend_usd": self.spend, "hourly_usd": 2.0}
@@ -945,7 +1103,8 @@ class FakeBox:
         self.mps_checks.append(run)
         return self.mps_check_result
 
-    def probe(self, run: str, heartbeat_file: str | None = None):
+    def probe(self, run: str, heartbeat_file: str | None = None, records_root: str | None = None):
+        self.probe_calls.append((run, heartbeat_file, records_root))
         step = self.script.pop(0) if self.script else watch.Probe(OK, 1, "", False)
         return step
 
@@ -1216,8 +1375,8 @@ class WatcherTests(unittest.TestCase):
         box = FakeBox([[running(1), None], [done(OK)]])
         original = box.probe
 
-        def probe(run, heartbeat_file=None):
-            step = original(run, heartbeat_file)
+        def probe(run, heartbeat_file=None, records_root=None):
+            step = original(run, heartbeat_file, records_root)
             if step is None:
                 box.actual = "stopped"
             return step
@@ -1308,8 +1467,8 @@ class WatcherTests(unittest.TestCase):
         box = FakeBox([[done({"exit_code": 1}, TRACEBACK)], [running(1), None], [done(OK)]])
         original_probe = box.probe
 
-        def probe(run, heartbeat_file=None):
-            step = original_probe(run, heartbeat_file)
+        def probe(run, heartbeat_file=None, records_root=None):
+            step = original_probe(run, heartbeat_file, records_root)
             if step is None:
                 box.actual = "stopped"
             return step
@@ -1380,6 +1539,7 @@ class WatcherTests(unittest.TestCase):
         box = FakeBox([probes])
         watcher = self.make(
             box,
+            heartbeat_file="outputs/{run}/heartbeat.json",
             heartbeat_grace_minutes=20.0,
             hc_target="t2xy",
             hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
@@ -1392,6 +1552,93 @@ class WatcherTests(unittest.TestCase):
         hc_missing = [m for t, m in hc_calls if t == "t2xy" and "ALARM" in m and "missing" in m]
         self.assertEqual(len(hc_missing), 1, hc_missing)
 
+    def test_plain_run_without_heartbeat_file_never_alarms_missing_heartbeat(self) -> None:
+        # Plain notebook runs write no heartbeat.json; past 20-min grace must NOT raise a false alarm.
+        probes = [running(1), running(2), running(3), running(4), running(5), running(6), done(OK)]
+        box = FakeBox([probes])
+        watcher = self.make(box, heartbeat_file=None, heartbeat_grace_minutes=20.0)
+        self.assertEqual(watcher.loop(), "success")
+        self.assertFalse(any("ALARM" in msg and "heartbeat" in msg for msg in self.alerts), self.alerts)
+
+    def test_sentinel_run_defaults_to_sentinel_records_heartbeat_and_alarms_if_missing(self) -> None:
+        # ABACUS_6A_SENTINEL=1 defaults heartbeat to <ROOT>/sentinel-records/heartbeat.json (mapped from /outputs).
+        probes = [running(1), running(2), running(3), running(4), running(5), done(OK)]
+        box = FakeBox([probes])
+        watcher = self.make(
+            box,
+            env={"ABACUS_6A_SENTINEL": "1", "ABACUS_6A_ROOT": "/outputs/{run}/root"},
+            heartbeat_file=None,
+            heartbeat_grace_minutes=20.0,
+        )
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(box.probe_calls[0][1], "outputs/run-1/root/sentinel-records/heartbeat.json")
+        missing_alarms = [m for m in self.alerts if "ALARM" in m and "missing" in m and "heartbeat" in m]
+        self.assertEqual(len(missing_alarms), 1, missing_alarms)
+
+    def test_env_run_placeholder_expands_distinct_roots_across_retries_mps_and_autofix(self) -> None:
+        # Attempt 1 (run-1): MPS infra error -> MPS fallback (run-1-retry1) -> OOM (run-1-retry2) ->
+        # code failure -> autofix (run-1-autofix1) -> success. Every attempt gets a distinct ABACUS_6A_ROOT.
+        mps_err = [done({"exit_code": 1}, "RuntimeError: CUDA_ERROR_MPS_CONNECTION_FAILED\n")]
+        oom = [done({"exit_code": 1}, "torch.OutOfMemoryError: CUDA out of memory\n")]
+        code_err = [done({"exit_code": 1}, TRACEBACK)]
+        box = FakeBox([mps_err, oom, code_err, [done(OK)]])
+        watcher = self.make(
+            box,
+            env={"ABACUS_6A_WORKERS": "4", "ABACUS_6A_ROOT": "/outputs/{run}/root"},
+            mps=True,
+        )
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(
+            [(name, env["ABACUS_6A_ROOT"]) for name, env in box.launched],
+            [
+                ("run-1", "/outputs/run-1/root"),
+                ("run-1-retry1", "/outputs/run-1-retry1/root"),
+                ("run-1-retry2", "/outputs/run-1-retry2/root"),
+                ("run-1-autofix1", "/outputs/run-1-autofix1/root"),
+            ],
+        )
+        # OOM still halves workers while preserving {run} template expansion.
+        self.assertEqual(box.launched[2][1]["ABACUS_6A_WORKERS"], "2")
+        self.assertEqual(box.launched[3][1]["ABACUS_6A_WORKERS"], "2")
+
+    def test_live_hourly_rate_above_hourly_cap_halts_unless_uncapped(self) -> None:
+        # FakeBox reports hourly_usd=2.0: cap=1.5 halts without launching; cap=2.0 or None launches.
+        box_over = FakeBox([[done(OK)]])
+        self.assertEqual(self.make(box_over, hourly_cap_usd=1.5).loop(), "halt")
+        self.assertEqual(box_over.launched, [])
+        self.assertTrue(any("hourly rate" in a and "$2.00/h" in a for a in self.alerts), self.alerts)
+
+        box_ok = FakeBox([[done(OK)]])
+        self.assertEqual(self.make(box_ok, hourly_cap_usd=2.0).loop(), "success")
+        self.assertEqual(len(box_ok.launched), 1)
+
+        box_uncapped = FakeBox([[done(OK)]])
+        self.assertEqual(self.make(box_uncapped, hourly_cap_usd=None).loop(), "success")
+        self.assertEqual(len(box_uncapped.launched), 1)
+
+        # Restaged box whose live hourly rate jumps above hourly_cap_usd halts before relaunch.
+        box_jump = FakeBox([[running(1), None], [done(OK)]])
+        orig_probe = box_jump.probe
+        orig_status = box_jump.status
+
+        def probe_stop(run, heartbeat_file=None, records_root=None):
+            step = orig_probe(run, heartbeat_file, records_root)
+            if step is None:
+                box_jump.actual = "stopped"
+            return step
+
+        def status_jump():
+            val = orig_status()
+            if "restage" in box_jump.calls:
+                val["hourly_usd"] = 3.0
+            return val
+
+        box_jump.probe = probe_stop
+        box_jump.status = status_jump
+        self.assertEqual(self.make(box_jump, hourly_cap_usd=2.5).loop(), "halt")
+        self.assertEqual([r for r, _ in box_jump.launched], ["run-1"])
+        self.assertTrue(any("hourly rate" in a and "$3.00/h" in a for a in self.alerts), self.alerts)
+
     def test_missing_heartbeat_within_grace_period_does_not_alarm(self) -> None:
         # 3 polls x 5 min = 15 min <= 20 min grace -> no alarm
         box = FakeBox([[running(1), running(2), running(3), done(OK)]])
@@ -1401,7 +1648,7 @@ class WatcherTests(unittest.TestCase):
 
     def test_failing_alert_command_does_not_raise_or_stop_watcher(self) -> None:
         def boom_notifier(_msg: str) -> None:
-            raise RuntimeError("osascript crashed")
+            raise subprocess.SubprocessError("osascript crashed")
 
         def boom_hc(_target: str, _msg: str) -> bool:
             raise OSError("hc binary missing")
@@ -1414,6 +1661,8 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(watcher.loop(), "success")
         output = buf.getvalue()
         self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z ALARM:")
+        self.assertIn("alert notifier failed (SubprocessError: osascript crashed)", output)
+        self.assertIn("hc alert to `t2xy` failed (OSError: hc binary missing)", output)
         self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z `run-1` succeeded")
 
     def test_hc_alerts_fire_on_alarm_stall_infra_and_completion(self) -> None:
@@ -1512,41 +1761,65 @@ class WatcherTests(unittest.TestCase):
             self.assertIn("final off-box sync failed", self.alerts[-1])
             self.assertTrue(any("ALARM" in m and "final off-box sync failed" in m for _, m in hc_calls), hc_calls)
 
-    def test_mps_flag_forwarded_and_mps_check_runs_once_after_5_min(self) -> None:
-        # interval=120s: polls at 2, 4, 6, 8 min -> mps-check runs once at 6 min (>= 5 min).
+    def test_mps_flag_forwarded_and_mps_check_polls_until_pass_or_deadline(self) -> None:
+        # 1. Fails during notebook setup (+360s, +480s), then passes once fit workers connect (+600s):
+        #    must NOT false-alarm before deadline, must recheck until pass, then stop checking.
         check_times: list[float] = []
+        results_seq = [
+            (False, "gpu0: no nvidia-cuda-mps-server yet"),
+            (False, "gpu0: no nvidia-cuda-mps-server yet"),
+            (True, "all GPUs have nvidia-cuda-mps-server"),
+        ]
 
         class TimedMpsBox(FakeBox):
             def mps_check(self, run: str) -> tuple[bool, str]:
                 check_times.append(self.clock_ref[0])
-                return super().mps_check(run)
+                self.mps_checks.append(run)
+                return results_seq.pop(0)
 
-        box = TimedMpsBox([[running(1), running(2), running(3), running(4), done(OK)]])
-        watcher = self.make(box, interval=120.0, mps=True)
+        box = TimedMpsBox([[running(1), running(2), running(3), running(4), running(5), running(6), done(OK)]])
+        watcher = self.make(box, interval=120.0, mps=True, mps_check_delay_seconds=300.0, mps_check_deadline_seconds=1200.0)
         box.clock_ref = self.now
         self.assertEqual(watcher.loop(), "success")
         self.assertEqual(box.launched_mps, [True])
-        self.assertEqual(box.mps_checks, ["run-1"])
-        self.assertEqual(check_times, [360.0])
+        self.assertEqual(check_times, [360.0, 480.0, 600.0])
         self.assertIn("mps-check OK", self.log())
-        self.assertFalse(any("ALARM" in m and "mps-check" in m for m in self.alerts))
+        self.assertFalse(any("ALARM" in m and "mps-check" in m for m in self.alerts), self.alerts)
 
-        # Failed mps-check raises an alarm without stopping or autofixing.
+        # 2. If a job/sentinel record appears BEFORE mps_check_delay_seconds, mps-check starts immediately.
+        rec_times: list[float] = []
+
+        class RecordMpsBox(FakeBox):
+            def mps_check(self, run: str) -> tuple[bool, str]:
+                rec_times.append(self.clock_ref[0])
+                return super().mps_check(run)
+
+        rec_probe = watch.Probe(None, 2, "", True, 0.0, has_records=True)
+        box_rec = RecordMpsBox([[running(1), rec_probe, running(3), done(OK)]])
+        watcher_rec = self.make(box_rec, interval=60.0, mps=True, mps_check_delay_seconds=300.0)
+        box_rec.clock_ref = self.now
+        self.assertEqual(watcher_rec.loop(), "success")
+        self.assertEqual(rec_times, [120.0])
+
+        # 3. Still failing past deadline raises exactly one ALARM without stopping or autofixing.
         hc_calls: list[tuple[str, str]] = []
-        box_fail = FakeBox([[running(1), running(2), running(3), done(OK)]])
+        box_fail = FakeBox([[running(1), running(2), running(3), running(4), running(5), done(OK)]])
         box_fail.mps_check_result = (False, "gpu3 missing nvidia-cuda-mps-server")
         watcher_fail = self.make(
             box_fail, interval=120.0, mps=True,
+            mps_check_delay_seconds=240.0, mps_check_deadline_seconds=480.0,
             hc_target="t2xy", hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
         )
         self.assertEqual(watcher_fail.loop(), "success")
-        self.assertEqual(box_fail.mps_checks, ["run-1"])
+        self.assertEqual(len(box_fail.mps_checks), 4)  # polls at 240, 360, 480, 600
         self.assertEqual(self.fixes, [])
         self.assertNotIn("stop run-1", box_fail.calls)
-        self.assertTrue(any("ALARM" in m and "mps-check" in m for m in self.alerts), self.alerts)
-        self.assertTrue(any("ALARM" in m and "mps-check" in m for _, m in hc_calls), hc_calls)
+        mps_alarms = [m for m in self.alerts if "ALARM" in m and "mps-check" in m]
+        self.assertEqual(len(mps_alarms), 1, mps_alarms)
+        hc_mps_alarms = [m for _, m in hc_calls if "ALARM" in m and "mps-check" in m]
+        self.assertEqual(len(hc_mps_alarms), 1, hc_mps_alarms)
 
-        # With mps=False, mps-check is never called.
+        # 4. With mps=False, mps-check is never called.
         box_off = FakeBox([[running(1), running(2), running(3), done(OK)]])
         self.assertEqual(self.make(box_off, interval=120.0, mps=False).loop(), "success")
         self.assertEqual(box_off.launched_mps, [False])
@@ -1622,6 +1895,35 @@ class WatcherTests(unittest.TestCase):
                 self.alerts,
             )
 
+    def test_cuda_nvml_and_worker_setup_failures_under_mps_take_mps_fallback(self) -> None:
+        cases = (
+            ("RuntimeError: CUDA probe failed on GPU 2\n", "CUDA probe failed on GPU"),
+            ("RuntimeError: Worker GPU setup failed on rank 1\n", "Worker GPU setup failed"),
+            ("UserWarning: CUDA initialization: Unexpected error from cudaGetDeviceCount()\n", "CUDA initialization:"),
+            (NVML_TRACEBACK, "Can't initialize NVML"),
+        )
+        for tail, expected_cause in cases:
+            with self.subTest(cause=expected_cause):
+                self.assertEqual(watch.classify({"exit_code": 1}, tail), "infra")
+                # Without --mps, non-MPS CUDA/NVML errors are not tagged as MPS-caused.
+                self.assertIsNone(watch.mps_failure_cause(tail))
+                self.assertEqual(watch.mps_failure_cause(tail, under_mps=True), expected_cause)
+
+                box = FakeBox([[done({"exit_code": 1}, tail)], [done(OK)]])
+                watcher = self.make(
+                    box,
+                    env={"ABACUS_6A_WORKERS": "4", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},
+                    mps=True,
+                )
+                self.assertEqual(watcher.loop(), "success")
+                self.assertEqual(self.fixes, [])
+                self.assertEqual(box.launched_mps, [True, False])
+                self.assertNotIn("ABACUS_MPS_PIPE_PREFIX", box.launched[1][1])
+                self.assertTrue(
+                    any(f"MPS disabled after {expected_cause}; relaunching without MPS" in m for m in self.alerts),
+                    self.alerts,
+                )
+
 
 class AlertTests(unittest.TestCase):
     def test_send_hc_alert_invokes_hc_send_and_never_raises(self) -> None:
@@ -1678,6 +1980,14 @@ class SyncTests(unittest.TestCase):
                         if s_st.st_size == d_st.st_size and int(s_st.st_mtime) == int(d_st.st_mtime):
                             continue
                     shutil.copy2(src, dst)
+                if "--delete" in command:
+                    for dst in list(dst_root.rglob("*")):
+                        if not dst.is_file():
+                            continue
+                        if any(fnmatch.fnmatch(dst.name, pat) for pat in excludes):
+                            continue
+                        if not (src_root / dst.relative_to(dst_root)).is_file():
+                            dst.unlink()
                 return subprocess.CompletedProcess(command, 0, "", "")
             if exe == "ssh":
                 remote_cmd = command[-1]
@@ -1854,7 +2164,7 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(
                     rsync_cmd,
                     [
-                        "rsync", "-a",
+                        "rsync", "-a", "--delete",
                         "--exclude", ".*.tmp", "--exclude", "*.partial",
                         "-e", expected_ssh,
                         f"{watch.OPERATOR}@203.0.113.7:abacus/outputs/run-1/",
@@ -1926,6 +2236,48 @@ class SyncTests(unittest.TestCase):
                 res_missing = watch.Box(make_runner(ssh_out=valid_line)).sync("run-1", local_dir)
                 self.assertFalse(res_missing.ok)
                 self.assertEqual(res_missing.missing, ("records/job1.pkl",))
+
+    def test_sync_deletes_stale_local_files_and_compare_manifests_reports_local_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "remote-home"
+            remote_run = fake_home / "abacus" / "outputs" / "run-1"
+            (remote_run / "records").mkdir(parents=True)
+            (remote_run / "records" / "job1.pkl").write_bytes(b"record-1")
+            state = root / "state.json"
+            state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
+            local_dir = root / "local-sync" / "run-1"
+            (local_dir / "records").mkdir(parents=True)
+            stale = local_dir / "records" / "stale.pkl"
+            stale.write_bytes(b"leftover")
+            excluded = local_dir / "records" / ".keep.tmp"
+            excluded.write_bytes(b"excluded-temp")
+
+            with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                box = watch.Box(self._make_fake_remote_runner(fake_home))
+                res = box.sync("run-1", local_dir)
+                self.assertTrue(res.ok, res)
+                self.assertFalse(stale.exists())
+                self.assertTrue(excluded.exists())
+
+            # Direct compare_manifests reports local-only files as extra and fails ok.
+            diff = watch.compare_manifests({"a.pkl": "1" * 64}, {"a.pkl": "1" * 64, "orphan.pkl": "2" * 64})
+            self.assertFalse(diff.ok)
+            self.assertEqual(diff.extra, ("orphan.pkl",))
+
+            # Watcher._sync_poll includes extra=... in its mismatch alarm.
+            class ExtraBox(FakeBox):
+                def sync(self, run: str, local_dir: Path, *, live: bool = False) -> Any:
+                    return watch.SyncResult(ok=False, files_checked=1, extra=("orphan.pkl",))
+
+            alerts: list[str] = []
+            w = watch.Watcher(
+                run="run-1", env={}, max_hours=1.0, box=ExtraBox([[done(OK)]]),
+                log_path=root / "w.md", outputs_dir=root, sync_dir=root / "sync",
+                notifier=alerts.append, sleep=lambda _: None, clock=lambda: 0.0,
+            )
+            self.assertEqual(w.loop(), "halt")
+            self.assertTrue(any("extra=orphan.pkl" in a for a in alerts), alerts)
 
 
 class CreditBurnTests(unittest.TestCase):

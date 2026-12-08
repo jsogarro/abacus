@@ -71,17 +71,25 @@ MPS_PATTERNS = (
 )
 # Match standalone "MPS" so env var names like ABACUS_MPS_PIPE_PREFIX do not false-positive.
 _MPS_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])MPS(?![A-Za-z0-9_])")
-INFRA_PATTERNS = (
-    "CUDA out of memory", "OutOfMemoryError", "CUDA error: out of memory",
-    "DeadKernelError", "Kernel died", "kernel died", "Killed",
-    "No space left on device", "unspecified launch failure", "NCCL error",
+CUDA_WORKER_INFRA_PATTERNS = (
+    "CUDA probe failed on GPU",
+    "Worker GPU setup failed",
     "Can't initialize NVML",
     "CUDA driver initialization failed",
+    "CUDA initialization:",
     "no CUDA-capable device",
     "CUDA unavailable", "CUDA is not available",
     "torch.cuda.is_available() is False",
     "BrokenProcessPool",
     "cudaErrorDevicesUnavailable",
+    "unspecified launch failure",
+    "NCCL error",
+)
+INFRA_PATTERNS = (
+    "CUDA out of memory", "OutOfMemoryError", "CUDA error: out of memory",
+    "DeadKernelError", "Kernel died", "kernel died", "Killed",
+    "No space left on device",
+    *CUDA_WORKER_INFRA_PATTERNS,
     *MPS_PATTERNS,
 )
 # Exclude identifier-prefixed names like PYTORCH_NVML_BASED_CUDA_CHECK (same rule as walkforward.py).
@@ -92,6 +100,7 @@ CPU_PROGRESS_SECONDS = 60.0  # container CPU time that counts as progress while 
 HEARTBEAT_MAX_AGE_MINUTES = 10.0
 HEARTBEAT_GRACE_MINUTES = 20.0
 MPS_CHECK_DELAY_SECONDS = 300.0
+MPS_CHECK_DEADLINE_SECONDS = 1800.0
 CREDIT_WARN_HOURS = 3.0
 CREDIT_CRIT_HOURS = 1.0
 HELPER_RETRY_BACKOFFS = (30.0, 60.0, 120.0)
@@ -113,6 +122,50 @@ def default_outputs_root(environ: Mapping[str, str] | None = None) -> Path:
     env = os.environ if environ is None else environ
     raw = env.get("ABACUS_VAST_OUTPUTS", "").strip()
     return Path(raw) if raw else REPO_ROOT / "vast-outputs"
+
+
+def expand_env_for_run(env: Mapping[str, str], run: str) -> dict[str, str]:
+    """Expand ``{run}`` placeholders in every environment value for one attempt."""
+    return {key: value.replace("{run}", run) for key, value in env.items()}
+
+
+def container_path_to_vm_path(path: str) -> str:
+    """Map container ``/outputs/...`` paths to VM-relative ``outputs/...`` under ``~/abacus``."""
+    if path == "/outputs":
+        return "outputs"
+    if path.startswith("/outputs/"):
+        return path.removeprefix("/")
+    return path
+
+
+def launch_metadata(env: Mapping[str, str], max_hours: float, *, mps: bool, source_sha: str) -> dict[str, Any]:
+    return {
+        "env": dict(sorted(env.items())),
+        "mps": bool(mps),
+        "max_hours": float(max_hours),
+        "source_sha": source_sha,
+    }
+
+
+def launch_meta_mismatch(actual: dict[str, Any] | None, expected: dict[str, Any]) -> str | None:
+    if not isinstance(actual, dict):
+        return "missing launch.json on live run"
+    diffs: list[str] = []
+    if actual.get("env") != expected["env"]:
+        diffs.append(f"env: {actual.get('env')!r} != {expected['env']!r}")
+    if actual.get("mps") is not expected["mps"]:
+        diffs.append(f"mps: {actual.get('mps')!r} != {expected['mps']!r}")
+    try:
+        actual_hours = float(actual["max_hours"]) if "max_hours" in actual else None
+    except (TypeError, ValueError):
+        actual_hours = None
+    if actual_hours != expected["max_hours"]:
+        diffs.append(f"max_hours: {actual.get('max_hours')!r} != {expected['max_hours']!r}")
+    if actual.get("source_sha") != expected["source_sha"]:
+        diffs.append(f"source_sha: {actual.get('source_sha')!r} != {expected['source_sha']!r}")
+    if not diffs:
+        return None
+    return f"launch.json mismatch ({'; '.join(diffs)})"
 
 
 def validate_workers_env(env: Mapping[str, str]) -> None:
@@ -150,13 +203,23 @@ def classify(timing: dict[str, Any], tail: str, *, stalled: bool = False) -> str
     return "code"
 
 
-def mps_failure_cause(tail: str) -> str | None:
-    """Return the matched MPS failure signature in ``tail``, or None."""
+def mps_failure_cause(tail: str, *, under_mps: bool = False) -> str | None:
+    """Return the matched MPS failure signature in ``tail``, or None.
+
+    When ``under_mps`` is True, any CUDA/NVML/worker-setup infra signature is also treated as
+    MPS-caused so the watcher takes its single no-MPS fallback instead of retrying under MPS.
+    """
     for pattern in MPS_PATTERNS:
         if pattern in tail:
             return pattern
     if _MPS_TOKEN_RE.search(tail) is not None:
         return "MPS"
+    if under_mps:
+        for pattern in CUDA_WORKER_INFRA_PATTERNS:
+            if pattern in tail:
+                return pattern
+        if _NVML_TOKEN_RE.search(tail) is not None:
+            return "NVML"
     return None
 
 
@@ -231,19 +294,42 @@ def mps_check_command(run: str) -> str:
     return f'cd "$HOME/abacus-src" && python3 scripts/vast/serve_notebook.py mps-check --container {shlex.quote(container)}'
 
 
+WRITE_LAUNCH_META_PY = r'''import json, os, sys
+run = sys.argv[1]
+payload = json.loads(sys.argv[2])
+d = os.path.join(os.path.expanduser("~/abacus"), "outputs", run)
+os.makedirs(d, exist_ok=True)
+tmp = os.path.join(d, f".launch.json.{os.getpid()}.tmp")
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.replace(tmp, os.path.join(d, "launch.json"))
+'''
+
+
 # Runs on the VM: one JSON line describing outputs/<run> and whether its processes are alive.
 PROBE_PY = r'''import json, os, subprocess, sys, time
 run = sys.argv[1]
 hb_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+root_arg = sys.argv[3] if len(sys.argv) > 3 else ""
 base = os.path.expanduser("~/abacus")
 d = os.path.join(base, "outputs", run)
 out = {"timing": None, "log_size": 0, "tail": "", "heartbeat_age_seconds": None,
-       "run_log_exists": False, "container_exists": False}
+       "run_log_exists": False, "container_exists": False, "has_records": False, "launch_meta": None}
 hb = os.path.expanduser(hb_arg) if hb_arg else os.path.join(d, "heartbeat.json")
 if not os.path.isabs(hb):
     hb = os.path.join(base, hb)
 if os.path.isfile(hb):
     out["heartbeat_age_seconds"] = max(0.0, time.time() - os.path.getmtime(hb))
+lm = os.path.join(d, "launch.json")
+if os.path.isfile(lm):
+    try:
+        with open(lm, encoding="utf-8") as f:
+            parsed = json.load(f)
+        if isinstance(parsed, dict):
+            out["launch_meta"] = parsed
+    except (OSError, ValueError):
+        pass
 t = os.path.join(d, "timing.json")
 if os.path.isfile(t):
     with open(t, encoding="utf-8") as f:
@@ -259,6 +345,20 @@ for name in ("notebook.log", "run.log"):
         with open(p, "rb") as f:
             f.seek(max(0, size - 8000))
             out["tail"] += f.read().decode("utf-8", "replace")
+scan_roots = [d]
+if root_arg:
+    rr = os.path.expanduser(root_arg)
+    if not os.path.isabs(rr):
+        rr = os.path.join(base, rr)
+    if os.path.abspath(rr) != os.path.abspath(d):
+        scan_roots.append(rr)
+for scan in scan_roots:
+    if out["has_records"] or not os.path.isdir(scan):
+        continue
+    for _, _, filenames in os.walk(scan):
+        if any(name.endswith(".pkl") and not name.startswith(".") for name in filenames):
+            out["has_records"] = True
+            break
 def found(command):
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=30)
@@ -297,6 +397,8 @@ class Probe:
     heartbeat_age_seconds: float | None = None
     run_log_exists: bool = False
     container_exists: bool = False
+    has_records: bool = False
+    launch_meta: dict[str, Any] | None = None
 
     @property
     def started(self) -> bool:
@@ -309,6 +411,7 @@ class SyncResult:
     files_checked: int
     missing: tuple[str, ...] = ()
     mismatched: tuple[str, ...] = ()
+    extra: tuple[str, ...] = ()
     error: str | None = None
 
 
@@ -408,11 +511,13 @@ def local_sha256_manifest(local_dir: Path, *, live: bool = False) -> dict[str, s
 def compare_manifests(remote: dict[str, str], local: dict[str, str]) -> SyncResult:
     missing = tuple(sorted(path for path in remote if path not in local))
     mismatched = tuple(sorted(path for path, digest in remote.items() if path in local and local[path] != digest))
+    extra = tuple(sorted(path for path in local if path not in remote))
     return SyncResult(
-        ok=not missing and not mismatched,
+        ok=not missing and not mismatched and not extra,
         files_checked=len(remote),
         missing=missing,
         mismatched=mismatched,
+        extra=extra,
     )
 
 
@@ -450,6 +555,7 @@ class Box:
         self.sleep = sleep
         self.launch_confirm_delays = launch_confirm_delays
         self.last_launch_error: str | None = None
+        self.last_launch_adopted: bool = False
         self.host = ""
         self.port = ""
 
@@ -516,20 +622,32 @@ class Box:
         command = ["ssh", *ssh_opts(), "-p", self.port, f"{OPERATOR}@{self.host}", remote]
         return self._ok(command, input=stdin, timeout=timeout)
 
-    def probe(self, run: str, heartbeat_file: str | None = None) -> Probe | None:
+    def probe(
+        self,
+        run: str,
+        heartbeat_file: str | None = None,
+        records_root: str | None = None,
+    ) -> Probe | None:
         if not self.resolve():
             return None
         command = f"python3 - {shlex.quote(run)}"
-        if heartbeat_file:
-            command += f" {shlex.quote(heartbeat_file)}"
+        if heartbeat_file or records_root:
+            command += f" {shlex.quote(heartbeat_file or '')}"
+        if records_root:
+            command += f" {shlex.quote(records_root)}"
         result = self.ssh(command, stdin=PROBE_PY)
         try:
             value = json.loads(result.stdout) if result.returncode == 0 else None
+            if not isinstance(value, dict):
+                return None
+            raw_meta = value.get("launch_meta")
             return Probe(
                 value["timing"], value["log_size"], value["tail"], value["alive"],
                 value["cpu_seconds"], value.get("heartbeat_age_seconds"),
                 bool(value.get("run_log_exists", False)),
                 bool(value.get("container_exists", False)),
+                bool(value.get("has_records", False)),
+                raw_meta if isinstance(raw_meta, dict) else None,
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -542,7 +660,7 @@ class Box:
         except OSError as error:
             return SyncResult(ok=False, files_checked=0, error=str(error))
         ssh_cmd = " ".join(shlex.quote(arg) for arg in ["ssh", *ssh_opts(), "-p", self.port])
-        rsync_cmd = [os.environ.get("RSYNC_BIN", "rsync"), "-a"]
+        rsync_cmd = [os.environ.get("RSYNC_BIN", "rsync"), "-a", "--delete"]
         for pattern in SYNC_EXCLUDES:
             rsync_cmd.extend(["--exclude", pattern])
         rsync_cmd.extend([
@@ -579,13 +697,34 @@ class Box:
             return None
         return CreditStatus(credit_usd=credit, burn_per_hour_usd=burn)
 
-    def launch(self, run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> bool:
-        self.last_launch_error = None
+    def _configured_source_sha(self) -> str:
+        try:
+            value = json.loads(self._config().read_text(encoding="utf-8")).get("source_sha", "")
+            return str(value) if value is not None else ""
+        except (OSError, ValueError, TypeError):
+            return ""
+
+    def _write_launch_metadata(self, run: str, metadata: dict[str, Any]) -> bool:
         if not self.resolve():
             return False
+        cmd = f"python3 - {shlex.quote(run)} {shlex.quote(json.dumps(metadata, sort_keys=True))}"
+        return self.ssh(cmd, stdin=WRITE_LAUNCH_META_PY, timeout=60).returncode == 0
+
+    def launch(self, run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> bool:
+        self.last_launch_error = None
+        self.last_launch_adopted = False
+        if not self.resolve():
+            return False
+        expected = launch_metadata(env, max_hours, mps=mps, source_sha=self._configured_source_sha())
         existing = self.probe(run)
         if existing is not None:
             if existing.alive:
+                mismatch = launch_meta_mismatch(existing.launch_meta, expected)
+                if mismatch is not None:
+                    self.last_launch_error = mismatch
+                    print(f"error: {mismatch}", file=sys.stderr)
+                    return False
+                self.last_launch_adopted = True
                 return True
             if existing.run_log_exists or existing.timing is not None:
                 self.last_launch_error = f"outputs/{run}: run dir already exists"
@@ -598,11 +737,15 @@ class Box:
         self.ssh(launch_script(run, env, max_hours, mps=mps))
         confirmed = self.probe(run)
         if confirmed is not None and confirmed.started:
+            if not self._write_launch_metadata(run, expected):
+                print(f"warning: could not write outputs/{run}/launch.json", file=sys.stderr)
             return True
         for delay in self.launch_confirm_delays:
             self.sleep(delay)
             confirmed = self.probe(run)
             if confirmed is not None and confirmed.started:
+                if not self._write_launch_metadata(run, expected):
+                    print(f"warning: could not write outputs/{run}/launch.json", file=sys.stderr)
                 return True
         return False
 
@@ -748,6 +891,29 @@ def configured_max_runtime_hours() -> float | None:
         return None
 
 
+def configured_hourly_cap(
+    max_hourly_usd: str | None = None,
+    *,
+    no_price_ceiling: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> float | None:
+    """Resolve hourly rate cap with precedence: flag > ABACUS_VAST_MAX_HOURLY_USD > config."""
+    env = os.environ if environ is None else environ
+    raw = max_hourly_usd
+    if raw is None:
+        env_val = env.get(ENV_MAX_HOURLY_USD, "").strip()
+        if env_val:
+            raw = env_val
+    if raw is not None:
+        return parse_cap_value(raw, flag_name="--max-hourly-usd", no_price_ceiling=no_price_ceiling)
+    if no_price_ceiling:
+        return None
+    try:
+        return float(json.loads(CONFIG.read_text(encoding="utf-8"))["rental"]["max_hourly_usd"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def configured_total_cap(
     max_total_usd: str | None = None,
     *,
@@ -814,9 +980,11 @@ class Watcher:
     fixer: Callable[..., str | None] = default_fixer
     set_sha: Callable[..., Path] = set_source_sha
     total_cap_usd: float | None = None
+    hourly_cap_usd: float | None = None
     mps: bool = False
     mps_fallback: bool = True
     mps_check_delay_seconds: float = MPS_CHECK_DELAY_SECONDS
+    mps_check_deadline_seconds: float = MPS_CHECK_DEADLINE_SECONDS
     retry_backoffs: tuple[float, ...] = HELPER_RETRY_BACKOFFS
     notifier: Callable[[str], None] = notify
     sleep: Callable[[float], None] = time.sleep
@@ -846,12 +1014,12 @@ class Watcher:
             return
         try:
             self.notifier(message)
-        except Exception as error:  # noqa: BLE001 - a failing alert command must never stop the watcher
+        except (OSError, subprocess.SubprocessError) as error:
             self._record(f"alert notifier failed ({type(error).__name__}: {error})")
         if self.hc_target:
             try:
                 ok = self.hc_sender(self.hc_target, f"{stamp} {message}")
-            except Exception as error:  # noqa: BLE001 - a failing alert command must never stop the watcher
+            except (OSError, subprocess.SubprocessError) as error:
                 self._record(f"hc alert to `{self.hc_target}` failed ({type(error).__name__}: {error})")
             else:
                 if ok is False:
@@ -861,9 +1029,25 @@ class Watcher:
         """Record and alert an operational alarm without triggering autofix or stopping the run."""
         self.event(f"ALARM: {message}", alert=True)
 
+    def _attempt_env(self, run: str | None = None) -> dict[str, str]:
+        return expand_env_for_run(self.env, self.attempt if run is None else run)
+
+    def _effective_heartbeat_file(self) -> str | None:
+        if self.heartbeat_file is not None:
+            return container_path_to_vm_path(self.heartbeat_file.replace("{run}", self.attempt))
+        attempt_env = self._attempt_env()
+        if attempt_env.get("ABACUS_6A_SENTINEL") == "1":
+            raw_root = attempt_env.get("ABACUS_6A_ROOT", "").strip()
+            if raw_root:
+                return f"{container_path_to_vm_path(raw_root.rstrip('/'))}/sentinel-records/heartbeat.json"
+        return None
+
+    def _effective_records_root(self) -> str | None:
+        raw_root = self._attempt_env().get("ABACUS_6A_ROOT", "").strip()
+        return container_path_to_vm_path(raw_root) if raw_root else None
+
     def _probe(self) -> Probe | None:
-        hb = self.heartbeat_file.replace("{run}", self.attempt) if self.heartbeat_file is not None else None
-        return self.box.probe(self.attempt, hb)
+        return self.box.probe(self.attempt, self._effective_heartbeat_file(), self._effective_records_root())
 
     def _sync_poll(self, *, live: bool) -> bool:
         if self.sync_dir is None:
@@ -880,6 +1064,8 @@ class Watcher:
             parts.append(f"missing={','.join(result.missing[:5])}")
         if result.mismatched:
             parts.append(f"mismatched={','.join(result.mismatched[:5])}")
+        if result.extra:
+            parts.append(f"extra={','.join(result.extra[:5])}")
         detail = "; ".join(parts) or "verification failed"
         if not live or not self._sync_alarmed:
             self._sync_alarmed = True
@@ -931,13 +1117,15 @@ class Watcher:
 
     def start(self, run: str) -> bool:
         self.attempt = run
-        if self.box.launch(run, self.env, self.max_hours, mps=self.mps):
+        attempt_env = self._attempt_env(run)
+        if self.box.launch(run, attempt_env, self.max_hours, mps=self.mps):
             mps_tag = " (mps)" if self.mps else ""
-            self.event(f"launched `{run}`{mps_tag} with {self.env or 'no ABACUS_6A_ settings'}")
+            verb = "adopted" if self.box.last_launch_adopted else "launched"
+            self.event(f"{verb} `{run}`{mps_tag} with {attempt_env or 'no ABACUS_6A_ settings'}")
             return True
         detail = self.box.last_launch_error
         suffix = f" ({detail})" if detail else ""
-        self.event(f"could not launch `{run}`{suffix}", alert=True)
+        self.alarm(f"could not launch `{run}`{suffix}")
         return False
 
     def wait(self) -> tuple[dict[str, Any], str, bool] | str:
@@ -950,7 +1138,9 @@ class Watcher:
         last_size, last_cpu, last_change, stalled, misses = -1, -1.0, started, False, 0
         heartbeat_alarmed = False
         heartbeat_missing_alarmed = False
-        mps_checked = False
+        expect_heartbeat = self._effective_heartbeat_file() is not None
+        mps_passed = False
+        mps_deadline_alarmed = False
         self._last_sync_ok = True
         while True:
             self.sleep(self.interval)
@@ -970,17 +1160,25 @@ class Watcher:
                 return probe.timing, probe.tail, stalled
             if not probe.alive:  # the launcher died, or the stop finished, without writing timing.json
                 return {"exit_code": None}, probe.tail, True
-            if self.mps and not mps_checked and self.clock() - started >= self.mps_check_delay_seconds:
-                mps_checked = True
+            elapsed = self.clock() - started
+            if self.mps and not mps_passed and (probe.has_records or elapsed >= self.mps_check_delay_seconds):
                 ok, detail = self.box.mps_check(self.attempt)
                 if ok:
+                    mps_passed = True
                     self.event(f"`{self.attempt}` mps-check OK: {detail}")
-                else:
+                elif elapsed >= self.mps_check_deadline_seconds and not mps_deadline_alarmed:
+                    mps_deadline_alarmed = True
                     self.alarm(f"`{self.attempt}` mps-check FAILED (not every GPU has MPS): {detail}")
+                else:
+                    self.event(f"`{self.attempt}` mps-check pending: {detail}")
             if probe.heartbeat_age_seconds is None:
                 heartbeat_alarmed = False
-                if not heartbeat_missing_alarmed and self.clock() - started > self.heartbeat_grace_minutes * 60:
-                    elapsed_min = (self.clock() - started) / 60.0
+                if (
+                    expect_heartbeat
+                    and not heartbeat_missing_alarmed
+                    and elapsed > self.heartbeat_grace_minutes * 60
+                ):
+                    elapsed_min = elapsed / 60.0
                     self.alarm(
                         f"`{self.attempt}` heartbeat file missing ({elapsed_min:.1f} min since launch > "
                         f"{self.heartbeat_grace_minutes:.0f} min grace)"
@@ -1017,7 +1215,13 @@ class Watcher:
             return "halt"
 
     def affordable(self, budget: Budget) -> bool:
-        _, spend, _ = self.spend()
+        _, spend, hourly = self.spend()
+        if self.hourly_cap_usd is not None and hourly is not None and hourly > self.hourly_cap_usd:
+            self.event(
+                f"hourly rate ${hourly:.2f}/h exceeds cap ${self.hourly_cap_usd:.2f}/h; box left up{self.note}",
+                alert=True,
+            )
+            return False
         if budget.allows_another(spend):
             return True
         shown = "unknown" if spend is None else f"${spend:.2f}"
@@ -1028,6 +1232,12 @@ class Watcher:
         actual, spend, hourly = self.spend()
         if spend is None or hourly is None:
             self.event(f"spend or hourly rate unknown (box {actual}); not launching", alert=True)
+            return "halt"
+        if self.hourly_cap_usd is not None and hourly > self.hourly_cap_usd:
+            self.event(
+                f"hourly rate ${hourly:.2f}/h exceeds cap ${self.hourly_cap_usd:.2f}/h; not launching",
+                alert=True,
+            )
             return "halt"
         budget = Budget.start(spend, hourly, self.max_hours, self.extra_usd, self.total_cap_usd)
         if not budget.allows_another(spend):
@@ -1067,7 +1277,11 @@ class Watcher:
                     alert=(category == "infra"),
                 )
             _, spend, _ = self.spend()
-            mps_cause = mps_failure_cause(tail) if (category == "infra" and self.mps and self.mps_fallback) else None
+            mps_cause = (
+                mps_failure_cause(tail, under_mps=True)
+                if (category == "infra" and self.mps and self.mps_fallback)
+                else None
+            )
             can_mps_fallback = mps_cause is not None and budget.allows_another(spend)
             action = decide(category, self.used, self.caps, budget, spend)
             if action == "halt" and can_mps_fallback:
@@ -1146,8 +1360,16 @@ def parse_env(pairs: list[str]) -> dict[str, str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run", required=True, help="run name; attempts add -retryN or -autofixN")
-    parser.add_argument("--env", action="append", default=[], metavar="ABACUS_6A_NAME=VALUE")
+    parser.add_argument(
+        "--env", action="append", default=[], metavar="ABACUS_6A_NAME=VALUE",
+        help="repeatable KEY=VALUE (ABACUS_6A_* or serve_notebook.FORWARDED_VARS); "
+             "{run} expands per attempt, e.g. --env ABACUS_6A_ROOT=/outputs/{run}/root",
+    )
     parser.add_argument("--max-hours", type=float, required=True, help="per-attempt deadline")
+    parser.add_argument(
+        "--allow-over-max-runtime", action="store_true",
+        help="allow --max-hours above configured rental.max_runtime_hours",
+    )
     parser.add_argument("--extra-usd", type=float, default=50.0, help="spend allowed beyond one attempt's worst case")
     parser.add_argument("--box", default=None, help="box label mapped to ~/.abacus/vast/<label>.json and forwarded to manage.py/session.sh")
     parser.add_argument("--max-hourly-usd", default=None, help="per-run hourly USD cap (or 'none' with --no-price-ceiling)")
@@ -1180,6 +1402,14 @@ def main(argv: list[str] | None = None) -> int:
         "--no-mps-fallback", action="store_true", default=False,
         help="do not disable MPS and relaunch after an MPS infra failure",
     )
+    parser.add_argument(
+        "--mps-check-delay-seconds", type=float, default=MPS_CHECK_DELAY_SECONDS,
+        help="seconds after launch before polling mps-check if no job/sentinel records exist yet",
+    )
+    parser.add_argument(
+        "--mps-check-deadline-seconds", type=float, default=MPS_CHECK_DEADLINE_SECONDS,
+        help="alarm if mps-check has still not passed by this many seconds after launch",
+    )
     parser.add_argument("--fix-model", default="sonnet")
     parser.add_argument("--log", type=Path, help="Markdown event log (default vast-outputs[/<box>]/<run>.watch.md)")
     args = parser.parse_args(argv)
@@ -1195,16 +1425,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--heartbeat-max-age-minutes must be positive")
     if args.heartbeat_grace_minutes <= 0:
         parser.error("--heartbeat-grace-minutes must be positive")
+    if args.mps_check_delay_seconds <= 0:
+        parser.error("--mps-check-delay-seconds must be positive")
+    if args.mps_check_deadline_seconds <= 0:
+        parser.error("--mps-check-deadline-seconds must be positive")
     eff_hourly = args.max_hourly_usd if args.max_hourly_usd is not None else (os.environ.get(ENV_MAX_HOURLY_USD, "").strip() or None)
     eff_total = args.max_total_usd if args.max_total_usd is not None else (os.environ.get(ENV_MAX_TOTAL_USD, "").strip() or None)
-    caps_raised = eff_hourly is not None or eff_total is not None or args.no_price_ceiling
-    max_runtime = None if caps_raised else configured_max_runtime_hours()
+    max_runtime = None if args.allow_over_max_runtime else configured_max_runtime_hours()
     if max_runtime is not None and args.max_hours > max_runtime:
-        parser.error(f"--max-hours ({args.max_hours:g}) exceeds configured max_runtime_hours ({max_runtime:g})")
+        parser.error(
+            f"--max-hours ({args.max_hours:g}) exceeds configured max_runtime_hours ({max_runtime:g}); "
+            "pass --allow-over-max-runtime to override"
+        )
     try:
         env = parse_env(args.env)
         validate_workers_env(env)
         total_cap = configured_total_cap(max_total_usd=eff_total, no_price_ceiling=args.no_price_ceiling)
+        hourly_cap = configured_hourly_cap(max_hourly_usd=eff_hourly, no_price_ceiling=args.no_price_ceiling)
     except (argparse.ArgumentTypeError, ValueError) as error:
         parser.error(str(error))
     outputs_root = default_outputs_root()
@@ -1225,8 +1462,10 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_file=args.heartbeat_file, heartbeat_max_age_minutes=args.heartbeat_max_age_minutes,
         heartbeat_grace_minutes=args.heartbeat_grace_minutes,
         hc_target=args.hc_target, sync_dir=None if args.no_sync else (args.sync_dir or default_sync_dir),
-        fix_model=args.fix_model, total_cap_usd=total_cap,
+        fix_model=args.fix_model, total_cap_usd=total_cap, hourly_cap_usd=hourly_cap,
         mps=args.mps, mps_fallback=not args.no_mps_fallback,
+        mps_check_delay_seconds=args.mps_check_delay_seconds,
+        mps_check_deadline_seconds=args.mps_check_deadline_seconds,
     )
     return 0 if watcher.watch() == "success" else 1
 
