@@ -784,7 +784,6 @@ class Watcher:
     _credit_alert_tier: int = field(default=0, init=False)
     _sync_alarmed: bool = field(default=False, init=False)
     _last_sync_ok: bool = field(default=True, init=False)
-    _mps_fallback_used: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         validate_workers_env(self.env)
@@ -1021,7 +1020,7 @@ class Watcher:
                 )
             _, spend, _ = self.spend()
             mps_cause = mps_failure_cause(tail) if (category == "infra" and self.mps and self.mps_fallback) else None
-            can_mps_fallback = mps_cause is not None and not self._mps_fallback_used and budget.allows_another(spend)
+            can_mps_fallback = mps_cause is not None and budget.allows_another(spend)
             action = decide(category, self.used, self.caps, budget, spend)
             if action == "halt" and can_mps_fallback:
                 action = "relaunch"
@@ -1043,7 +1042,6 @@ class Watcher:
                 self.used.infra += 1
                 if can_mps_fallback:
                     self.mps = False
-                    self._mps_fallback_used = True
                     self.env = {key: value for key, value in self.env.items() if key != "ABACUS_MPS_PIPE_PREFIX"}
                     self.alarm(f"MPS disabled after {mps_cause}; relaunching without MPS")
                 if restart and not self.box.restage(provisional=self.provisional):
