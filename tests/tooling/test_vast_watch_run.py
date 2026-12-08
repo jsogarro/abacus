@@ -75,6 +75,23 @@ class ClassifyTests(unittest.TestCase):
         )
         self.assertEqual(watch.classify({"exit_code": 1}, tail), "code")
 
+    def test_mps_signatures_classify_as_infra_and_extract_cause(self) -> None:
+        cases = (
+            ("RuntimeError: MPS server disconnected\n", "MPS"),
+            ("nvidia-cuda-mps-control failed to start\n", "nvidia-cuda-mps"),
+            ("RuntimeError: CUDA_ERROR_MPS_CONNECTION_FAILED\n", "CUDA_ERROR_MPS"),
+            ("RuntimeError: CUDA error: all CUDA-capable devices are busy or unavailable\n",
+             "all CUDA-capable devices are busy"),
+        )
+        for tail, expected_cause in cases:
+            self.assertEqual(watch.classify({"exit_code": 1}, tail), "infra", tail)
+            self.assertEqual(watch.mps_failure_cause(tail), expected_cause, tail)
+            self.assertFalse(watch.is_oom(tail), tail)
+
+        env_only = "WorkerSetupError: ABACUS_MPS_PIPE_PREFIX not set\n"
+        self.assertIsNone(watch.mps_failure_cause(env_only))
+        self.assertEqual(watch.classify({"exit_code": 1}, env_only), "code")
+
 
 class DecideTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -112,8 +129,12 @@ class LaunchAndArgumentTests(unittest.TestCase):
         line = watch.launch_script("run-1", {"ABACUS_6A_FREEZE": "/outputs/a b;rm -rf ~"}, 6.0)
         self.assertIn("nohup setsid python3 scripts/vast/serve_notebook.py", line)
         self.assertIn("--execute run-1 --max-hours 6.0", line)
+        self.assertNotIn("--mps", line)
         self.assertIn("ABACUS_6A_FREEZE='/outputs/a b;rm -rf ~'", line)
         self.assertTrue(line.rstrip().endswith("&"))
+
+        mps_line = watch.launch_script("run-1", {"ABACUS_6A_FREEZE": "/outputs/x"}, 6.0, mps=True)
+        self.assertIn("--execute run-1 --max-hours 6.0 --mps ", mps_line)
 
     def test_only_forwarded_settings_are_accepted(self) -> None:
         self.assertEqual(watch.parse_env(["ABACUS_6A_FULL=1"]), {"ABACUS_6A_FULL": "1"})
@@ -162,6 +183,8 @@ class LaunchAndArgumentTests(unittest.TestCase):
             self.assertEqual(captured["heartbeat_grace_minutes"], 20.0)
             self.assertIsNone(captured["heartbeat_file"])
             self.assertIsNone(captured["hc_target"])
+            self.assertFalse(captured["mps"])
+            self.assertTrue(captured["mps_fallback"])
             self.assertEqual(captured["sync_dir"], watch.REPO_ROOT / "vast-outputs" / "sync")
 
             captured.clear()
@@ -170,6 +193,7 @@ class LaunchAndArgumentTests(unittest.TestCase):
                 "--hc-target", "t2xy", "--heartbeat-file", "outputs/{run}/records/heartbeat.json",
                 "--heartbeat-grace-minutes", "15",
                 "--sync-dir", "/tmp/custom-sync",
+                "--mps", "--no-mps-fallback",
             ])
             self.assertEqual(rc, 0)
             self.assertEqual(captured["interval"], 60.0)
@@ -177,6 +201,8 @@ class LaunchAndArgumentTests(unittest.TestCase):
             self.assertEqual(captured["heartbeat_file"], "outputs/{run}/records/heartbeat.json")
             self.assertEqual(captured["heartbeat_grace_minutes"], 15.0)
             self.assertEqual(captured["sync_dir"], Path("/tmp/custom-sync"))
+            self.assertTrue(captured["mps"])
+            self.assertFalse(captured["mps_fallback"])
 
     def test_cli_box_and_cap_flags_and_env(self) -> None:
         captured: dict[str, Any] = {}
@@ -257,7 +283,7 @@ class LaunchAndArgumentTests(unittest.TestCase):
 
                 rc = watch.main(["--run", "run-1", "--max-hours", "24", "--max-total-usd", "500"])
                 self.assertEqual(rc, 0)
-                self.assertIsNone(captured["max_runtime_hours"])
+                self.assertNotIn("max_runtime_hours", captured)
 
     def test_cli_honours_abacus_vast_outputs_env_and_validates_workers(self) -> None:
         captured: dict[str, Any] = {}
@@ -546,6 +572,33 @@ class BoxTests(unittest.TestCase):
                 watch.parse_cap_value("bad", flag_name="--max-total-usd", no_price_ceiling=False)
             spy.assert_called_once()
 
+    def test_box_mps_check_invokes_serve_notebook_mps_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
+            seen: list[list[str]] = []
+            rc_and_out = [(0, "gpu0: ok\ngpu1: ok\n"), (1, "gpu1: missing nvidia-cuda-mps-server\n")]
+
+            def runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                seen.append(command)
+                if "ssh-url" in command:
+                    return subprocess.CompletedProcess(command, 0, "ssh://root@203.0.113.7:2222\n", "")
+                code, out = rc_and_out.pop(0)
+                return subprocess.CompletedProcess(command, code, out, "")
+
+            with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                box = watch.Box(runner)
+                ok1, detail1 = box.mps_check("run-1")
+                self.assertTrue(ok1)
+                self.assertIn("gpu0: ok", detail1)
+                self.assertIn(
+                    "python3 scripts/vast/serve_notebook.py mps-check --container abacus-run-run-1",
+                    seen[-1][-1],
+                )
+                ok2, detail2 = box.mps_check("run-1")
+                self.assertFalse(ok2)
+                self.assertIn("missing nvidia-cuda-mps-server", detail2)
+
 
 class BoxFailureTests(unittest.TestCase):
     """A hung or failing helper command must never raise out of Box: the watcher would die silently."""
@@ -570,6 +623,7 @@ class BoxFailureTests(unittest.TestCase):
                     self.assertFalse(box.fetch("run-1"))
                     self.assertFalse(box.restage())
                     self.assertFalse(box.sync("run-1", Path(tmp) / "sync").ok)
+                    self.assertFalse(box.mps_check("run-1")[0])
                     self.assertIsNone(box.credit_status())
                     box.stop_container("run-1")
 
@@ -613,6 +667,9 @@ class FakeBox:
         self.box: str | None = None
         self.config: Path | None = None
         self.launched: list[tuple[str, dict]] = []
+        self.launched_mps: list[bool] = []
+        self.mps_checks: list[str] = []
+        self.mps_check_result: tuple[bool, str] = (True, "all GPUs have nvidia-cuda-mps-server")
         self.calls: list[str] = []
         self.restage_provisional: list[bool] = []
         self.restage_ok = True
@@ -621,10 +678,15 @@ class FakeBox:
     def status(self) -> dict:
         return {"actual_status": self.actual, "spend_usd": self.spend, "hourly_usd": 2.0}
 
-    def launch(self, run: str, env: dict, max_hours: float) -> bool:
+    def launch(self, run: str, env: dict, max_hours: float, *, mps: bool = False) -> bool:
         self.launched.append((run, dict(env)))
+        self.launched_mps.append(mps)
         self.script = list(self.attempts.pop(0)) if self.attempts else []
         return True
+
+    def mps_check(self, run: str) -> tuple[bool, str]:
+        self.mps_checks.append(run)
+        return self.mps_check_result
 
     def probe(self, run: str, heartbeat_file: str | None = None):
         step = self.script.pop(0) if self.script else watch.Probe(OK, 1, "", False)
@@ -1090,6 +1152,85 @@ class WatcherTests(unittest.TestCase):
             self.assertIn("ALARM", self.alerts[-1])
             self.assertIn("final off-box sync failed", self.alerts[-1])
             self.assertTrue(any("ALARM" in m and "final off-box sync failed" in m for _, m in hc_calls), hc_calls)
+
+    def test_mps_flag_forwarded_and_mps_check_runs_once_after_5_min(self) -> None:
+        # interval=120s: polls at 2, 4, 6, 8 min -> mps-check runs once at 6 min (>= 5 min).
+        check_times: list[float] = []
+
+        class TimedMpsBox(FakeBox):
+            def mps_check(self, run: str) -> tuple[bool, str]:
+                check_times.append(self.clock_ref[0])
+                return super().mps_check(run)
+
+        box = TimedMpsBox([[running(1), running(2), running(3), running(4), done(OK)]])
+        watcher = self.make(box, interval=120.0, mps=True)
+        box.clock_ref = self.now
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(box.launched_mps, [True])
+        self.assertEqual(box.mps_checks, ["run-1"])
+        self.assertEqual(check_times, [360.0])
+        self.assertIn("mps-check OK", self.log())
+        self.assertFalse(any("ALARM" in m and "mps-check" in m for m in self.alerts))
+
+        # Failed mps-check raises an alarm without stopping or autofixing.
+        hc_calls: list[tuple[str, str]] = []
+        box_fail = FakeBox([[running(1), running(2), running(3), done(OK)]])
+        box_fail.mps_check_result = (False, "gpu3 missing nvidia-cuda-mps-server")
+        watcher_fail = self.make(
+            box_fail, interval=120.0, mps=True,
+            hc_target="t2xy", hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
+        )
+        self.assertEqual(watcher_fail.loop(), "success")
+        self.assertEqual(box_fail.mps_checks, ["run-1"])
+        self.assertEqual(self.fixes, [])
+        self.assertNotIn("stop run-1", box_fail.calls)
+        self.assertTrue(any("ALARM" in m and "mps-check" in m for m in self.alerts), self.alerts)
+        self.assertTrue(any("ALARM" in m and "mps-check" in m for _, m in hc_calls), hc_calls)
+
+        # With mps=False, mps-check is never called.
+        box_off = FakeBox([[running(1), running(2), running(3), done(OK)]])
+        self.assertEqual(self.make(box_off, interval=120.0, mps=False).loop(), "success")
+        self.assertEqual(box_off.launched_mps, [False])
+        self.assertEqual(box_off.mps_checks, [])
+
+    def test_mps_infra_failure_falls_back_once_without_mps_and_stays_off(self) -> None:
+        hc_calls: list[tuple[str, str]] = []
+        mps_err = [done({"exit_code": 1}, "RuntimeError: CUDA_ERROR_MPS_CONNECTION_FAILED\n")]
+        killed = [done({"exit_code": 137}, "Killed\n")]
+        box = FakeBox([mps_err, killed, [done(OK)]])
+        watcher = self.make(
+            box,
+            env={"ABACUS_6A_WORKERS": "4", "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-"},
+            mps=True,
+            hc_target="t2xy",
+            hc_sender=lambda t, m: hc_calls.append((t, m)) or True,
+        )
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(box.launched_mps, [True, False, False])
+        self.assertEqual(self.fixes, [])
+        self.assertNotIn("ABACUS_MPS_PIPE_PREFIX", box.launched[1][1])
+        expected_msg = "MPS disabled after CUDA_ERROR_MPS; relaunching without MPS"
+        self.assertTrue(any(expected_msg in m and "ALARM" in m for m in self.alerts), self.alerts)
+        self.assertTrue(any(expected_msg in m and "ALARM" in m for _, m in hc_calls), hc_calls)
+
+    def test_mps_fallback_allows_one_relaunch_even_at_infra_cap_but_not_twice(self) -> None:
+        mps_err = [done({"exit_code": 1}, "nvidia-cuda-mps-server died\n")]
+        box = FakeBox([mps_err, mps_err, [done(OK)]])
+        watcher = self.make(box, caps=watch.Caps(infra_retries=0, code_fixes=1), mps=True)
+        self.assertEqual(watcher.loop(), "halt")
+        self.assertEqual(box.launched_mps, [True, False])
+        self.assertTrue(
+            any("MPS disabled after nvidia-cuda-mps; relaunching without MPS" in m for m in self.alerts),
+            self.alerts,
+        )
+
+    def test_no_mps_fallback_keeps_mps_enabled_and_does_not_disable(self) -> None:
+        busy = [done({"exit_code": 1}, "RuntimeError: CUDA error: all CUDA-capable devices are busy\n")]
+        box = FakeBox([busy, [done(OK)]])
+        watcher = self.make(box, mps=True, mps_fallback=False)
+        self.assertEqual(watcher.loop(), "success")
+        self.assertEqual(box.launched_mps, [True, True])
+        self.assertFalse(any("MPS disabled" in m for m in self.alerts), self.alerts)
 
 
 class AlertTests(unittest.TestCase):
