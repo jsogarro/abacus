@@ -1355,6 +1355,80 @@ class EndToEndValidationResumeTests(unittest.TestCase):
                     )
                 self.assertFalse((root / f"records-{label}").exists())
 
+    def test_v21_refuses_existing_output_destinations_before_any_fit(self) -> None:
+        from abacus_core.tuning.freeze_build import selection_receipt_path
+
+        provider = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        registry = _tiny_registry()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+
+        for label in ("selection", "receipt", "freeze", "dangling_symlink"):
+            with self.subTest(destination=label):
+                case_root = root / label
+                case_root.mkdir(parents=True, exist_ok=True)
+                binding = _v21_tiny_binding(case_root, provider, registry)
+                sel_path = Path(str(binding["selection_path"]))
+                frz_path = Path(str(binding["freeze_path"]))
+                if label == "selection":
+                    sel_path.write_text("{}", encoding="utf-8")
+                elif label == "receipt":
+                    selection_receipt_path(sel_path).write_text("existing", encoding="utf-8")
+                elif label == "freeze":
+                    frz_path.write_text("{}", encoding="utf-8")
+                else:
+                    frz_path.symlink_to(case_root / "nonexistent-target.json")
+
+                fit_calls: list[object] = []
+
+                def fail_if_fitted(*args: object, **kwargs: object) -> object:
+                    fit_calls.append((args, kwargs))
+                    raise AssertionError("run_v21_validation started fitting despite existing destination")
+
+                with (
+                    mock.patch("abacus_core.tuning.v2_launch._run_v2_job", side_effect=fail_if_fitted),
+                    mock.patch("abacus_core.tuning.v2_launch._run_v2_job_with_losses", side_effect=fail_if_fitted),
+                    self.assertRaisesRegex(ContractViolation, "already exists"),
+                ):
+                    run_v21_validation(provider, registry, workers=1, device="cpu", **binding)
+                self.assertEqual(len(fit_calls), 0)
+
+    def test_v21_creates_missing_output_parent_directories_before_fitting(self) -> None:
+        from abacus_core.tuning.freeze_build import selection_receipt_path
+        from abacus_core.tuning.v2_launch import _run_v2_search as real_run_v2_search
+
+        provider = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        registry = _tiny_registry()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        binding = _v21_tiny_binding(root, provider, registry)
+        sel_path = root / "missing-sel-parent" / "nested" / "selection.json"
+        frz_path = root / "missing-frz-parent" / "nested" / "freeze.json"
+        binding["selection_path"] = sel_path
+        binding["freeze_path"] = frz_path
+        self.assertFalse(sel_path.parent.exists())
+        self.assertFalse(frz_path.parent.exists())
+
+        parents_before_fit: list[tuple[bool, bool]] = []
+
+        def check_parents_then_run(*args: object, **kwargs: object) -> object:
+            parents_before_fit.append((sel_path.parent.is_dir(), frz_path.parent.is_dir()))
+            return real_run_v2_search(*args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch("abacus_core.tuning.power_launch.V2_MAX_EPOCHS", 20),
+            mock.patch("abacus_core.tuning.power_launch.V2_EPOCH_CHECKPOINTS", (20,)),
+            mock.patch("abacus_core.tuning.power_launch._run_v2_search", side_effect=check_parents_then_run),
+        ):
+            run_v21_validation(provider, registry, workers=1, device="cpu", **binding)
+
+        self.assertEqual(parents_before_fit, [(True, True)])
+        self.assertTrue(sel_path.is_file())
+        self.assertTrue(selection_receipt_path(sel_path).is_file())
+        self.assertTrue(frz_path.is_file())
+
     def test_foreign_code_digest_bundle_or_device_refits_without_reuse(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

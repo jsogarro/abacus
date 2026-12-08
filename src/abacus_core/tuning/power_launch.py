@@ -261,6 +261,18 @@ def _v11_profile(candidate_id: str, head_id: str) -> tuple[str, int]:
     return body[len(prefix):], int(floor_text)
 
 
+def _prepare_output_paths(selection_path: str | Path, freeze_path: str | Path) -> tuple[Path, Path]:
+    """Refuse existing selection/receipt/freeze destinations and create their parent dirs."""
+    sel_path = Path(selection_path)
+    frz_path = Path(freeze_path)
+    for destination in (sel_path, selection_receipt_path(sel_path), frz_path):
+        if destination.exists() or destination.is_symlink():
+            raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
+    sel_path.parent.mkdir(parents=True, exist_ok=True)
+    frz_path.parent.mkdir(parents=True, exist_ok=True)
+    return sel_path, frz_path
+
+
 def _commit_recorded_selection(
     document: dict[str, object],
     *,
@@ -274,10 +286,7 @@ def _commit_recorded_selection(
     allow_unregistered_device: bool,
 ) -> FreezeRecord:
     """Seal the selection, write its receipt, then ``build_freeze`` and ``write_freeze``."""
-    path = Path(selection_path)
-    for destination in (path, selection_receipt_path(path), Path(freeze_path)):
-        if destination.exists() or destination.is_symlink():
-            raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
+    path, _freeze = _prepare_output_paths(selection_path, freeze_path)
     document[SELECTION_SEAL_FIELD] = selection_seal(document)
     payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
     path.write_bytes(payload)
@@ -832,6 +841,7 @@ def run_v21_validation(
                 if actual_months != registered_months:
                     raise ContractViolation(f"horizon {horizon} fold {fold.fold_id} is not a registered quarter")
             scoring_membership(folds, horizon)
+    _prepare_output_paths(selection_path, freeze_path)
     started = started_at_utc or _utc_now()
     n_folds = {horizon: len(provider.fold_ids(horizon)) for horizon in HORIZONS}
     n_pass2 = _pass2_new_fits(registry, n_folds)
