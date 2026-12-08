@@ -55,6 +55,7 @@ class RunSpec:
     lags: int | None = None
     weight_decay: float = WEIGHT_DECAY
     rgat_layers: int = RGAT_LAYERS
+    screen: str = "original"
 
     def __post_init__(self) -> None:
         if self.case not in CASES:
@@ -111,6 +112,8 @@ class RunSpec:
             raise ValueError(f"(short_lag_count, volatility_window) must be an approved head {sorted(APPROVED_HEADS)}")
         if type(self.df_floor) is not int or self.df_floor not in DF_FLOORS:
             raise ValueError(f"df_floor must be one of {DF_FLOORS}")
+        if self.screen not in ("original", "power"):
+            raise ValueError("screen must be 'original' or 'power'")
 
     @property
     def hyperparameters(self) -> dict[str, float | int | str]:
@@ -127,6 +130,8 @@ class RunSpec:
             payload["lags"] = lags
             payload["weight_decay"] = self.weight_decay
             payload["rgat_layers"] = self.rgat_layers
+        if self.screen != "original":
+            payload["screen"] = self.screen
         return payload
 
 
@@ -149,6 +154,7 @@ def enumerate_runs(
     lags: int | None = None,
     weight_decay: float = WEIGHT_DECAY,
     rgat_layers: int = RGAT_LAYERS,
+    screen: str = "original",
 ) -> tuple[RunSpec, ...]:
     """Every (case, arm, horizon, fold, seed), sorted; cpi_only always carries λ = 0."""
     folds = tuple(fold_ids)
@@ -156,7 +162,8 @@ def enumerate_runs(
         RunSpec(horizon=h, fold_id=f, case=c, arm=a, seed=s, lam=0.0 if c == "cpi_only" else lam,
                 lr=lr, hidden=hidden, dropout=dropout, epochs=epochs, short_lag_count=short_lag_count,
                 volatility_window=volatility_window, df_floor=df_floor,
-                network=network, lags=lags, weight_decay=weight_decay, rgat_layers=rgat_layers)
+                network=network, lags=lags, weight_decay=weight_decay, rgat_layers=rgat_layers,
+                screen=screen)
         for h in horizons for f in folds for c in cases for a in arms for s in seeds
     )
     if len(set(runs)) != len(runs):

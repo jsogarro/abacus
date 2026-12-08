@@ -454,6 +454,49 @@ class LauncherTests(unittest.TestCase):
             local.assert_not_called()
         self.assertFalse(active)
 
+    def test_fit_progress_prints_the_first_stride_and_last_fit(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from abacus_core.tuning.v2_launch import _report_fit_progress
+
+        buffer = StringIO()
+        with redirect_stdout(buffer):
+            for done in range(1, 1001):
+                _report_fit_progress("Pass 2 h=12 forecast_all", done, 1000)
+        self.assertEqual(
+            buffer.getvalue().splitlines(),
+            [
+                "Pass 2 h=12 forecast_all: 1/1000 fits",
+                "Pass 2 h=12 forecast_all: 500/1000 fits",
+                "Pass 2 h=12 forecast_all: 1000/1000 fits",
+            ],
+        )
+
+    def test_dispatch_prints_the_cell_and_fit_count(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from abacus_core.tuning.v2_launch import _dispatch
+
+        buffer = StringIO()
+        with patch("abacus_core.tuning.v2_launch._run_v2_job", side_effect=lambda job: job), \
+                redirect_stdout(buffer):
+            finished = _dispatch(
+                [("fit", None, "cpu"), ("fit", None, "cpu")],
+                workers=1,
+                progress="Pass 2 h=1 cpi_only",
+            )
+        self.assertEqual(len(finished), 2)
+        self.assertEqual(
+            buffer.getvalue().splitlines(),
+            [
+                "Pass 2 h=1 cpi_only: starting 2 fits",
+                "Pass 2 h=1 cpi_only: 1/2 fits",
+                "Pass 2 h=1 cpi_only: 2/2 fits",
+            ],
+        )
+
     def test_notebook_v2_cell_calls_validation_only_when_enabled(self) -> None:
         import os
 
@@ -1114,6 +1157,32 @@ class V2FreezeRoundTripTests(unittest.TestCase):
                 ])
         self.assertEqual(exit_code, 1)
         self.assertIn("the input bundle is unusable", buffer.getvalue())
+
+    def test_power_screen_commands_name_their_launchers_and_fit_nothing(self) -> None:
+        from abacus_core.tuning import cli
+
+        missing = str(Path(tempfile.gettempdir()) / "no-such-power-bundle")
+        buffer = io.StringIO()
+        with patch("abacus_core.tuning.power_launch.run_v21_validation", side_effect=AssertionError("fitted")):
+            with redirect_stdout(buffer):
+                exit_code = cli.main([
+                    "run-v2-validation", "--screen", "power",
+                    "--inputs", missing, "--v1-freeze", "v1.json", "--expect", "expect.json",
+                    "--mase-reference", "mase.json", "--selection", "selection.json",
+                    "--freeze-out", "freeze.json", "--freeze-id", "v2.1",
+                    "--device", "cuda", "--seconds-per-fit", "1",
+                ])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("the input bundle is unusable", buffer.getvalue())
+        buffer = io.StringIO()
+        with patch("abacus_core.tuning.power_launch.run_v11_validation", side_effect=AssertionError("fitted")):
+            with redirect_stdout(buffer):
+                exit_code = cli.main([
+                    "run-validation", "--screen", "power", "--inputs", missing,
+                    "--device", "cuda", "--output", "selection.json",
+                ])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("--screen power needs", buffer.getvalue())
 
     def test_missing_pass1_block_is_refused(self) -> None:
         selection = self._selection()

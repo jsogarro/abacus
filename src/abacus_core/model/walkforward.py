@@ -24,6 +24,7 @@ import multiprocessing
 import os
 import pickle
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -34,7 +35,9 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from dataclasses import dataclass, replace
-from typing import NamedTuple, TypeVar, cast
+from multiprocessing.queues import SimpleQueue
+from pathlib import Path
+from typing import Final, NamedTuple, TypeVar, cast
 
 import numpy as np
 import pandas as pd
@@ -579,12 +582,12 @@ def _outcome(call: Callable[[], object]) -> bytes:
     """
     try:
         return pickle.dumps((True, call()))
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001  # slop-ok: swallowed-exception transports any worker exception back to parent via pickle
         text = traceback.format_exc()
         try:
-            same = pickle.loads(pickle.dumps(error))
+            same = pickle.loads(pickle.dumps(error))  # noqa: S301  # round-trips exception just pickled in this process
             carried = same if type(same) is type(error) and str(same) == str(error) else None
-        except Exception:
+        except Exception:  # noqa: BLE001  # slop-ok: swallowed-exception fallback to WorkerError text when custom exception reducer fails
             carried = None
         return pickle.dumps((False, carried, f"{type(error).__qualname__}: {error}", text))
 
@@ -728,21 +731,224 @@ def _spawn_reruns_main() -> bool:
     return getattr(main, "__file__", None) is not None
 
 
+_WORKER_GPUS_ENV: Final = "ABACUS_WORKER_GPUS"
+_MPS_PIPE_PREFIX_ENV: Final = "ABACUS_MPS_PIPE_PREFIX"
+_NO_SHARED: Final = object()
 _init_error: str | None = None
+_worker_shared: object = _NO_SHARED
+_worker_gpu_id: str | None = None
+_worker_gpu_uuid: str | None = None
 
 
-def _start_spawned_worker(settings: _WorkerSettings, parent_pid: int) -> None:
-    """Pool initializer: die with the parent, then adopt its settings.
+def _worker_gpu_ids() -> tuple[str, ...] | None:
+    raw = os.environ.get(_WORKER_GPUS_ENV)
+    if raw is None or not raw.strip():
+        return None
+    ids: list[str] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not (token.isascii() and token.isdigit()):
+            raise ValueError(f"{_WORKER_GPUS_ENV} entry {part!r} must be a non-negative integer GPU id")
+        ids.append(token)
+    return tuple(ids)
+
+
+def _check_worker_gpus_against_visible(gpu_ids: tuple[str, ...] | None) -> None:
+    if gpu_ids is None:
+        return
+    raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw_visible is None:
+        return
+    visible = {part.strip() for part in raw_visible.split(",") if part.strip()}
+    outside = tuple(gpu_id for gpu_id in gpu_ids if gpu_id not in visible)
+    if outside:
+        raw_worker_gpus = os.environ.get(_WORKER_GPUS_ENV, "")
+        raise ValueError(
+            f"{_WORKER_GPUS_ENV}={raw_worker_gpus!r} includes GPU id(s) {outside} "
+            f"outside inherited CUDA_VISIBLE_DEVICES={raw_visible!r}"
+        )
+
+
+def _mps_pipe_prefix(*, has_worker_gpus: bool) -> str | None:
+    raw = os.environ.get(_MPS_PIPE_PREFIX_ENV)
+    if raw is None or not raw.strip():
+        return None
+    if not has_worker_gpus:
+        raise ValueError(f"{_MPS_PIPE_PREFIX_ENV} requires {_WORKER_GPUS_ENV} to be set")
+    return raw.strip()
+
+
+def _pipe_dir_matches_gpu(pipe_dir: str, gpu_id: str) -> bool:
+    match = re.search(r"([0-9]+)$", pipe_dir.rstrip("/"))
+    return match is not None and match.group(1) == gpu_id
+
+
+def _pin_worker_gpu(gpu_id: str, mps_pipe_prefix: str | None) -> None:
+    """Bind this worker to one GPU (and optional per-GPU MPS pipe) before CUDA initialises."""
+    if torch.cuda.is_initialized():  # type: ignore[no-untyped-call]
+        raise RuntimeError("CUDA was already initialised before worker GPU pinning")
+    raw_existing = os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+    existing_pipe = raw_existing.strip() if raw_existing and raw_existing.strip() else None
+    if mps_pipe_prefix is not None:
+        expected_pipe = f"{mps_pipe_prefix}{gpu_id}"
+        if existing_pipe is not None and existing_pipe.rstrip("/") != expected_pipe.rstrip("/"):
+            raise RuntimeError(
+                f"CUDA_MPS_PIPE_DIRECTORY={existing_pipe!r} does not match GPU id {gpu_id!r} "
+                f"(expected {expected_pipe!r})"
+            )
+        if not _pipe_dir_matches_gpu(expected_pipe, gpu_id):
+            raise RuntimeError(
+                f"MPS pipe directory {expected_pipe!r} does not match GPU id {gpu_id!r}"
+            )
+        os.environ["CUDA_MPS_PIPE_DIRECTORY"] = expected_pipe
+    elif existing_pipe is not None and not _pipe_dir_matches_gpu(existing_pipe, gpu_id):
+        raise RuntimeError(
+            f"CUDA_MPS_PIPE_DIRECTORY={existing_pipe!r} does not match GPU id {gpu_id!r}"
+        )
+    use_mps = mps_pipe_prefix is not None or existing_pipe is not None
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    # Per-GPU MPS daemons launch with CUDA_VISIBLE_DEVICES=i and remap their GPU to client ordinal 0.
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0" if use_mps else gpu_id
+
+
+def _spawned_shared() -> object:
+    """Return the one-time shared object handed to this spawned worker."""
+    if _worker_shared is _NO_SHARED:
+        raise RuntimeError("no shared object was handed to this spawned worker")
+    return _worker_shared
+
+
+def _query_gpu_uuid_nvidia_smi(gpu_ref: str) -> str | None:
+    try:
+        done = subprocess.run(
+            ["nvidia-smi", "-i", gpu_ref, "--query-gpu=uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in done.stdout.splitlines():
+        token = line.strip().removeprefix("GPU-")
+        if token:
+            return token
+    return None
+
+
+def _normalize_gpu_uuid(raw: str) -> str:
+    text = raw.strip()
+    if text[:4].upper() == "GPU-":
+        text = text[4:]
+    return text.lower()
+
+
+def _resolve_worker_gpu_uuid(gpu_ref: str, *, mps_active: bool) -> str | None:
+    """Read the actual GPU UUID from torch; under MPS cross-check against ``nvidia-smi -i <gpu_ref>``."""
+    actual: str | None = None
+    if torch.cuda.is_available():
+        try:
+            raw_uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
+            if raw_uuid is not None:
+                text = str(raw_uuid).strip()
+                if text:
+                    actual = text
+        except (RuntimeError, AssertionError, AttributeError):
+            actual = None
+    if actual is None:
+        fallback = _query_gpu_uuid_nvidia_smi(gpu_ref)
+        return f"GPU-{_normalize_gpu_uuid(fallback)}" if fallback is not None else None
+    actual_norm = _normalize_gpu_uuid(actual)
+    if mps_active:
+        expected = _query_gpu_uuid_nvidia_smi(gpu_ref)
+        if expected is not None:
+            expected_norm = _normalize_gpu_uuid(expected)
+            if actual_norm != expected_norm:
+                raise WorkerSetupError(
+                    f"worker on GPU {gpu_ref} reports UUID {actual_norm}, expected {expected_norm}"
+                )
+            return f"GPU-{expected_norm}"
+    return f"GPU-{actual_norm}"
+
+
+def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
+    """Return ``(gpu_index, gpu_uuid)`` for this worker after pinning, or ``(None, None)`` on CPU."""
+    global _worker_gpu_uuid  # noqa: PLW0603  # per-process worker GPU UUID cache set once per worker
+    if device != "cuda":
+        return None, None
+    gpu_index: int | None
+    gpu_ref: str
+    if _worker_gpu_id is not None:
+        gpu_index = int(_worker_gpu_id)
+        gpu_ref = _worker_gpu_id
+    else:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if not visible:
+            gpu_index = 0
+            gpu_ref = "0"
+        else:
+            first = visible.split(",")[0].strip()
+            gpu_index = int(first) if (first.isascii() and first.isdigit()) else None
+            gpu_ref = first or "0"
+    if _worker_gpu_id is not None and _worker_gpu_uuid is not None:
+        return gpu_index, _worker_gpu_uuid
+    mps_active = bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip())
+    uuid_str = _resolve_worker_gpu_uuid(gpu_ref, mps_active=mps_active)
+    if _worker_gpu_id is not None and uuid_str is not None:
+        _worker_gpu_uuid = uuid_str
+    return gpu_index, uuid_str
+
+
+def _worker_mps_metadata() -> tuple[str | None, bool]:
+    """Return ``(mps_pipe, mps_pipe_live)`` observed inside this worker at fit time."""
+    raw_pipe = os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+    if raw_pipe is None or not raw_pipe.strip():
+        return None, False
+    pipe_dir = raw_pipe.strip()
+    control = Path(pipe_dir) / "control"
+    try:
+        live = control.exists() and not control.is_dir()
+    except OSError:
+        live = False
+    return pipe_dir, live
+
+
+def _start_spawned_worker(
+    settings: _WorkerSettings,
+    parent_pid: int,
+    gpu_queue: SimpleQueue[str] | None = None,
+    mps_pipe_prefix: str | None = None,
+    shared_payload: bytes | None = None,
+) -> None:
+    """Pool initializer: die with the parent, pin GPU if requested, adopt settings, load shared state.
 
     A refusal is kept and raised from the first task as ``WorkerSetupError``, because an initializer that raises
     reaches the parent only as an anonymous ``BrokenProcessPool``. The watcher is a thread, so a worker stuck
     inside a call that holds the GIL for good outlives its parent; the group timeout stops those.
     """
-    global _init_error
+    global _init_error, _worker_shared, _worker_gpu_id, _worker_gpu_uuid  # noqa: PLW0603  # per-process worker globals initialized once by pool initializer
+    _init_error = None
+    _worker_shared = _NO_SHARED
+    _worker_gpu_id = None
+    _worker_gpu_uuid = None
     threading.Thread(target=_exit_with_parent, args=(parent_pid,), daemon=True).start()
     try:
+        gpu_id = gpu_queue.get() if gpu_queue is not None else None
+        if gpu_id is not None:
+            _pin_worker_gpu(gpu_id, mps_pipe_prefix)
+            _worker_gpu_id = gpu_id
         _init_spawned_worker(settings)
-    except Exception as error:
+        if gpu_id is not None and torch.cuda.is_available():
+            mps_active = mps_pipe_prefix is not None or bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip())
+            uuid = _resolve_worker_gpu_uuid(gpu_id, mps_active=mps_active)
+            _worker_gpu_uuid = uuid
+            if uuid is not None:
+                print(f"worker {os.getpid()} gpu {gpu_id} uuid {uuid}", file=sys.stderr, flush=True)  # noqa: T201  # one-line worker GPU UUID notice to stderr
+        if shared_payload is not None:
+            _worker_shared = pickle.loads(shared_payload)  # noqa: S301  # shared payload pickled by parent in-process for its own spawned workers
+    except Exception as error:  # noqa: BLE001  # slop-ok: swallowed-exception captures any initializer failure so first task raises WorkerSetupError
         _init_error = str(error)
 
 
@@ -755,55 +961,268 @@ def _call_spawned(fn: Callable[[object], object], payload: bytes) -> bytes:
     return _outcome(run)
 
 
+_CUDA_PROBE_TIMEOUT_SECONDS: Final[float] = 60.0
+# NVML / CUDA-unavailable / MPS / BrokenProcessPool family (reference: scripts/vast/watch_run.py INFRA_PATTERNS).
+_POOL_INFRA_PATTERNS: Final[tuple[str, ...]] = (
+    "Can't initialize NVML",
+    "CUDA driver initialization failed",
+    "no CUDA-capable device",
+    "CUDA unavailable",
+    "CUDA is not available",
+    "torch.cuda.is_available() is False",
+    "BrokenProcessPool",
+    "cudaErrorDevicesUnavailable",
+    "nvidia-cuda-mps",
+)
+# Exclude identifier-prefixed names like PYTORCH_NVML_BASED_CUDA_CHECK in WorkerSetupError.
+_NVML_TOKEN_RE: Final = re.compile(r"(?<![A-Za-z0-9_])NVML")
+
+
+def _error_message(error: BaseException) -> str:
+    text = str(error)
+    if isinstance(error, WorkerError):
+        return text.split("\nTraceback (most recent call last):", 1)[0]
+    return f"{type(error).__qualname__}: {text}" if text else type(error).__qualname__
+
+
+def _error_summary(error: BaseException) -> str:
+    message = _error_message(error)
+    return message.splitlines()[0] if message else type(error).__qualname__
+
+
+def _is_pool_infra_error(error: BaseException) -> bool:
+    if isinstance(error, BrokenProcessPool):
+        return True
+    message = _error_message(error)
+    return any(pattern in message for pattern in _POOL_INFRA_PATTERNS) or _NVML_TOKEN_RE.search(message) is not None
+
+
+_last_probe_failed_gpu: str | None = None
+
+
+def _execute_cuda_probe(gpu_id: str | None, mps_pipe_prefix: str | None) -> None:
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    if gpu_id is not None:
+        _pin_worker_gpu(gpu_id, mps_pipe_prefix)
+    result = _cuda_probe(0)
+    if result != 2.0:
+        raise RuntimeError(f"CUDA probe returned {result!r}, expected 2.0")
+
+
+def _run_cuda_probe_child(gpu_id: str | None, mps_pipe_prefix: str | None) -> None:
+    target = f"GPU {gpu_id}" if gpu_id is not None else "GPU default"
+    try:
+        _execute_cuda_probe(gpu_id, mps_pipe_prefix)
+    except Exception as error:  # noqa: BLE001  # slop-ok: swallowed-exception probe child must log and exit 1 on any failure
+        print(  # noqa: T201  # pinned one-line probe failure diagnostic to stderr
+            f"CUDA probe failed on {target}: {_error_summary(error)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        # Avoid C exit() / C++ CUDA and MPS atexit teardown, which can hang on a wedged driver or MPS pipe.
+        os._exit(1)
+    os._exit(0)
+
+
+def _probe_one_cuda_gpu(
+    gpu_id: str | None,
+    mps_pipe_prefix: str | None,
+    *,
+    timeout: float = _CUDA_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    context = multiprocessing.get_context("spawn")
+    proc = context.Process(target=_run_cuda_probe_child, args=(gpu_id, mps_pipe_prefix))
+    proc.start()
+    proc.join(timeout=timeout)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=10.0)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5.0)
+        return False
+    return proc.exitcode == 0
+
+
+def _probe_cuda_spawned(
+    gpu_ids: tuple[str, ...] | None = None,
+    mps_pipe_prefix: str | None = None,
+    *,
+    timeout: float = _CUDA_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Run one CUDA kernel per target GPU in fresh spawned processes so the parent never initialises CUDA."""
+    global _last_probe_failed_gpu  # noqa: PLW0603  # records last failed GPU id for caller error reporting
+    _last_probe_failed_gpu = None
+    targets: tuple[str | None, ...] = tuple(dict.fromkeys(gpu_ids)) if gpu_ids else (None,)
+    for gpu_id in targets:
+        if not _probe_one_cuda_gpu(gpu_id, mps_pipe_prefix, timeout=timeout):
+            _last_probe_failed_gpu = gpu_id if gpu_id is not None else "default"
+            return False
+    return True
+
+
 def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
                  group_timeout: float | None = GROUP_TIMEOUT_SECONDS,
-                 describe: Callable[[_T], str] | None = None) -> Generator[_R, None, None]:
+                 describe: Callable[[_T], str] | None = None,
+                 shared: object = _NO_SHARED) -> Generator[_R, None, None]:
     """``fn(item)`` for every item, in order, in ``workers`` spawned processes; ``fn`` must be top-level.
 
     Items are pickled as plain bytes in the parent and results as plain bytes in the worker, never
-    through the pool's shared memory (D-076). At most ``2 * workers`` items are in flight, so a lazy
-    ``items`` is built only as fast as the workers take it. Each worker starts with the caller's torch
-    settings (``_init_spawned_worker``) and exits if the parent dies. Waiting longer than ``group_timeout``
-    seconds for the next result raises ``RuntimeError``, as does a dead pool; both name the item
-    ``describe`` gives for the one being waited on. An error, or closing this iterator, cancels the queued
-    items and terminates the workers, so none outlives the call.
+    through the pool's shared memory (D-076). When ``shared`` is supplied, it is pickled once into
+    the initializer args and exposed via ``_spawned_shared()`` in each worker. When ``ABACUS_WORKER_GPUS``
+    is set, workers receive GPU ids round-robin and bind ``CUDA_VISIBLE_DEVICES`` (and
+    ``CUDA_MPS_PIPE_DIRECTORY`` under ``ABACUS_MPS_PIPE_PREFIX``) before CUDA initialises. At most
+    ``2 * workers`` items are in flight, so a lazy ``items`` is built only as fast as the workers take
+    it. Each worker starts with the caller's torch settings (``_init_spawned_worker``) and exits if the
+    parent dies. On ``BrokenProcessPool`` or a CUDA/NVML-unavailable worker error, a fresh spawned
+    process probes CUDA; if it succeeds, the pool is rebuilt at most once with the same initializer
+    args and only unyielded items are resubmitted in order. Waiting longer than ``group_timeout``
+    seconds for the next result raises ``RuntimeError``, as does an unrecoverable dead pool; both name
+    the item ``describe`` gives for the one being waited on. An error, or closing this iterator,
+    cancels the queued items and terminates the workers, so none outlives the call.
     """
     if _spawn_reruns_main():
         raise RuntimeError("spawned workers would re-run __main__ (a script run as `python file.py`); "
                            "run it from a notebook kernel, `python -c` or `python -m pkg` instead")
+    gpu_ids = _worker_gpu_ids()
+    _check_worker_gpus_against_visible(gpu_ids)
+    mps_pipe_prefix = _mps_pipe_prefix(has_worker_gpus=gpu_ids is not None)
     context = multiprocessing.get_context("spawn")
-    pending: deque[tuple[Future[bytes], _T]] = deque()
-    pool = ProcessPoolExecutor(workers, mp_context=context, initializer=_start_spawned_worker,
-                               initargs=(_worker_settings(), os.getpid()))
+    settings = _worker_settings()
+    parent_pid = os.getpid()
+    shared_payload = None if shared is _NO_SHARED else pickle.dumps(shared)
+    pending: deque[tuple[Future[bytes], _T, bytes]] = deque()
+    gpu_queue: SimpleQueue[str] | None = None
+    pool: ProcessPoolExecutor | None = None
+    rebuilt = False
+
+    def open_pool() -> tuple[ProcessPoolExecutor, SimpleQueue[str] | None]:
+        queue_for_pool: SimpleQueue[str] | None = None
+        if gpu_ids is not None:
+            queue_for_pool = context.SimpleQueue()
+            for index in range(workers):
+                queue_for_pool.put(gpu_ids[index % len(gpu_ids)])
+        try:
+            executor = ProcessPoolExecutor(
+                workers,
+                mp_context=context,
+                initializer=_start_spawned_worker,
+                initargs=(settings, parent_pid, queue_for_pool, mps_pipe_prefix, shared_payload),
+            )
+        except Exception:
+            if queue_for_pool is not None:
+                queue_for_pool.close()
+            raise
+        return executor, queue_for_pool
+
+    def close_pool(*, abort: bool) -> None:
+        nonlocal pool, gpu_queue
+        if pool is not None:
+            _stop_pool(pool, abort=abort)
+            pool = None
+        if gpu_queue is not None:
+            gpu_queue.close()
+            gpu_queue = None
+
+    def try_rebuild(
+        label: str,
+        error: BaseException,
+        extra: tuple[_T, bytes] | None = None,
+        *,
+        phase: str = "waiting for",
+    ) -> tuple[bool, str | None]:
+        nonlocal pool, gpu_queue, rebuilt
+        global _last_probe_failed_gpu  # noqa: PLW0603  # resets last failed GPU id before rebuild probe
+        if rebuilt:
+            return False, None
+        close_pool(abort=True)
+        _last_probe_failed_gpu = None
+        if not _probe_cuda_spawned(gpu_ids, mps_pipe_prefix):
+            failed_gpu = _last_probe_failed_gpu if _last_probe_failed_gpu is not None else (
+                gpu_ids[0] if gpu_ids else "default"
+            )
+            return False, failed_gpu
+        rebuilt = True
+        print(  # noqa: T201  # one-line pool rebuild notice to stderr
+            f"rebuilding spawn pool once while {phase} {label}: {_error_summary(error)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        pool, gpu_queue = open_pool()
+        unfinished = [(it, raw) for _, it, raw in pending]
+        if extra is not None:
+            unfinished.append(extra)
+        pending.clear()
+        for it, raw in unfinished:
+            try:
+                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), raw)
+            except BrokenProcessPool as submit_error:
+                raise RuntimeError(
+                    f"a worker died while rebuilding the pool for {label} (killed, or out of memory?)"
+                ) from submit_error
+            pending.append((future, it, raw))
+        return True, None
 
     def head() -> _R:
-        future, item = pending.popleft()
-        label = describe(item) if describe is not None else "the next item"
-        try:
-            payload = future.result(timeout=group_timeout)
-        except TimeoutError as error:
-            raise RuntimeError(f"{label} did not finish within {group_timeout:g} s; the workers were stopped") from error
-        except BrokenProcessPool as error:
-            raise RuntimeError(f"a worker died while the parent waited for {label} (killed, or out of memory?)") from error
-        return cast(_R, _unwrap(payload))
+        while True:
+            future, item, _ = pending[0]
+            label = describe(item) if describe is not None else "the next item"
+            try:
+                payload = future.result(timeout=group_timeout)
+                result = cast(_R, _unwrap(payload))
+            except TimeoutError as error:
+                raise RuntimeError(f"{label} did not finish within {group_timeout:g} s; the workers were stopped") from error
+            except BrokenProcessPool as error:
+                did_rebuild, failed_gpu = try_rebuild(label, error)
+                if not did_rebuild:
+                    suffix = f"; probe failed on GPU {failed_gpu}" if failed_gpu is not None else ""
+                    raise RuntimeError(
+                        f"a worker died while the parent waited for {label} (killed, or out of memory?){suffix}"
+                    ) from error
+                continue
+            except Exception as error:
+                if not _is_pool_infra_error(error):
+                    raise
+                did_rebuild, failed_gpu = try_rebuild(label, error)
+                if not did_rebuild:
+                    if failed_gpu is not None:
+                        detail = _error_summary(error) if isinstance(error, WorkerError) else str(error)
+                        raise RuntimeError(f"{detail} (probe failed on GPU {failed_gpu})") from error
+                    raise
+                continue
+            pending.popleft()
+            return result
 
     finished = False
     try:
+        pool, gpu_queue = open_pool()
         for item in items:
+            raw = pickle.dumps(item)
+            if pool is None:
+                raise RuntimeError("spawned pool was not opened")
             try:
-                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item))
+                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), raw)
             except BrokenProcessPool as error:   # a worker died while the parent was building this item
                 oldest = describe(pending[0][1]) if pending and describe is not None else "the items in flight"
-                raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
-                                   f"the oldest group in flight is {oldest}") from error
-            pending.append((future, item))
+                label = (
+                    describe(pending[0][1])
+                    if pending and describe is not None
+                    else (describe(item) if describe is not None else "the next item")
+                )
+                did_rebuild, failed_gpu = try_rebuild(label, error, extra=(item, raw), phase="submitting")
+                if not did_rebuild:
+                    suffix = f"; probe failed on GPU {failed_gpu}" if failed_gpu is not None else ""
+                    raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
+                                       f"the oldest group in flight is {oldest}{suffix}") from error
+            else:
+                pending.append((future, item, raw))
             if len(pending) == 2 * workers:
                 yield head()
         while pending:
             yield head()
         finished = True
     finally:
-        _stop_pool(pool, abort=not finished)
+        close_pool(abort=not finished)
 
 
 def _run_key(spec: RunSpec) -> RunKey:
@@ -859,10 +1278,19 @@ def run_matrix(
     check_device(device)
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    if len({spec.screen for spec in specs}) > 1:
+        raise ValueError("run_matrix refuses a mix of screens")
     if len({spec.network for spec in specs}) > 1:
         raise ValueError("run_matrix refuses a mix of networks")
     groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]
-    spawn = workers > 1 and (_start_method == "spawn" or device == "cuda")
+    pinning_requested = bool(
+        os.environ.get(_WORKER_GPUS_ENV, "").strip()
+        or os.environ.get(_MPS_PIPE_PREFIX_ENV, "").strip()
+    )
+    spawn = (
+        (workers > 1 and (_start_method == "spawn" or device == "cuda"))
+        or (device == "cuda" and pinning_requested)
+    )
 
     def fit_group(group: list[RunSpec]) -> list[FitResult]:
         inputs = inputs_for(_run_key(group[0]))

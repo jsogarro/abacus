@@ -1,20 +1,21 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import json
-from pathlib import Path
+import os
+import stat
 import subprocess
 import sys
-import stat
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 from _vast_helpers import load_script
-
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "scripts/vast/manage.py"
@@ -119,6 +120,7 @@ class FakeVastCli:
         start_detail_statuses: list[str | None] | None = None,
         ssh_keys: list[dict[str, object]] | None = None,
         stop_verification_fails: bool = False,
+        credit: float | None = 1000.0,
     ) -> None:
         self.inventories = list(inventories or [[]])
         self.last_inventory: list[dict[str, object]] = []
@@ -133,9 +135,11 @@ class FakeVastCli:
             {"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}
         ]
         self.stop_verification_fails = stop_verification_fails
+        self.credit = credit
         self.stop_was_called = False
         self.stopped_instances: set[int] = set()
         self.started_instances: set[int] = set()
+        self.created_labels: dict[int, str] = {}
         self.calls: list[list[str]] = []
 
     def __call__(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -152,6 +156,9 @@ class FakeVastCli:
             return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
         if args == ["show", "ssh-keys", "--raw"]:
             return subprocess.CompletedProcess(command, 0, json.dumps(self.ssh_keys), "")
+        if args == ["show", "user", "--raw"]:
+            payload: dict[str, object] = {} if self.credit is None else {"credit": self.credit}
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         if args == ["show", "instances", "--raw"]:
             if self.inventories:
                 self.last_inventory = self.inventories.pop(0)
@@ -162,7 +169,10 @@ class FakeVastCli:
             instance_id = int(args[2])
             instance = next(
                 (dict(item) for item in self.last_inventory if item.get("id") == instance_id),
-                valid_instance(instance_id),
+                valid_instance(
+                    instance_id,
+                    **({"label": self.created_labels[instance_id]} if instance_id in self.created_labels else {}),
+                ),
             )
             statuses = self.detail_statuses.get(instance_id, [])
             if statuses:
@@ -181,6 +191,10 @@ class FakeVastCli:
             if self.create_failures:
                 self.create_failures -= 1
                 raise subprocess.TimeoutExpired(command, vast_manage.COMMAND_TIMEOUT_SECONDS)
+            if "--label" in args:
+                new_id = self.create_output.get("new_contract")
+                if isinstance(new_id, int):
+                    self.created_labels[new_id] = args[args.index("--label") + 1]
             return subprocess.CompletedProcess(command, 0, json.dumps(self.create_output), "")
         if args[:2] == ["stop", "instance"]:
             self.stop_was_called = True
@@ -575,6 +589,28 @@ class LifecycleTests(unittest.TestCase):
         original_lock_path = vast_manage.DEFAULT_LOCK_PATH
         vast_manage.DEFAULT_LOCK_PATH = Path(self.temporary_directory.name) / "private" / "vast-account.lock"
         self.addCleanup(setattr, vast_manage, "DEFAULT_LOCK_PATH", original_lock_path)
+        outputs_dir = Path(self.temporary_directory.name) / "vast-outputs" / "verified-run"
+        outputs_dir.mkdir(parents=True)
+        timing_bytes = b'{"exit_code": 0}\n'
+        (outputs_dir / "timing.json").write_bytes(timing_bytes)
+        (outputs_dir / "VERIFIED").write_text(
+            f"# instance_id=771122\n# run=verified-run\n{hashlib.sha256(timing_bytes).hexdigest()}  ./timing.json\n",
+            encoding="utf-8",
+        )
+        self.verified_output_dir = outputs_dir
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "VASTAI_BIN": str(Path(self.temporary_directory.name) / "nonexistent-vastai"),
+                "ABACUS_VAST_OUTPUTS": str(outputs_dir.parent),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        self.assertTrue(vast_manage.DEFAULT_STATE.is_relative_to(Path(self.temporary_directory.name)))
+        self.assertTrue(vast_manage.DEFAULT_LOCK_PATH.is_relative_to(Path(self.temporary_directory.name)))
+        self.assertTrue(Path(os.environ["VASTAI_BIN"]).is_relative_to(Path(self.temporary_directory.name)))
         self.config = vast_manage.validate_config(valid_config())
 
     def create(self, config: dict[str, object], offer_id: int, **kwargs: object) -> dict[str, object]:
@@ -902,6 +938,7 @@ class LifecycleTests(unittest.TestCase):
             self.config,
             771122,
             acknowledge_data_loss=True,
+            output_dir=self.verified_output_dir,
             state_file=self.state_file,
             runner=cli,
         )
@@ -1173,6 +1210,7 @@ class LifecycleTests(unittest.TestCase):
 
         result = vast_manage.run_destroy(
             self.config, 771122, acknowledge_data_loss=True,
+            output_dir=self.verified_output_dir,
             state_file=self.state_file, runner=cli,
         )
         self.assertTrue(result["destroyed"])
@@ -1189,6 +1227,7 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(vast_manage.PlanError, "state remains blocked"):
             vast_manage.run_destroy(
                 self.config, 771122, acknowledge_data_loss=True,
+                output_dir=self.verified_output_dir,
                 state_file=self.state_file, runner=cli,
             )
         state = json.loads(self.state_file.read_text(encoding="utf-8"))
@@ -1221,11 +1260,13 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(vast_manage.PlanError, "destroy result is uncertain"):
             vast_manage.run_destroy(
                 self.config, 771122, acknowledge_data_loss=True,
+                output_dir=self.verified_output_dir,
                 state_file=self.state_file, runner=cli,
             )
         with self.assertRaisesRegex(vast_manage.PlanError, "separate reconcile command"):
             vast_manage.run_destroy(
                 self.config, 771122, acknowledge_data_loss=True,
+                output_dir=self.verified_output_dir,
                 state_file=self.state_file, runner=cli,
             )
         self.assertEqual(sum(call[1:3] == ["destroy", "instance"] for call in cli.calls), 1)
@@ -1236,6 +1277,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(reconciliation["resolution"], "recorded_instance_present")
         result = vast_manage.run_destroy(
             self.config, 771122, acknowledge_data_loss=True,
+            output_dir=self.verified_output_dir,
             state_file=self.state_file, runner=cli,
         )
         self.assertTrue(result["destroyed"])
@@ -1584,6 +1626,19 @@ class MainCommandLineTests(unittest.TestCase):
             patcher = mock.patch.object(vast_manage, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.config.parent / "home"),
+                "VASTAI_BIN": str(self.config.parent / "nonexistent-vastai"),
+                "ABACUS_VAST_OUTPUTS": str(self.config.parent / "vast-outputs"),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in ("ABACUS_VAST_MAX_HOURLY_USD", "ABACUS_VAST_MAX_TOTAL_USD"):
+            os.environ.pop(key, None)
         self.calls: dict[str, dict[str, object]] = {}
         for name in ("plan", "create", "status", "start", "stop", "destroy", "reconcile"):
             patcher = mock.patch.object(vast_manage, f"run_{name}", side_effect=self._record(name))
@@ -1763,6 +1818,1186 @@ class MainCommandLineTests(unittest.TestCase):
         with mock.patch.object(vast_manage, "run_status", side_effect=vast_manage.PlanError("no instance recorded")):
             code, out, err = self.cmd("status")
         self.assertEqual((code, out, err), (2, "", "no instance recorded\n"))
+
+
+class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
+    """Per-box state files, per-run price caps, VERIFIED destroy guard, and pre-launch credit gate."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        self.state_dir = self.tmp / "private"
+        self.default_state = self.state_dir / "vast-instance.json"
+        self.lock_path = self.state_dir / "vast-account.lock"
+        self.outputs_dir = self.tmp / "vast-outputs"
+        self.config_path = self.tmp / "instance.json"
+        self.config_path.write_text(json.dumps(valid_config()), encoding="utf-8")
+        for attr, value in (
+            ("DEFAULT_STATE", self.default_state),
+            ("DEFAULT_LOCK_PATH", self.lock_path),
+        ):
+            patcher = mock.patch.object(vast_manage, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.tmp / "home"),
+                "VASTAI_BIN": str(self.tmp / "nonexistent-vastai"),
+                "ABACUS_VAST_OUTPUTS": str(self.outputs_dir),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in ("ABACUS_VAST_MAX_HOURLY_USD", "ABACUS_VAST_MAX_TOTAL_USD"):
+            os.environ.pop(key, None)
+        # Guard: never touch the operator's real ~/.abacus state or real vastai binary.
+        self.assertTrue(vast_manage.DEFAULT_STATE.is_relative_to(self.tmp))
+        self.assertTrue(vast_manage.DEFAULT_LOCK_PATH.is_relative_to(self.tmp))
+        self.assertTrue(Path(os.environ["HOME"]).is_relative_to(self.tmp))
+        self.assertTrue(Path(os.environ["VASTAI_BIN"]).is_relative_to(self.tmp))
+
+    def run_cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = vast_manage.main(list(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+        return code, out.getvalue(), err.getvalue()
+
+    def patch_cli(self, cli: object) -> mock._patch[object]:
+        orig_run_cli = vast_manage._run_cli
+        return mock.patch.object(
+            vast_manage,
+            "_run_cli",
+            side_effect=lambda binary, args, *, runner=None: orig_run_cli(binary, args, runner=cli),
+        )
+
+    def write_verified(
+        self,
+        directory: Path,
+        *,
+        instance_id: int = 771122,
+        run_name: str | None = None,
+        files: dict[str, bytes] | None = None,
+    ) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        payloads = {"timing.json": b'{"exit_code": 0}\n'} if files is None else files
+        lines = []
+        for rel in sorted(payloads):
+            target = directory / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payloads[rel])
+            lines.append(f"{hashlib.sha256(payloads[rel]).hexdigest()}  ./{rel}\n")
+        marker = directory / "VERIFIED"
+        effective_run = directory.name if run_name is None else run_name
+        marker.write_text(
+            f"# instance_id={instance_id}\n# run={effective_run}\n" + "".join(lines),
+            encoding="utf-8",
+        )
+        return marker
+
+    # --- 1. Per-box state files ---
+
+    def test_box_and_state_file_accepted_by_every_subcommand(self) -> None:
+        calls: dict[str, dict[str, object]] = {}
+
+        def recorder(name: str):
+            def run(*args: object, **kwargs: object) -> dict[str, object]:
+                calls[name] = {"args": args, **kwargs}
+                return {"action": name}
+            return run
+
+        patches = [
+            mock.patch.object(vast_manage, f"run_{name}", side_effect=recorder(name))
+            for name in ("plan", "create", "status", "start", "stop", "destroy", "reconcile")
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        subcommands = (
+            ("validate", ()),
+            ("plan", ()),
+            ("status", ()),
+            ("stop", ()),
+            ("reconcile", ()),
+            ("create", ("--offer-id", "5", "--acknowledge-manual-runtime")),
+            ("start", ("--acknowledge-manual-runtime", "--confirm-remaining-budget-reviewed")),
+            ("destroy", ("--instance-id", "7", "--ack-data-loss")),
+        )
+        for cmd, flags in subcommands:
+            with self.subTest(mode="box", command=cmd):
+                calls.clear()
+                code, _, err = self.run_cli(cmd, "--config", str(self.config_path), "--box", "head", *flags)
+                self.assertEqual(code, 0, err)
+                if cmd in ("create", "status", "start", "stop", "destroy", "reconcile"):
+                    self.assertEqual(calls[cmd]["state_file"], self.state_dir / "head.json")
+            custom = self.tmp / "custom" / f"{cmd}.json"
+            with self.subTest(mode="state-file", command=cmd):
+                calls.clear()
+                code, _, err = self.run_cli(cmd, "--config", str(self.config_path), "--state-file", str(custom), *flags)
+                self.assertEqual(code, 0, err)
+                if cmd in ("create", "status", "start", "stop", "destroy", "reconcile"):
+                    self.assertEqual(calls[cmd]["state_file"], custom)
+
+    def test_box_and_state_file_together_or_unsafe_box_label_refused(self) -> None:
+        code, _, _ = self.run_cli(
+            "status", "--config", str(self.config_path),
+            "--box", "head", "--state-file", str(self.tmp / "x.json"),
+        )
+        self.assertEqual(code, 2)
+        code, _, _ = self.run_cli("status", "--config", str(self.config_path), "--box", "../escape")
+        self.assertEqual(code, 2)
+
+    @staticmethod
+    def _static_inventory_reply(
+        args: list[str],
+        live_inventory: list[dict[str, object]],
+        base_offer: dict[str, object],
+    ) -> str | None:
+        replies = {
+            ("--version",): "vastai 1.11.0\n",
+            ("show", "ssh-keys", "--raw"): json.dumps([{"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}]),
+            ("show", "user", "--raw"): json.dumps({"credit": 500.0}),
+            ("show", "instances", "--raw"): json.dumps(live_inventory),
+        }
+        if tuple(args) in replies:
+            return replies[tuple(args)]
+        if args[:2] == ["search", "offers"]:
+            return json.dumps([base_offer])
+        return None
+
+    @staticmethod
+    def _mutate_inventory_reply(
+        args: list[str],
+        live_inventory: list[dict[str, object]],
+        next_ids: object,
+        *,
+        allow_stop_destroy: bool,
+    ) -> str | None:
+        if args[:2] == ["create", "instance"]:
+            label = args[args.index("--label") + 1]
+            new_id = next(next_ids)  # type: ignore[call-overload]
+            live_inventory.append(valid_instance(new_id, label=label, actual_status="running"))
+            return json.dumps({"success": True, "new_contract": new_id})
+        if len(args) == 4 and args[:2] == ["show", "instance"] and args[3] == "--raw":
+            inst_id = int(args[2])
+            inst = next(item for item in live_inventory if item["id"] == inst_id)
+            return json.dumps(inst)
+        if allow_stop_destroy and args[:2] == ["stop", "instance"]:
+            inst_id = int(args[2])
+            for item in live_inventory:
+                if item["id"] == inst_id:
+                    item["actual_status"] = "stopped"
+            return '{"success": true}'
+        if allow_stop_destroy and args[:2] == ["destroy", "instance"]:
+            inst_id = int(args[2])
+            live_inventory[:] = [item for item in live_inventory if item["id"] != inst_id]
+            return '{"success": true}'
+        return None
+
+    @classmethod
+    def _inventory_runner(
+        cls,
+        live_inventory: list[dict[str, object]],
+        base_offer: dict[str, object],
+        next_ids: object,
+        *,
+        allow_stop_destroy: bool = False,
+    ) -> object:
+        def fake_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            args = command[1:]
+            body = cls._static_inventory_reply(args, live_inventory, base_offer)
+            if body is None:
+                body = cls._mutate_inventory_reply(
+                    args, live_inventory, next_ids, allow_stop_destroy=allow_stop_destroy,
+                )
+            if body is None:
+                raise AssertionError(f"unexpected command: {command}")
+            return subprocess.CompletedProcess(command, 0, body, "")
+
+        return fake_runner
+
+    def test_two_box_labels_write_two_files_and_never_mix(self) -> None:
+        live_inventory: list[dict[str, object]] = []
+        fake_runner = self._inventory_runner(
+            live_inventory, valid_offer(), iter((101, 202)), allow_stop_destroy=True,
+        )
+
+        with self.patch_cli(fake_runner):
+            c1, out1, err1 = self.run_cli(
+                "create", "--config", str(self.config_path), "--box", "head",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c1, 0, err1)
+            self.assertEqual(json.loads(out1)["instance_id"], 101)
+
+            c2, out2, err2 = self.run_cli(
+                "create", "--config", str(self.config_path), "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c2, 0, err2)
+            self.assertEqual(json.loads(out2)["instance_id"], 202)
+
+            head_state_path = self.state_dir / "head.json"
+            spare_state_path = self.state_dir / "spare.json"
+            self.assertTrue(head_state_path.is_file())
+            self.assertTrue(spare_state_path.is_file())
+            self.assertFalse(self.default_state.exists())
+            self.assertEqual(json.loads(head_state_path.read_text())["instance_id"], 101)
+            self.assertEqual(json.loads(spare_state_path.read_text())["instance_id"], 202)
+
+            # Stop head; spare must remain running and untouched.
+            cs, _, errs = self.run_cli("stop", "--config", str(self.config_path), "--box", "head")
+            self.assertEqual(cs, 0, errs)
+            self.assertEqual(json.loads(head_state_path.read_text())["status"], "stopped")
+            self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
+
+            # Verified marker on head authorizes destroying head only, never spare.
+            self.write_verified(self.outputs_dir / "head" / "run-1", instance_id=101, run_name="run-1")
+            cd_spare, _, err_spare = self.run_cli(
+                "destroy", "--config", str(self.config_path), "--box", "spare",
+                "--instance-id", "202", "--ack-data-loss", "--run", "run-1",
+            )
+            self.assertEqual(cd_spare, 2)
+            self.assertIn("VERIFIED", err_spare)
+            self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
+
+            cd_head, _, err_head = self.run_cli(
+                "destroy", "--config", str(self.config_path), "--box", "head",
+                "--instance-id", "101", "--ack-data-loss", "--run", "run-1",
+            )
+            self.assertEqual(cd_head, 0, err_head)
+            self.assertEqual(json.loads(head_state_path.read_text())["status"], "destroyed")
+            self.assertEqual(json.loads(spare_state_path.read_text())["status"], "ready")
+
+    def test_state_file_without_box_derives_label_from_stem_and_never_adopts_head_box(self) -> None:
+        head_instance = valid_instance(101, label="abacus-gpu", actual_status="running")
+        live_inventory: list[dict[str, object]] = [head_instance]
+        fake_runner = self._inventory_runner(live_inventory, valid_offer(), iter((202,)))
+
+        spare_path = self.tmp / "spare-box.json"
+        colliding_path = self.tmp / "abacus-gpu.json"
+        with self.patch_cli(fake_runner):
+            # Stem colliding with the default config label must be refused.
+            c_bad, _, err_bad = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--state-file", str(colliding_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c_bad, 2)
+            self.assertIn("label", err_bad.lower())
+
+            # Distinct stem creates its own instance labeled "spare-box" and never adopts head 101.
+            c_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--state-file", str(spare_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+            self.assertEqual(c_ok, 0, err_ok)
+            result = json.loads(out_ok)
+            self.assertTrue(result["created"])
+            self.assertEqual(result["instance_id"], 202)
+            self.assertEqual(result["label"], "spare-box")
+            saved = json.loads(spare_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["label"], "spare-box")
+            self.assertEqual(saved["instance_id"], 202)
+
+    # --- 2. Per-run price caps ---
+
+    def test_price_cap_defaults_unchanged(self) -> None:
+        cfg = valid_config()
+        cfg["rental"]["max_hourly_usd"] = 5.01  # type: ignore[index]
+        over = self.tmp / "over.json"
+        over.write_text(json.dumps(cfg), encoding="utf-8")
+        code, _, err = self.run_cli("validate", "--config", str(over))
+        self.assertEqual(code, 2)
+        self.assertIn("max_hourly_usd must not exceed", err)
+
+    def test_price_cap_flag_beats_env_beats_default(self) -> None:
+        expensive = valid_offer(id=555, dph_total=11.0)
+        cli = FakeVastCli(offers=[expensive])
+
+        # Default ($2/h in config, $5/h ceiling): $11/h offer is excluded.
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli("plan", "--config", str(self.config_path))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["offers"], [])
+
+        # Env beats default: $12/h and $200 total admits the $11/h offer (11 * 12 = $132 <= $200).
+        with mock.patch.dict(os.environ, {"ABACUS_VAST_MAX_HOURLY_USD": "12", "ABACUS_VAST_MAX_TOTAL_USD": "200"}), \
+                self.patch_cli(cli):
+            code, out, err = self.run_cli("plan", "--config", str(self.config_path))
+            self.assertEqual(code, 0, err)
+            plan = json.loads(out)
+            self.assertEqual([o["offer_id"] for o in plan["offers"]], [555])
+            self.assertTrue(plan["offers"][0]["active_period_estimate_within_caps"])
+            self.assertEqual(plan["caps"]["max_hourly_usd"], 12.0)
+            self.assertEqual(plan["caps"]["max_total_usd"], 200.0)
+
+        # Flag beats env (tighter): env=12, flag=10 rejects the $11/h offer.
+        with mock.patch.dict(os.environ, {"ABACUS_VAST_MAX_HOURLY_USD": "12", "ABACUS_VAST_MAX_TOTAL_USD": "200"}), \
+                self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "plan", "--config", str(self.config_path),
+                "--max-hourly-usd", "10", "--max-total-usd", "200",
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["offers"], [])
+
+        # Flag beats env (higher): env=8, flag=15 admits the $11/h offer.
+        with mock.patch.dict(os.environ, {"ABACUS_VAST_MAX_HOURLY_USD": "8", "ABACUS_VAST_MAX_TOTAL_USD": "90"}), \
+                self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "plan", "--config", str(self.config_path),
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+            )
+            self.assertEqual(code, 0, err)
+            plan = json.loads(out)
+            self.assertEqual([o["offer_id"] for o in plan["offers"]], [555])
+            self.assertTrue(plan["offers"][0]["active_period_estimate_within_caps"])
+
+    def test_price_cap_none_without_no_price_ceiling_is_refused(self) -> None:
+        for flags, env in (
+            (("--max-hourly-usd", "none"), {}),
+            (("--max-total-usd", "none"), {}),
+            ((), {"ABACUS_VAST_MAX_HOURLY_USD": "none"}),
+            ((), {"ABACUS_VAST_MAX_TOTAL_USD": "none"}),
+        ):
+            with self.subTest(flags=flags, env=env), mock.patch.dict(os.environ, env, clear=False):
+                code, out, err = self.run_cli("validate", "--config", str(self.config_path), *flags)
+                self.assertEqual(code, 2, (flags, env, out, err))
+                self.assertIn("--no-price-ceiling", err)
+
+    def test_price_cap_none_with_no_price_ceiling_succeeds_and_is_logged(self) -> None:
+        expensive = valid_offer(id=888, dph_total=25.0)
+        cli = FakeVastCli(offers=[expensive])
+        with self.patch_cli(cli):
+            code, _out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "uncapped",
+                "--offer-id", "888", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "none", "--max-total-usd", "none",
+                "--no-price-ceiling",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("--no-price-ceiling", err)
+        search_call = next(c for c in cli.calls if c[1:3] == ["search", "offers"])
+        self.assertNotIn("dph_total<=", search_call[3])
+        state = json.loads((self.state_dir / "uncapped.json").read_text(encoding="utf-8"))
+        self.assertTrue(state.get("no_price_ceiling"))
+
+    # --- 3. Guarded destroy ---
+
+    def test_destroy_without_verified_refused(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("VERIFIED", err)
+        self.assertIn("--force-unverified", err)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # An empty VERIFIED file does not satisfy the guard.
+        (self.outputs_dir / "run-1").mkdir(parents=True, exist_ok=True)
+        (self.outputs_dir / "run-1" / "VERIFIED").write_text("", encoding="utf-8")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "run-1",
+            )
+        self.assertEqual(code, 2)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+    def test_destroy_requires_output_dir_or_run_and_rejects_stale_verified(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        # Stale VERIFIED in an old child dir must NOT allow destroy when --output-dir / --run is omitted.
+        self.write_verified(self.outputs_dir / "last-month", instance_id=771122, run_name="last-month")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("--output-dir", err)
+        self.assertIn("--run", err)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # VERIFIED stamped for a different instance_id is refused.
+        self.write_verified(self.outputs_dir / "wrong-inst", instance_id=999999, run_name="wrong-inst")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "wrong-inst",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("instance", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # VERIFIED stamped for a different run name is refused.
+        self.write_verified(self.outputs_dir / "run-new", instance_id=771122, run_name="run-old")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "run-new",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("run", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # VERIFIED matching both instance_id and run succeeds.
+        self.write_verified(self.outputs_dir / "run-ok", instance_id=771122, run_name="run-ok")
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "run-ok",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["destroyed"])
+
+    def test_destroy_output_dir_accepts_matching_verified_and_refuses_mismatch(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        # --output-dir with mismatched run name in VERIFIED is refused.
+        bad_run_dir = self.tmp / "custom-out" / "run-actual"
+        self.write_verified(bad_run_dir, instance_id=771122, run_name="run-other")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--output-dir", str(bad_run_dir),
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("run", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # --output-dir with mismatched instance_id in VERIFIED is refused.
+        bad_inst_dir = self.tmp / "custom-out" / "run-wrong-inst"
+        self.write_verified(bad_inst_dir, instance_id=888888, run_name="run-wrong-inst")
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--output-dir", str(bad_inst_dir),
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("instance", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # --output-dir with matching instance_id and directory-name run succeeds without --run.
+        good_dir = self.tmp / "custom-out" / "run-direct"
+        self.write_verified(good_dir, instance_id=771122, run_name="run-direct")
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--output-dir", str(good_dir),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["destroyed"])
+
+    def test_verify_output_marker_refuses_duplicate_headers(self) -> None:
+        dup_inst = self.outputs_dir / "dup-inst"
+        dup_inst.mkdir(parents=True)
+        (dup_inst / "VERIFIED").write_text(
+            "# instance_id=771122\n# instance_id=771122\n# run=dup-inst\n" + "a" * 64 + "  ./a.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "duplicate instance_id"):
+            vast_manage._verify_output_marker(dup_inst, expected_instance_id=771122, expected_run="dup-inst")
+
+        dup_run = self.outputs_dir / "dup-run"
+        dup_run.mkdir(parents=True)
+        (dup_run / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=dup-run\n# run=dup-run\n" + "a" * 64 + "  ./a.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "duplicate run"):
+            vast_manage._verify_output_marker(dup_run, expected_instance_id=771122, expected_run="dup-run")
+
+    def test_verify_output_marker_refuses_bad_run_name(self) -> None:
+        bad_run = self.outputs_dir / "bad-run"
+        bad_run.mkdir(parents=True)
+        (bad_run / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=../escape\n" + "a" * 64 + "  ./a.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "invalid run name"):
+            vast_manage._verify_output_marker(bad_run, expected_instance_id=771122, expected_run="bad-run")
+
+        config = vast_manage.validate_config(valid_config())
+        with self.assertRaisesRegex(vast_manage.PlanError, "--run"):
+            vast_manage.run_destroy(
+                config, 771122, acknowledge_data_loss=True, run_name="../escape", state_file=self.default_state,
+            )
+
+    def test_verify_output_marker_refuses_malformed_line(self) -> None:
+        bad_line = self.outputs_dir / "bad-line"
+        bad_line.mkdir(parents=True)
+        (bad_line / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=bad-line\nnot-a-sha256  ./timing.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "malformed entry"):
+            vast_manage._verify_output_marker(bad_line, expected_instance_id=771122, expected_run="bad-line")
+
+        bad_hdr = self.outputs_dir / "bad-hdr"
+        bad_hdr.mkdir(parents=True)
+        (bad_hdr / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=bad-hdr\n# extra=1\n" + "a" * 64 + "  ./timing.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "unexpected header"):
+            vast_manage._verify_output_marker(bad_hdr, expected_instance_id=771122, expected_run="bad-hdr")
+
+    def test_verify_output_marker_refuses_empty_manifest(self) -> None:
+        empty_manifest = self.outputs_dir / "headers-only"
+        empty_manifest.mkdir(parents=True)
+        (empty_manifest / "VERIFIED").write_text(
+            "# instance_id=771122\n# run=headers-only\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "no verified files"):
+            vast_manage._verify_output_marker(
+                empty_manifest, expected_instance_id=771122, expected_run="headers-only"
+            )
+
+    def test_verify_output_marker_hashes_disk_files_and_rejects_missing_mismatched_extra(self) -> None:
+        run_dir = self.outputs_dir / "disk-check"
+        timing_bytes = b'{"exit_code": 0}\n'
+        nb_bytes = b"notebook-output-bytes"
+        self.write_verified(
+            run_dir,
+            instance_id=771122,
+            run_name="disk-check",
+            files={"timing.json": timing_bytes, "nb/out.ipynb": nb_bytes},
+        )
+        # Intact files on disk pass.
+        vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+
+        # Missing file listed in VERIFIED is refused.
+        (run_dir / "timing.json").unlink()
+        with self.assertRaisesRegex(vast_manage.PlanError, "missing"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        (run_dir / "timing.json").write_bytes(timing_bytes)
+
+        # Corrupted file (same byte length, wrong SHA-256) is refused.
+        (run_dir / "nb/out.ipynb").write_bytes(b"X" + nb_bytes[1:])
+        with self.assertRaisesRegex(vast_manage.PlanError, "mismatch"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        (run_dir / "nb/out.ipynb").write_bytes(nb_bytes)
+
+        # Extra unverified file on disk is refused.
+        extra = run_dir / "unverified.txt"
+        extra.write_text("rogue", encoding="utf-8")
+        with self.assertRaisesRegex(vast_manage.PlanError, "extra"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        extra.unlink()
+
+        # Symlinked output file is refused.
+        real_copy = self.tmp / "real-timing.json"
+        real_copy.write_bytes(timing_bytes)
+        (run_dir / "timing.json").unlink()
+        (run_dir / "timing.json").symlink_to(real_copy)
+        with self.assertRaisesRegex(vast_manage.PlanError, "symlink|regular"):
+            vast_manage._verify_output_marker(run_dir, expected_instance_id=771122, expected_run="disk-check")
+        (run_dir / "timing.json").unlink()
+        (run_dir / "timing.json").write_bytes(timing_bytes)
+
+        # End-to-end destroy CLI refuses when a listed file is missing on disk.
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        (run_dir / "timing.json").unlink()
+        cli = FakeVastCli(inventories=[[]])
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--run", "disk-check",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("missing", err.lower())
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+    def test_session_verify_sha256_py_output_passes_manage_verify_output_marker(self) -> None:
+        # Extract the exact VERIFY_SHA256_PY script from session.sh and run it to test the real cross-script contract.
+        session_text = (ROOT / "scripts/vast/session.sh").read_text(encoding="utf-8")
+        marker_start = "readonly VERIFY_SHA256_PY='"
+        start_idx = session_text.index(marker_start) + len(marker_start)
+        end_idx = session_text.index("'\n# Exits 0 iff", start_idx)
+        verify_script = session_text[start_idx:end_idx]
+
+        run_dir = self.outputs_dir / "run-contract"
+        (run_dir / "nb").mkdir(parents=True)
+        (run_dir / "timing.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (run_dir / "nb" / "out.ipynb").write_text("notebook-bytes", encoding="utf-8")
+
+        import hashlib
+        manifest_lines = []
+        for rel in ("nb/out.ipynb", "timing.json"):
+            digest = hashlib.sha256((run_dir / rel).read_bytes()).hexdigest()
+            manifest_lines.append(f"{digest}  ./{rel}\n")
+
+        proc = subprocess.run(
+            [sys.executable, "-c", verify_script, str(run_dir), "771122", "run-contract"],
+            input="".join(manifest_lines),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((run_dir / "VERIFIED").is_file())
+
+        # manage._verify_output_marker accepts the exact VERIFIED file session.sh produces.
+        vast_manage._verify_output_marker(
+            run_dir, expected_instance_id=771122, expected_run="run-contract"
+        )
+        # And rejects it for any other instance_id or run name.
+        with self.assertRaisesRegex(vast_manage.PlanError, "instance"):
+            vast_manage._verify_output_marker(
+                run_dir, expected_instance_id=888888, expected_run="run-contract"
+            )
+        with self.assertRaisesRegex(vast_manage.PlanError, "run"):
+            vast_manage._verify_output_marker(
+                run_dir, expected_instance_id=771122, expected_run="other-run"
+            )
+
+        # Contract with provenance: missing header emitted by session.sh's VERIFY_SHA256_PY.
+        miss_dir = self.outputs_dir / "run-contract-missing-prov"
+        miss_dir.mkdir(parents=True)
+        (miss_dir / "timing.json").write_text('{"ok": true}\n', encoding="utf-8")
+        miss_digest = hashlib.sha256((miss_dir / "timing.json").read_bytes()).hexdigest()
+        proc_miss = subprocess.run(
+            [sys.executable, "-c", verify_script, str(miss_dir), "771122", "run-contract-missing-prov", "missing"],
+            input=f"{miss_digest}  ./timing.json\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_miss.returncode, 0, proc_miss.stderr)
+        self.assertIn("# provenance: missing\n", (miss_dir / "VERIFIED").read_text(encoding="utf-8"))
+        vast_manage._verify_output_marker(
+            miss_dir, expected_instance_id=771122, expected_run="run-contract-missing-prov"
+        )
+        # Duplicate provenance header is still refused.
+        dup_prov = self.outputs_dir / "run-dup-prov"
+        dup_prov.mkdir(parents=True)
+        (dup_prov / "VERIFIED").write_text(
+            f"# instance_id=771122\n# run=run-dup-prov\n# provenance: missing\n# provenance: missing\n{miss_digest}  ./timing.json\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "duplicate provenance"):
+            vast_manage._verify_output_marker(
+                dup_prov, expected_instance_id=771122, expected_run="run-dup-prov"
+            )
+
+    def test_destroy_allows_force_unverified_only_with_ack_data_loss(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        cli = FakeVastCli(inventories=[[]])
+
+        # --force-unverified alone (without --ack-data-loss) is refused.
+        with self.patch_cli(cli):
+            code, _, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--force-unverified",
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("--ack-data-loss", err)
+        self.assertFalse(any(c[1:3] == ["destroy", "instance"] for c in cli.calls))
+
+        # Both --ack-data-loss and --force-unverified succeeds.
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "destroy", "--config", str(self.config_path),
+                "--instance-id", "771122", "--ack-data-loss", "--force-unverified",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["destroyed"])
+
+    # --- 4. Pre-launch credit gate ---
+
+    def test_credit_gate_requires_planned_hours_when_enabled(self) -> None:
+        cli = FakeVastCli(credit=500.0)
+        for flags in (
+            ("--planned-boxes", "2"),
+            ("--pilot-usd", "10"),
+        ):
+            with self.subTest(flags=flags), self.patch_cli(cli):
+                code, _, err = self.run_cli(
+                    "create", "--config", str(self.config_path),
+                    "--offer-id", "912345", "--acknowledge-manual-runtime", *flags,
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("--planned-hours", err)
+        self.assertEqual(cli.calls, [])
+
+    def test_check_credit_flag_removed(self) -> None:
+        code, _, err = self.run_cli(
+            "create", "--config", str(self.config_path),
+            "--offer-id", "912345", "--acknowledge-manual-runtime", "--check-credit",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments", err)
+
+    def test_status_succeeds_while_another_process_holds_state_lock(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        state = vast_manage._state_for_create(config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.default_state, state)
+        vast_manage._validated_state_path(self.lock_path)
+
+        # Hold an exclusive flock on DEFAULT_LOCK_PATH from a separate OS process.
+        holder = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+                "os.fchmod(fd, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); print('LOCKED', flush=True); "
+                "sys.stdin.read()",
+                str(self.lock_path),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        def cleanup_holder() -> None:
+            holder.kill()
+            holder.wait()
+            for pipe in (holder.stdin, holder.stdout, holder.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        self.addCleanup(cleanup_holder)
+        assert holder.stdout is not None and holder.stdin is not None
+        self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+
+        try:
+            cli = FakeVastCli()
+            status = vast_manage.run_status(config, state_file=self.default_state, runner=cli)
+            self.assertEqual(status["action"], "status")
+            self.assertEqual(status["actual_status"], "running")
+
+            # Mutating lifecycle calls must still be serialized by the exclusive lock.
+            with self.assertRaisesRegex(vast_manage.PlanError, "another lifecycle operation"):
+                vast_manage.run_stop(config, state_file=self.default_state, runner=cli)
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=10)
+            holder.stdout.close()
+            if holder.stderr is not None:
+                holder.stderr.close()
+
+    def test_credit_gate_includes_other_running_boxes_remaining_burn(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        # Other running box: $10/h with 4h remaining until runtime_deadline -> $40 remaining burn.
+        head_cfg = valid_config()
+        head_cfg["label"] = "head"
+        head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        head_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        head_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated_head = vast_manage.validate_config(
+            head_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        head_state = vast_manage._state_for_create(
+            validated_head, valid_offer(dph_total=10.0), status="ready"
+        )
+        head_state["instance_id"] = 101
+        head_state["created_at"] = (t0 - timedelta(hours=2)).isoformat()
+        head_state["runtime_deadline"] = (t0 + timedelta(hours=4)).isoformat()
+        vast_manage._write_state(self.state_dir / "head.json", head_state)
+
+        # A stopped third box must NOT contribute remaining GPU burn.
+        stopped_cfg = valid_config()
+        stopped_cfg["label"] = "idle"
+        stopped_state = vast_manage._state_for_create(
+            vast_manage.validate_config(stopped_cfg), valid_offer(dph_total=10.0), status="stopped"
+        )
+        stopped_state["instance_id"] = 103
+        stopped_state["runtime_deadline"] = (t0 + timedelta(hours=10)).isoformat()
+        vast_manage._write_state(self.state_dir / "idle.json", stopped_state)
+
+        # New spare box: $10/h * 5h = $50.00 + $40.00 other running burn = $90.00 total projected.
+        # Credit $100.00 -> usable $85.00 < $90.00 -> MUST REFUSE (would have passed without head's burn!).
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli_low = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli_low), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, _, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("FAIL", err)
+        self.assertIn("90.00", err)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_low.calls))
+
+        # Credit $106.00 -> usable $90.10 >= $90.00 -> PASSES.
+        cli_ok = FakeVastCli(offers=[offer], credit=106.00)
+        with self.patch_cli(cli_ok), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertIn("PASS", err_ok)
+        self.assertIn("90.00", err_ok)
+        self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 40.0)
+
+    def test_credit_gate_counts_overdue_ready_box_with_conservative_floor(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        head_cfg = valid_config()
+        head_cfg["label"] = "overdue"
+        head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        head_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        head_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated = vast_manage.validate_config(
+            head_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        overdue_state = vast_manage._state_for_create(
+            validated, valid_offer(dph_total=10.0), status="ready"
+        )
+        overdue_state["instance_id"] = 105
+        # Advisory deadline is 10h in the past, but box is STILL ready/billing -> conservative floor = max_hours (6h = $60).
+        overdue_state["runtime_deadline"] = (t0 - timedelta(hours=10)).isoformat()
+        vast_manage._write_state(self.state_dir / "overdue.json", overdue_state)
+
+        # New box spend = $10/h * 3h = $30.00 + $60.00 overdue floor = $90.00 > $85.00 usable ($100 credit) -> REFUSED.
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli_low = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli_low), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, _, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "3",
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("FAIL", err)
+        self.assertIn("other_running_burn=$60.00", err)
+        self.assertIn("90.00", err)
+
+        # With $106 credit ($90.10 usable >= $90.00), create passes and records $60.0 other-box burn.
+        cli_ok = FakeVastCli(offers=[offer], credit=106.00)
+        with self.patch_cli(cli_ok), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "3",
+            )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 60.0)
+
+    def test_credit_gate_counts_uncertain_and_failed_readiness_boxes_with_conservative_floor(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        offer = valid_offer(id=912345, dph_total=10.0)
+        uncertain_statuses = (
+            "stop_uncertain",
+            "readiness_timeout",
+            "readiness_failed",
+            "create_uncertain",
+            "stop_requested",
+            "destroy_uncertain",
+        )
+        for idx, status in enumerate(uncertain_statuses, start=200):
+            with self.subTest(status=status):
+                box_path = self.state_dir / f"box-{status}.json"
+                cfg = valid_config()
+                cfg["label"] = f"box-{status}"
+                cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+                cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+                cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+                validated = vast_manage.validate_config(
+                    cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+                )
+                state = vast_manage._state_for_create(
+                    validated, valid_offer(dph_total=10.0), status=status
+                )
+                if status != "create_uncertain":
+                    state["instance_id"] = idx
+                    # Even with a short or past deadline, uncertain boxes keep the conservative max_hours floor ($60).
+                    state["runtime_deadline"] = (t0 + timedelta(hours=1)).isoformat()
+                vast_manage._write_state(box_path, state)
+                try:
+                    # New box $30 + $60 uncertain floor = $90 > $85 usable ($100 credit) -> REFUSED.
+                    cli_low = FakeVastCli(offers=[offer], credit=100.00)
+                    with self.patch_cli(cli_low), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+                        code, _, err = self.run_cli(
+                            "create", "--config", str(self.config_path),
+                            "--box", "spare",
+                            "--offer-id", "912345", "--acknowledge-manual-runtime",
+                            "--max-hourly-usd", "15", "--max-total-usd", "200",
+                            "--planned-hours", "3",
+                        )
+                    self.assertEqual(code, 2, (status, err))
+                    self.assertIn("FAIL", err)
+                    self.assertIn("other_running_burn=$60.00", err)
+                    self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_low.calls))
+
+                    # At $106 credit ($90.10 usable >= $90.00), passes and reports $60.0 burn.
+                    cli_ok = FakeVastCli(offers=[offer], credit=106.00)
+                    with self.patch_cli(cli_ok), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+                        code_ok, out_ok, err_ok = self.run_cli(
+                            "create", "--config", str(self.config_path),
+                            "--box", "spare",
+                            "--offer-id", "912345", "--acknowledge-manual-runtime",
+                            "--max-hourly-usd", "15", "--max-total-usd", "200",
+                            "--planned-hours", "3",
+                        )
+                    self.assertEqual(code_ok, 0, (status, err_ok))
+                    self.assertEqual(json.loads(out_ok)["credit_gate"]["other_running_boxes_burn_usd"], 60.0)
+                finally:
+                    (self.state_dir / "spare.json").unlink(missing_ok=True)
+                    box_path.unlink(missing_ok=True)
+
+    def test_credit_gate_uses_running_since_fallback_when_deadline_missing(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        legacy_cfg = valid_config()
+        legacy_cfg["label"] = "legacy"
+        legacy_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        legacy_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        legacy_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated = vast_manage.validate_config(
+            legacy_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        legacy_state = vast_manage._state_for_create(
+            validated, valid_offer(dph_total=10.0), status="ready"
+        )
+        legacy_state["instance_id"] = 106
+        legacy_state.pop("runtime_deadline", None)
+        # Ran 4h out of 6h max -> 2h remaining -> $20 remaining burn (falling back to full 6h would be $60).
+        legacy_state["running_since"] = (t0 - timedelta(hours=4)).isoformat()
+        vast_manage._write_state(self.state_dir / "legacy.json", legacy_state)
+
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "6",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["credit_gate"]["other_running_boxes_burn_usd"], 20.0)
+
+        # When running_since exceeds max_hours while still ready, conservative floor is max_hours ($60).
+        (self.state_dir / "spare.json").unlink()
+        legacy_state["running_since"] = (t0 - timedelta(hours=10)).isoformat()
+        vast_manage._write_state(self.state_dir / "legacy.json", legacy_state)
+        cli2 = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli2), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code2, _, err2 = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "spare2",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "3",
+            )
+        self.assertEqual(code2, 2, err2)
+        self.assertIn("FAIL", err2)
+        self.assertIn("other_running_burn=$60.00", err2)
+
+    def test_credit_gate_scans_default_state_dir_when_creating_with_custom_state_file(self) -> None:
+        t0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        # Running box lives in DEFAULT_STATE.parent (~/.abacus/vast/head.json): 4h * $10/h = $40 remaining burn.
+        head_cfg = valid_config()
+        head_cfg["label"] = "head"
+        head_cfg["rental"]["max_hourly_usd"] = 15.0  # type: ignore[index]
+        head_cfg["rental"]["max_total_usd"] = 200.0  # type: ignore[index]
+        head_cfg["rental"]["max_runtime_hours"] = 6  # type: ignore[index]
+        validated = vast_manage.validate_config(
+            head_cfg, max_hourly_usd_ceiling=15.0, max_total_usd_ceiling=200.0
+        )
+        head_state = vast_manage._state_for_create(
+            validated, valid_offer(dph_total=10.0), status="ready"
+        )
+        head_state["instance_id"] = 107
+        head_state["runtime_deadline"] = (t0 + timedelta(hours=4)).isoformat()
+        vast_manage._write_state(self.state_dir / "head.json", head_state)
+
+        # Create uses a custom --state-file in a separate directory; DEFAULT_STATE.parent must still be scanned.
+        custom_dir = self.tmp / "separate-state-dir"
+        custom_dir.mkdir(mode=0o700)
+        custom_state = custom_dir / "worker.json"
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli), mock.patch.object(vast_manage, "_utc_now", return_value=t0):
+            code, _, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--state-file", str(custom_state),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code, 2, err)
+        self.assertIn("FAIL", err)
+        self.assertIn("90.00", err)
+        self.assertIn("other_running_burn=$40.00", err)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli.calls))
+
+    def test_credit_gate_refuses_above_85_percent_and_prints_fail_and_reserve(self) -> None:
+        # Offer $10/h * 4h * 2 boxes + $6 pilot = $86.00 projected = 0.86 * $100 credit -> FAIL (reserve $15.00).
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "6",
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("100.00", err)
+        self.assertIn("86.00", err)
+        self.assertIn("15.00", err)
+        self.assertIn("reserve", err.lower())
+        self.assertIn("FAIL", err)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli.calls))
+        self.assertFalse(self.default_state.exists())
+
+    def test_credit_gate_passes_at_exact_85_percent_and_prints_pass_and_reserve(self) -> None:
+        # Offer $10/h * 4h * 2 boxes + $5 pilot = $85.00 projected = 0.85 * $100 credit -> PASS (reserve $15.00).
+        offer = valid_offer(id=912345, dph_total=10.0)
+        cli = FakeVastCli(offers=[offer], credit=100.00)
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "box-exact-85",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "5",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("100.00", err)
+        self.assertIn("85.00", err)
+        self.assertIn("15.00", err)
+        self.assertIn("reserve", err.lower())
+        self.assertIn("PASS", err)
+        payload = json.loads(out)
+        self.assertTrue(payload["created"])
+        self.assertEqual(payload["credit_gate"]["reserve_usd"], 15.0)
+
+    def test_credit_gate_passes_for_2x_case_within_85_percent_and_defaults(self) -> None:
+        offer = valid_offer(id=912345, dph_total=10.0)
+        # Old 2x case: 10 * 4 * 2 + 20 = $100 projected <= 0.85 * $200 ($170 usable, $30 reserve) -> PASS.
+        cli = FakeVastCli(offers=[offer], credit=200.00)
+        with self.patch_cli(cli):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "box-2x",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "4", "--planned-boxes", "2", "--pilot-usd", "20",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("200.00", err)
+        self.assertIn("100.00", err)
+        self.assertIn("30.00", err)
+        self.assertIn("PASS", err)
+        self.assertTrue(json.loads(out)["created"])
+        # Remove box-2x state before testing the independent single-box defaults scenario.
+        (self.state_dir / "box-2x.json").unlink()
+
+        # Defaults (--planned-boxes 1, --pilot-usd 0): 10 * 5 = $50 <= 0.85 * $120 ($102 usable, $18 reserve) -> PASS.
+        cli2 = FakeVastCli(offers=[offer], credit=120.00)
+        with self.patch_cli(cli2):
+            code2, out2, err2 = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--box", "box-above",
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+                "--max-hourly-usd", "15", "--max-total-usd", "200",
+                "--planned-hours", "5",
+            )
+        self.assertEqual(code2, 0, err2)
+        self.assertIn("120.00", err2)
+        self.assertIn("50.00", err2)
+        self.assertIn("18.00", err2)
+        self.assertIn("PASS", err2)
+        self.assertTrue(json.loads(out2)["created"])
+
+    def test_credit_gate_always_runs_on_create_and_fails_closed_when_credit_unreadable(self) -> None:
+        # Plain create (no --check-credit, no --planned-hours) must STILL check credit and fail closed.
+        cli_unreadable = FakeVastCli(offers=[valid_offer()], credit=None)
+        with self.patch_cli(cli_unreadable):
+            code, out, err = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("credit", err.lower())
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_unreadable.calls))
+        self.assertFalse(self.default_state.exists())
+
+        # Default offer is $1.25/h * 12h = $15.00 projected; $10 credit (usable $8.50) must FAIL.
+        cli_low = FakeVastCli(offers=[valid_offer()], credit=10.0)
+        with self.patch_cli(cli_low):
+            code_low, _, err_low = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+        self.assertEqual(code_low, 2)
+        self.assertIn("FAIL", err_low)
+        self.assertFalse(any(c[1:3] == ["create", "instance"] for c in cli_low.calls))
+
+        # Sufficient credit passes and prints PASS + reserve even without --check-credit.
+        cli_ok = FakeVastCli(offers=[valid_offer()], credit=100.0)
+        with self.patch_cli(cli_ok):
+            code_ok, out_ok, err_ok = self.run_cli(
+                "create", "--config", str(self.config_path),
+                "--offer-id", "912345", "--acknowledge-manual-runtime",
+            )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertIn("PASS", err_ok)
+        self.assertIn("15.00", err_ok)
+        self.assertTrue(json.loads(out_ok)["created"])
+
+    def test_manage_py_is_python_3_9_compatible_without_datetime_utc(self) -> None:
+        source = MODULE_PATH.read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"from datetime import[^\n]*\bUTC\b")
+        self.assertNotIn("datetime.UTC", source)
+        host_py3 = Path("/usr/bin/python3")
+        if host_py3.is_file():
+            done = subprocess.run(
+                [str(host_py3), str(MODULE_PATH), "--help"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
 
 
 if __name__ == "__main__":

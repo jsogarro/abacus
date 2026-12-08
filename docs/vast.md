@@ -30,13 +30,32 @@ Docker with GPU access.
 Vast charges against prepaid credit on the account. Our tooling also keeps its
 own estimate and refuses to rent or start a box that would break the caps in
 `infra/vast/instance.json` (`max_hourly_usd`, `max_runtime_hours`,
-`max_total_usd`, never above $100 per run). Starting a stopped box counts the
-estimated spend so far against `max_total_usd`, not just that start, and
-restarting or reusing a box past its limits asks you to confirm the budget
-review (`--yes` does not answer it). The caps are still checks before an
-action, not an automatic shutdown, so watch `session.sh costs` during long
-runs. A headless run stops itself after `max_runtime_hours` (or `--max-hours`);
-JupyterLab has no limit, and nothing else ends a hung notebook.
+`max_total_usd`). The default ceilings are $5/h and $100 total (and 72 hours
+max runtime). To override the price caps for a run, pass `--max-hourly-usd` /
+`--max-total-usd` or set `ABACUS_VAST_MAX_HOURLY_USD` /
+`ABACUS_VAST_MAX_TOTAL_USD` (flag beats environment beats default). Passing
+`none` removes a price ceiling only when paired with `--no-price-ceiling`,
+which is logged and recorded in state.
+
+Before renting a new box, `manage.py create` (and `session.sh up` on the
+create path) always runs a pre-launch credit gate against
+`vastai show user --raw`: projected spend (the new box's hourly rate ×
+`--planned-hours` × `--planned-boxes` + `--pilot-usd`, plus the remaining
+worst-case burn of every other running, overdue, or uncertain tracked box in
+`~/.abacus/vast/*.json`, using a conservative `max_runtime_hours` floor for
+overdue or unreconciled uncertain states) must stay at or below 85% of the
+account's prepaid credit (leaving a 15% reserve), and unreadable credit fails
+closed. Restarting or reusing an existing box via `session.sh up`
+(`manage.py start`) skips the credit gate and uses `manage.py start`'s
+cumulative `max_total_usd` check instead.
+
+Starting a stopped box counts the estimated spend so far against
+`max_total_usd`, not just that start, and restarting or reusing a box past its
+limits asks you to confirm the budget review (`--yes` does not answer it). The
+caps are still checks before an action, not an automatic shutdown, so watch
+`session.sh costs` during long runs. A headless run stops itself after
+`max_runtime_hours` (or `--max-hours`); JupyterLab has no limit, and nothing
+else ends a hung notebook.
 
 ## Stopping gives the GPU away
 
@@ -74,22 +93,53 @@ flowchart LR
   D -->|"outputs copied back, sizes checked"| A
 ```
 
-1. **Rent.** `bash scripts/vast/session.sh up` shows the offer, its price and
-   your caps, and asks before renting.
+1. **Rent.** `bash scripts/vast/session.sh up` verifies on your computer that
+   `source_sha` is an ancestor of `origin/main` (pass `--provisional` only for
+   non-`main` autofix runs, which logs `PROVISIONAL` and records
+   `"provisional": true` in provenance), checks the offer against your caps
+   (and, when renting a new box, the always-on 15%-reserve credit gate;
+   restarting an existing box skips the credit gate), shows the offer and caps,
+   and asks before renting. To run multiple boxes concurrently without their
+   state or outputs colliding, pass `--box LABEL` (uses
+   `~/.abacus/vast/<LABEL>.json` and `vast-outputs/<LABEL>/`) or
+   `--state-file PATH` (derives the Vast label from the filename stem) to any
+   `manage.py` or `session.sh` subcommand.
 2. **Prepare.** It installs what the VM image lacks (`host_prep.sh`), creates
-   the `abacus` user, and sends the exact commit in `source_sha` as a git
-   bundle, so no GitHub credentials reach the box.
+   the `abacus` user, sends the exact commit in `source_sha` as a git bundle so
+   no GitHub credentials reach the box, verifies `HEAD == source_sha` on the
+   VM, writes `ABACUS_SOURCE_SHA` and `ABACUS_SOURCE_TREE` (plus
+   `"provisional": true` under `--provisional`) to
+   `~/abacus/provenance/<source_sha>.json` outside `outputs/`, and exports both
+   to `setup.sh` and `preflight.sh` (the notebook container itself receives
+   `ABACUS_CODE_COMMIT` from the staged commit marker, while `ABACUS_SOURCE_SHA`
+   and `ABACUS_SOURCE_TREE` live in the provenance JSON).
 3. **Check.** `setup.sh` builds the pinned GPU runtime and `preflight.sh` runs
    the GPU test tier. A failing preflight is fixed before any real run.
 4. **Run.** Either attach VS Code to the box's Jupyter server over an SSH
    tunnel, or run the notebook headless with
-   `serve_notebook.py --execute <run-name>`. A headless run saves the executed
-   notebook after every cell and writes `notebook.log`, `run.log`,
-   `nvidia-smi.csv` and `timing.json` to `~/abacus/outputs/<run-name>/`.
-5. **Copy back.** `session.sh down --run <run-name>` copies the outputs to
-   `vast-outputs/<run-name>/` and checks the file count and size before it
-   stops the box. Add `--destroy` at the end of the day if you will not reuse
-   the box.
+   `serve_notebook.py --execute <run-name>` (optionally `--mps` for CUDA MPS;
+   see [CUDA MPS and the watcher](#cuda-mps-and-the-watcher)). A headless run
+   saves the executed notebook after every cell and writes `notebook.log`,
+   `run.log`, `nvidia-smi.csv` and `timing.json` to
+   `~/abacus/outputs/<run-name>/`. Exited `abacus-run-<attempt>` containers are
+   kept on the VM (not run with `--rm`) so the watcher can probe their exit
+   state and logs, and are removed when the box is destroyed.
+5. **Copy back.** `session.sh down --run <run-name>` (or `session.sh fetch
+   --run <run-name>`) copies the outputs (plus `provenance/<source_sha>.json`
+   as `provenance.json`, using the SHA recorded in `timing.json` or `run.log`,
+   or warning and stamping `# provenance: missing` in `VERIFIED` if absent)
+   into a temporary sibling directory, checks file count, bytes, and per-file
+   SHA-256 against the VM (`sha256sum`), writes a `VERIFIED` manifest stamped
+   with the instance ID and run name, and only then renames the directory into
+   `vast-outputs/<run-name>/` (or `vast-outputs/<box>/<run-name>/`). When
+   stopping, `down` re-issues `stop` and polls status until the box reaches
+   `stopped` (failing non-zero naming the instance if it stays running). Add
+   `--destroy` when you will not reuse the box: `destroy` hashes every local
+   file on disk against the target `--run` / `--output-dir` `VERIFIED` manifest
+   (and `down --destroy --run` skips re-copying only after verifying both that
+   local files match `VERIFIED` and that `VERIFIED` matches the VM's current
+   SHA-256 manifest), or you explicitly pass `--force-unverified` (or
+   `--no-outputs` in `session.sh`) in addition to `--ack-data-loss`.
 
 Host prep also turns off automatic upgrades and holds the NVIDIA driver and
 kernel, because an unattended upgrade once broke the GPU mid-session. That
@@ -98,6 +148,70 @@ take security updates (see development.md).
 
 The box runs the commit you staged, not your local edits. To try a change on
 the GPU, commit it and stage that commit.
+
+## CUDA MPS and the watcher
+
+**CUDA MPS (off by default).** Passing `--mps` to `serve_notebook.py --execute`
+(or `serve_notebook.py launch --mps --gpus N`, or `watch_run.py --mps`) starts
+one `nvidia-cuda-mps-control` daemon per GPU inside the container
+(`/tmp/nvidia-mps-<i>`, logs in `/tmp/nvidia-mps-log-<i>`), forwards
+`ABACUS_MPS_PIPE_PREFIX` and `ABACUS_WORKER_GPUS`, and stops every daemon on
+exit. `serve_notebook.py` also exposes `mps-start`, `mps-stop`, and
+`mps-check --container <name>`, which verifies that an `nvidia-cuda-mps-server`
+process is running on every visible GPU. Under `watch_run.py --mps`, once a job
+or sentinel record exists (or after `--mps-check-delay-seconds`, default `300`),
+the watcher polls `mps-check` each interval until it passes and raises an alarm
+only if it has still not passed within `--mps-check-deadline-seconds` (default
+`1800`) after the first record appears. If an attempt fails with an MPS infrastructure error
+(`nvidia-cuda-mps`, `CUDA_ERROR_MPS`, `all CUDA-capable devices are busy`,
+`MPS daemon failed to start`, `MPS control socket`, or under `--mps` any
+CUDA/NVML/worker-setup infra error), the watcher automatically disables MPS,
+removes `ABACUS_MPS_PIPE_PREFIX`, alerts, and relaunches without MPS unless
+`--no-mps-fallback` is passed.
+
+**D-111 proof gate.** Before any registered fit runs under MPS, each box must
+pass two proofs recorded in the run's `proofs.log`: (1) **G2-MPS** under full
+multi-GPU load for at least 5 minutes — every GPU's mean utilisation is at
+least 50% and none is below 0.5× the box mean, one `nvidia-cuda-mps-server`
+runs per GPU, workers report distinct evenly spread GPU UUIDs, and a worker
+with a mismatched GPU/pipe pair is refused; and (2) the **sentinel** dev
+subset run under MPS produces MPS-vs-no-MPS differences no larger than twice
+(`MPS_TOLERANCE_FACTOR = 2`) the largest difference between no-MPS runs of the
+same code on the same box — pooled per field (`predictions` across all records
+and checkpoint items, and `train_loss`) across three no-MPS sentinel runs, all
+three pairs (labels, masks, completeness, NaN/+Inf/-Inf positions, shapes,
+dtypes, and keys exact), verified with:
+
+```bash
+python -m abacus_core.tuning.job_records compare <no-mps-1>/sentinel-records <mps>/sentinel-records \
+  --tolerance-from <no-mps-1>/sentinel-records <no-mps-2>/sentinel-records \
+  --tolerance-from <no-mps-1>/sentinel-records <no-mps-3>/sentinel-records \
+  --tolerance-from <no-mps-2>/sentinel-records <no-mps-3>/sentinel-records \
+  --require-mps-differ --require-gpus <N>
+```
+
+where `<N>` is the box's GPU count (`nvidia-smi -L | wc -l`). Each job record
+carries `mps: true/false` (plus worker GPU and MPS pipe metadata) for the audit.
+
+**Watcher flags (`scripts/vast/watch_run.py`).** Required: `--run NAME` and
+`--max-hours H` (add `--allow-over-max-runtime` to exceed
+`rental.max_runtime_hours`). Environment and runtime: `--env KEY=VALUE`
+(repeatable; accepts `ABACUS_6A_*` plus `serve_notebook.FORWARDED_VARS`; `{run}`
+in values expands per attempt so retries, MPS fallback, and autofix claim
+distinct roots, e.g. `--env ABACUS_6A_ROOT=/outputs/{run}/root`), `--mps`,
+`--no-mps-fallback`, `--mps-check-delay-seconds` (default `300`),
+`--mps-check-deadline-seconds` (default `1800`). Multi-box and caps:
+`--box LABEL`, `--max-hourly-usd`, `--max-total-usd`, `--no-price-ceiling`,
+`--extra-usd` (default `$50`). Polling, sync, and alarms: `--interval` (default
+`120` s), `--stall-minutes` (default `45`), `--heartbeat-file` (default none for
+plain runs; defaults to `<ROOT>/sentinel-records/heartbeat.json` when
+`ABACUS_6A_SENTINEL=1`), `--heartbeat-max-age-minutes` (default `10`),
+`--heartbeat-grace-minutes` (default `20`), `--sync-dir` (default
+`vast-outputs/sync[/<box>]`), `--no-sync`, `--hc-target`, `--log` (default
+`vast-outputs[/<box>]/<run>.watch.md`). Retries and autofix:
+`--infra-retries` (default `3`), `--code-fixes` (default `1`), `--fix-model`
+(default `sonnet`). Full details are in
+[Watch a run unattended](development.md#watch-a-run-unattended).
 
 ## Two ways to work
 
@@ -176,15 +290,21 @@ the 6a fit matrix on commit `<sha>`." Give it the commit and the run name.
   any real run.
 - Starts the notebook run, headless or interactive, and reports progress and
   the spend so far against your caps.
-- Copies the outputs back and checks the file count and size before it stops
-  or destroys anything.
+- Copies the outputs back and checks file count, bytes, and per-file SHA-256
+  (writing `VERIFIED`) before it stops or destroys anything.
 - Tells you the instance ID and how to stop it if a step fails after the box
   was rented, because the box bills until then.
 
 **What it will not do:**
 
-- Go over `max_hourly_usd`, `max_runtime_hours` or `max_total_usd` (never above
-  $100 per run). If an offer breaks a cap it stops and asks you.
+- Go over `max_hourly_usd`, `max_runtime_hours` or `max_total_usd` (default
+  ceilings $5/h, 72 h, $100 total; raised per run via `--max-hourly-usd` /
+  `--max-total-usd`, env vars, or `none` with `--no-price-ceiling`), or rent
+  when projected spend (including other running boxes) exceeds 85% of account
+  credit. If an offer breaks a cap or credit check it stops before renting.
+- Destroy a box without a matching local `VERIFIED` manifest unless you
+  explicitly pass `--force-unverified` (or `--no-outputs`) in addition to
+  `--ack-data-loss`.
 - Restart a stopped box, or reuse one past its limits, without first showing
   you the budget left and getting your agreement.
 - Stop or destroy the box between runs. It leaves the box up for the working
@@ -230,7 +350,10 @@ measurement over this page.
    six-hour session, which is too short for a 13-hour search. Raise
    `max_runtime_hours` to cover the longest case you accept, and check that
    `max_hourly_usd` times that many hours stays under `max_total_usd`. The
-   tool refuses a config above its $100 ceiling.
+   default ceilings are $5/h and $100 total; for larger multi-GPU runs pass
+   `--max-hourly-usd` / `--max-total-usd` (or set
+   `ABACUS_VAST_MAX_HOURLY_USD` / `ABACUS_VAST_MAX_TOTAL_USD`, or use `none`
+   with `--no-price-ceiling`).
 4. Pick a run name for each run, for example `arm1-bundle`. A name cannot be
    used twice.
 
@@ -261,8 +384,8 @@ measurement over this page.
    (see Known gaps). The current estimate is about 5 hours with 4 workers.
 4. **Copy the bundle and the freeze back, and keep the box up.**
    `bash scripts/vast/session.sh fetch --run <run>` copies the outputs to
-   `vast-outputs/<run>/` and checks the file count and size. Do this after
-   every run.
+   `vast-outputs/<run>/`, verifies per-file SHA-256 against the VM, and writes
+   `VERIFIED`. Do this after every run.
 5. **v2 test, Arm 1.** Same box, new run name. Set `ABACUS_6A_FULL=1`,
    `ABACUS_6A_PERIOD=test`, `ABACUS_6A_NETWORK=v2`, `ABACUS_6A_DEVICE=cuda`,
    `ABACUS_6A_WORKERS=4`, `ABACUS_6A_ARMS=arm1`, and point `ABACUS_6A_FREEZE`,
@@ -304,6 +427,29 @@ The v1 test is the same notebook execute as step 5, without
 `ABACUS_6A_NETWORK` and without `ABACUS_6A_V1_FREEZE`. `ABACUS_6A_ARMS=arm1`
 is Arm 1. `ABACUS_6A_ARMS=arm4,arm5` reads that v1 freeze. The 2026-11-23 v1
 search took about 3 hours on one RTX 5090.
+
+### v1.1 or v2.1, after the decision
+
+The decision picks one network. These commands are that network with
+`screen=power`. v1.1 is the v1 search. v2.1 is the v2 validation and test.
+Run one of them, in this order: validation Arm 1, then test Arm 1, then test
+Arms 4 and 5. Do not run both.
+
+Build the bundle with `ABACUS_6A_SCREEN=power` so it is a power-screen bundle.
+Validation still uses the fold's own rows. The test screen is 240 months.
+
+v1.1 validation, Arm 1:
+
+`python -m abacus_core.tuning run-validation --screen power --inputs <bundle> --device cuda --output <selection.json> --v1-freeze <v1-freeze.json> --expect <expect.json> --mase-reference <mase.json> --freeze-out <freeze.json> --freeze-id <id> --seconds-per-fit <seconds> --workers 4`
+
+v2.1 validation, Arm 1. Same files as the v2 command, plus the screen and the fit time:
+
+`python -m abacus_core.tuning run-v2-validation --screen power --inputs <bundle> --v1-freeze <v1-freeze.json> --expect <expect.json> --mase-reference <mase.json> --selection <selection.json> --freeze-out <freeze.json> --freeze-id <id> --device cuda --workers 4 --seconds-per-fit <seconds>`
+
+The test is the notebook execute from step 5, with `ABACUS_6A_SCREEN=power`.
+v1.1 does not set `ABACUS_6A_NETWORK`. v2.1 sets `ABACUS_6A_NETWORK=v2`.
+Both set `ABACUS_6A_V1_FREEZE`. `ABACUS_6A_ARMS=arm1` is test Arm 1.
+`ABACUS_6A_ARMS=arm4,arm5` is test Arms 4 and 5 from the same freeze.
 
 ### Known gaps
 

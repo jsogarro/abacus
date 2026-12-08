@@ -3,21 +3,28 @@
 import contextlib
 import io
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import torch
 
 from abacus_core.benchmarks.tuning import TRACE_COLUMNS
-from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
-
+from abacus_core.timing import (
+    TimingPolicy,
+    build_monthly_folds,
+    scoreable_validation_origins,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _empty_dict() -> dict:
+    return {}
 NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 
 # Notebook loading must never import the materializer or replay source history.
@@ -26,7 +33,7 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # modules may not. The Phase 4 model subpackage and the Phase 5 benchmarks
 # subpackage are each listed module by module: both fit on tensors or frames
 # the notebook already holds and read no file, so neither can acquire, cache,
-# derive or materialize anything. `tuning.oos` is listed alone: it reads only
+# derive or materialize anything. `tuning.oos` reads only
 # the freeze and expectation files the caller names and writes nothing (D-087).
 # A new module is added here by name, never by prefix.
 READ_ONLY_CORE = (
@@ -53,6 +60,10 @@ READ_ONLY_CORE = (
     # filters frames it is handed and labels the result. Reads no file.
     "abacus_core.reporting.stratified",
     "abacus_core.tuning.oos",
+    # The full power-screen test path reads explicitly named authority files
+    # through expected_context/load_frozen, then requires a verified freeze and
+    # test-graph access. These modules do no I/O on import; no CLI is invoked.
+    "abacus_core.tuning.cli", "abacus_core.tuning.freeze",
     "abacus_core.tuning.v2_registry",
     "abacus_core.tuning.v2_launch",
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
@@ -70,6 +81,12 @@ READ_ONLY_CORE = (
     # attribution over panels the caller has already read. `tuning` itself is
     # listed because the notebook imports the `controls` submodule from it.
     "abacus_core.tuning", "abacus_core.tuning.controls", "abacus_core.tuning.handoff",
+    # Step 1 / DU-015 power screen: the screen, the gate and the bootstrap. Off
+    # unless ABACUS_SCREEN=power; importing the module does no I/O.
+    "abacus_core.tuning.power_screen",
+    # DU-021's registries and launchers do no I/O on import. Launchers write
+    # artifacts only when explicitly called, like tuning.v2_launch above.
+    "abacus_core.tuning.power_registry", "abacus_core.tuning.power_launch",
     "abacus_core.attribution",
     # Phase 3 as a one-time build (D-120): the as-of histories and Arm 1 graph the notebook used to
     # define inline, and the reader of their stored build. The reader opens only the store and the
@@ -193,8 +210,8 @@ class StarterNotebookTest(unittest.TestCase):
         self.assertEqual(missing, [])
 
     def test_python_export_matches_without_ipython(self):
-        from unittest import mock
         import warnings
+        from unittest import mock
 
         import nbformat
         from nbconvert import PythonExporter
@@ -260,6 +277,13 @@ class StarterNotebookTest(unittest.TestCase):
         cases = {
             "import abacus_core.materialize": ["abacus_core.materialize"],
             "import abacus_core.model.future_module": ["abacus_core.model.future_module"],
+            "import abacus_core.tuning.future_module": ["abacus_core.tuning.future_module"],
+            "import abacus_core.tuning.power_launch": [],
+            "from abacus_core.tuning.power_registry import build_v11_registry": [],
+            "from abacus_core.tuning import power_launch, power_registry": [],
+            "from abacus_core.tuning.cli import expected_context": [],
+            "from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access": [],
+            "from abacus_core.tuning import cli, freeze": [],
             "from abacus_core import derived": ["abacus_core.derived"],
             "from abacus_core import timing, materialize": ["abacus_core.materialize"],
             "from abacus_core.model import edges, tensors": [],
@@ -282,12 +306,19 @@ class StarterNotebookTest(unittest.TestCase):
             )
         for statement in ("from abacus_core import derived",
                           "import abacus_core.materialize",
+                          "import abacus_core.tuning.future_module",
                           "from abacus_core import timing, materialize"):
             with self.subTest(statement=statement):
                 result = run(statement)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("must only read its materialized CSV", result.stderr)
         for statement in ("from abacus_core import timing",
+                          "import abacus_core.tuning.power_launch",
+                          "from abacus_core.tuning.power_registry import build_v11_registry",
+                          "from abacus_core.tuning import power_launch, power_registry",
+                          "from abacus_core.tuning.cli import expected_context",
+                          "from abacus_core.tuning.freeze import load_frozen, require_frozen, require_test_graph_access",
+                          "from abacus_core.tuning import cli, freeze",
                           "from abacus_core.timing import TimingPolicy",
                           "from abacus_core.model.edges import build_edge_index"):
             with self.subTest(statement=statement):
@@ -592,7 +623,6 @@ class JointExecutionCellsTest(unittest.TestCase):
     def gate(self, rows, matrix=None):
         import dataclasses
         import json
-        import os
 
         from abacus_core.model.run_specs import enumerate_runs
 
@@ -811,7 +841,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                 mock.patch.object(controls, "write_rewire_report", write_rewire), \
                 mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen), \
                 mock.patch("abacus_core.tuning.graph.PairFamilyInputs", SimpleNamespace), \
-                mock.patch("abacus_core.tuning.graph.load_graph_definitions", lambda: {}), \
+                mock.patch("abacus_core.tuning.graph.load_graph_definitions", _empty_dict), \
                 mock.patch("abacus_core.tuning.graph.fixedb_keys_for", lambda _pair, _definitions: set()), \
                 mock.patch("abacus_core.tuning.graph.build_graphs_for_floors", built_floor_graphs), \
                 mock.patch("abacus_core.model.graph_parallel.parallel_map", lambda fn, keys, _workers: [fn(key) for key in keys]), \
@@ -1179,16 +1209,43 @@ class JointExecutionCellsTest(unittest.TestCase):
     def test_6a_always_builds_aux(self):
         import ast
 
+        from abacus_core.model.run_specs import enumerate_runs
+
         for cell_id in (SMOKE_CELL_ID, EXE_CELL_ID):
             with self.subTest(cell=cell_id):
                 tree = ast.parse(cell_source(cell_id))
                 calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == HELPER]
                 (keyword,) = [k for k in calls[0].keywords if k.arg == "auxiliary"]
                 self.assertIsInstance(keyword.value, (ast.Call, ast.Subscript))      # the labels themselves: never None, never conditional
+        smoke_guards = [
+            n for n in ast.walk(ast.parse(cell_source(SMOKE_CELL_ID)))
+            if isinstance(n, ast.If)
+            and any(
+                isinstance(c, ast.Call) and getattr(c.func, "id", "") in {"first_release_levels", "build_auxiliary_labels"}
+                for c in ast.walk(n)
+            )
+        ]
+        self.assertEqual(smoke_guards, [])                                           # smoke cell always builds t6a_aux and aux labels, even under sentinel
         guards = [n for n in ast.walk(ast.parse(cell_source(EXE_CELL_ID))) if isinstance(n, ast.If)
                   and any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "build_auxiliary_labels"
                           for c in ast.walk(n))]
-        self.assertEqual([ast.unparse(g.test) for g in guards], ["os.environ.get('ABACUS_6A_FULL') == '1'"])
+        self.assertEqual(
+            [ast.unparse(g.test) for g in guards],
+            ["os.environ.get('ABACUS_6A_FULL') == '1' and os.environ.get('ABACUS_6A_SENTINEL') != '1'"],
+        )
+
+        # With ABACUS_6A_SENTINEL=1, the 6a.EXE full-run branch is skipped while t6a_aux stays built;
+        # combining ABACUS_6A_FULL=1 and ABACUS_6A_SENTINEL=1 is rejected upfront by the authority cell.
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        seen, _, namespace, printed = self.drive({"ABACUS_6A_SENTINEL": "1"}, matrix)
+        self.assertIsNone(seen.specs)
+        self.assertEqual(seen.frames, [])
+        self.assertEqual(seen.built, [])
+        self.assertEqual(seen.aux_calls, [])
+        self.assertIn("6a.EXE: skipped", printed)
+        self.assertIsNotNone(namespace["t6a_aux"])
+        with self.assertRaisesRegex(ValueError, "ABACUS_6A_SENTINEL"):
+            self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1", **FROZEN}, matrix)
 
     def test_6a_aux_labels_built_before_the_fork(self):
         from abacus_core.model.run_specs import enumerate_runs
@@ -1211,8 +1268,7 @@ class JointExecutionCellsTest(unittest.TestCase):
     def test_the_run_reports_exclusions_and_rank_deficient_folds(self):
         import json
 
-        from abacus_core.model.run_specs import CASES, enumerate_runs
-        from abacus_core.seeding import SEEDS
+        from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0,)))
         with tempfile.TemporaryDirectory() as directory:
@@ -1331,7 +1387,10 @@ class JointExecutionCellsTest(unittest.TestCase):
         from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
-        short = lambda path, *, freeze_digest: SimpleNamespace(panel=pd.DataFrame({"fold_id": []}))
+
+        def short(path, *, freeze_digest):
+            return SimpleNamespace(panel=pd.DataFrame({"fold_id": []}))
+
         with self.assertRaisesRegex(RuntimeError, "stored panel holds 0 rows"):
             self.with_root(FROZEN, matrix, overrides={"read_panel": short})
 
@@ -1441,7 +1500,7 @@ class JointExecutionCellsTest(unittest.TestCase):
 
     BUNDLE_KEY = (33, 4)                                   # a fixed-b (n, L) key only discovery can supply
 
-    def run_bundle_cell(self, final_edges):
+    def run_bundle_cell(self, final_edges, *, screen=None, graph_workers=1, parallel=None, extra_patches=None):
         """Run 6a.PREGATE2-run on two planted folds; returns the keys the reference cache was built for."""
         import collections
         from unittest import mock
@@ -1466,7 +1525,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                                          final_edges=[("a", "b"), ("b", "c")]) for f in (15, 20, DF_FLOOR))
 
         namespace = {
-            "time": __import__("time"), "pd": pd, "HORIZONS": horizons, "GRAPH_WORKERS": 1, "fixedb_reference": "fixed-b",
+            "time": __import__("time"), "pd": pd, "HORIZONS": horizons, "GRAPH_WORKERS": graph_workers, "fixedb_reference": "fixed-b",
             "FIXEDB_REF": {}, "CPI_NODE": "a", "t312_nodes": ["a", "b", "c"], "t312_overlap": (), "t312_folds": folds,
             "t312_d_by_fold": collections.defaultdict(str), "t312_z_by_fold": collections.defaultdict(str),
             "FINAL_EDGES": final_edges, "month_ends": [0, 1], "t423_frame": lambda _m: (None,),
@@ -1477,13 +1536,13 @@ class JointExecutionCellsTest(unittest.TestCase):
         }
         patches = {
             "abacus_core.tuning.graph.PairFamilyInputs": SimpleNamespace,
-            "abacus_core.tuning.graph.load_graph_definitions": lambda: {},
+            "abacus_core.tuning.graph.load_graph_definitions": _empty_dict,
             "abacus_core.tuning.graph.fixedb_keys_for": lambda _pair, _definitions: frozenset({key}),
             "abacus_core.tuning.graph.build_graphs_for_floors": graphs,
             "abacus_core.tuning.protocol.FIRST_TEST_FOLD_ID": 2,
-            "abacus_core.model.graph_parallel.parallel_map": lambda fn, items, _workers: [fn(i) for i in items],
+            "abacus_core.model.graph_parallel.parallel_map": parallel or (lambda fn, items, _workers: [fn(i) for i in items]),
             "abacus_core.model.graph_parallel.build_fixedb_refs": refs,
-            "abacus_core.model.graph_parallel.environment_record": lambda: {},
+            "abacus_core.model.graph_parallel.environment_record": _empty_dict,
             "abacus_core.model.walkforward.map_forked": lambda fn, items, _workers: [None for _ in items],
             "abacus_core.tuning.bundle.fold_graph_from_record": lambda record, _nodes: record,
             "abacus_core.tuning.bundle.write_bundle": lambda *_a, **_k: "digest",
@@ -1492,9 +1551,12 @@ class JointExecutionCellsTest(unittest.TestCase):
             "abacus_core.tuning.providers.CanonicalInputs": SimpleNamespace,
         }
         with contextlib.ExitStack() as stack:
-            for target, value in patches.items():
+            for target, value in {**patches, **(extra_patches or {})}.items():
                 stack.enter_context(mock.patch(target, value))
-            run_cell("pregate2-run", {"ABACUS_6A_BUNDLE": "/out", "ABACUS_6A_COMMIT": "c" * 40}, namespace)
+            environment = {"ABACUS_6A_BUNDLE": "/out", "ABACUS_6A_COMMIT": "c" * 40}
+            if screen is not None:
+                environment["ABACUS_6A_SCREEN"] = screen
+            run_cell("pregate2-run", environment, namespace)
         return ref_keys, built_for
 
     def test_the_bundle_cell_discovers_fixedb_keys_before_the_read_only_build(self):
@@ -1509,6 +1571,63 @@ class JointExecutionCellsTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.run_bundle_cell(disagree)
 
+    def test_the_power_bundle_cell_builds_every_graph_on_the_graph_workers(self):
+        calls, built, written, inside = [], [], [], [False]
+
+        def recorder(fn, items, workers):
+            calls.append((workers, list(items)))
+            inside[0] = True
+            try:
+                return [fn(i) for i in items]
+            finally:
+                inside[0] = False
+
+        def fake_build(pair, _definitions):
+            self.assertTrue(
+                inside[0], "build_power_graphs_for_floors must be called from inside parallel_map",
+            )
+            built.append((pair.horizon, pair.fold.fold_id))
+            return tuple(
+                SimpleNamespace(
+                    floor=floor, horizon=pair.horizon, fold_id=pair.fold.fold_id,
+                    final_edges=[("a", "b")],
+                )
+                for floor in (15, 20, 30)
+            )
+
+        def fake_write(_inputs, records, *_args, **_kwargs):
+            written.extend((r.horizon, r.fold_id, r.floor) for r in records)
+            return "digest"
+
+        def forbid_single(*_args, **_kwargs):
+            raise AssertionError("power bundle must use build_power_graphs_for_floors")
+
+        self.run_bundle_cell(
+            {}, screen="power", graph_workers=7, parallel=recorder,
+            extra_patches={
+                "abacus_core.tuning.power_screen.build_power_graphs_for_floors": fake_build,
+                "abacus_core.tuning.power_screen.build_power_graph": forbid_single,
+                "abacus_core.tuning.bundle.write_bundle": fake_write,
+            },
+        )
+
+        self.assertEqual(len(calls), 1)
+        workers, items = calls[0]
+        self.assertEqual(workers, 7)
+        self.assertEqual(items, [(h, i) for h in (1, 3) for i in range(2)])
+        self.assertEqual(built, [(h, i) for h in (1, 3) for i in range(2)])
+        self.assertEqual(written, [(h, i, f) for h in (1, 3) for i in range(2) for f in (15, 20, 30)])
+
+    def test_the_power_test_branch_prebuilds_its_graphs_on_the_graph_workers(self):
+        source = cell_source("t6a-exe-run")
+        branch = source.index('if T6A_SCREEN == "power" and T6A_PERIOD == "test":')
+        launch = source.index("t6a_full = t6a_launch(", branch)
+        body = source[branch:launch]
+        self.assertIn("t6a_power_jobs, GRAPH_WORKERS", body)
+        self.assertIn("parallel_map(", body)
+        # DU-015: no test p-value before the launcher's feasibility gate, which runs before its first callback.
+        self.assertGreater(body.index("parallel_map("), body.index("def t6a_build_power_graph("))
+
 
 class ComparisonRunCellTest(unittest.TestCase):
     """The 6a.2.4-run cell counts coverage over the registered (fold_id, h, origin) set, per period."""
@@ -1519,7 +1638,11 @@ class ComparisonRunCellTest(unittest.TestCase):
         import numpy as np
 
         from abacus_core.benchmarks.harness import (
-            comparison_table, coverage_table, describe_missing, headline_table, split_validation_test,
+            comparison_table,
+            coverage_table,
+            describe_missing,
+            headline_table,
+            split_validation_test,
         )
 
         folds = h2_folds(3)
@@ -1648,6 +1771,17 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
 
         with self.assertRaisesRegex(oos.FreezeViolation, "stale freeze"):
             test_period({"ABACUS_6A_FULL": "1", **FROZEN}, refuse)
+
+        calls.clear()
+        self.assertFalse(test_period({"ABACUS_6A_SENTINEL": "1"}))
+        self.assertEqual(calls, [])
+        for combo in (
+            {"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1", **FROZEN},
+            {"ABACUS_6A_FULL": "1", "ABACUS_6A_SENTINEL": "1"},
+        ):
+            with self.subTest(combo=sorted(combo)), self.assertRaisesRegex(ValueError, "ABACUS_6A_SENTINEL"):
+                test_period(combo)
+        self.assertEqual(calls, [])
 
     def test_every_benchmark_refits_its_test_folds_only_with_the_test_authority(self):
         import ast
@@ -1977,14 +2111,13 @@ class ArmControlCellsTest(unittest.TestCase):
         ), mock.patch(
             "abacus_core.tuning.oos.load_authority",
             return_value=(SimpleNamespace(freeze_digest="f" * 64), None),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "no rewire report"):
-                run_standalone_cell(ATTRIBUTION_CELL_ID, {
-                    "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
-                    "ABACUS_6A_ARM1_ROOTS": "arm1-root",
-                    "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
-                    "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
-                })
+        ), self.assertRaisesRegex(RuntimeError, "no rewire report"):
+            run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
+                "ABACUS_6A_ARM1_ROOTS": "arm1-root",
+                "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
+            })
 
     def test_the_attribution_cell_reads_a_recorded_control_root(self):
         # A recorded control run's root cannot be ABACUS_6A_ROOT: the 6a-root cell refuses one that exists.

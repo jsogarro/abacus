@@ -53,7 +53,7 @@ import random
 import re
 import struct
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 from pathlib import Path
 from typing import Final, NamedTuple, cast
@@ -65,7 +65,12 @@ from torch import Tensor
 
 from ..experiment_contracts import ContractViolation, EdgeSet, last_label_eligible_origin
 from ..model.artefacts import iter_fits, read_fit
-from ..model.edges import EdgeIndex, EdgeKey, build_edge_index
+from ..model.edges import (
+    RELATION_MACRO_TO_MACRO,
+    EdgeIndex,
+    EdgeKey,
+    build_edge_index,
+)
 from ..model.run_specs import RunSpec
 from ..model.walkforward import ZERO_GRAPH_ARM
 from ..timing import FoldWindow
@@ -74,6 +79,8 @@ from .registry import DF_FLOORS, GRANGER_LAG_COUNT
 
 __all__ = (
     "REWIRE_NAMESPACE",
+    "POWER_REWIRE_NAMESPACE_RELATION_1",
+    "combine_typed_edge_index",
     "ATTEMPTS_PER_EDGE",
     "MIN_ATTEMPTS",
     "CHOSEN_ATTEMPT_BUDGET",
@@ -104,6 +111,9 @@ __all__ = (
 #: Versioned seed namespace.  Changing the algorithm must bump this string so
 #: a re-run never silently reproduces a different draw under the same name.
 REWIRE_NAMESPACE: Final = "abacus-arm4-rewire-v1"
+
+#: Arm 4 rewire of DU-015 relation-1 edges. Relation 0 keeps ``REWIRE_NAMESPACE``.
+POWER_REWIRE_NAMESPACE_RELATION_1: Final = "abacus-arm4-rewire-v1-relation1"
 
 #: STOP-2b's choice, as ``(attempts per edge, floor)``.  The plateau test in
 #: ``tests/shared/test_tuning_controls.py`` recomputes the budget ladder on
@@ -517,6 +527,70 @@ def digest_of_graph(
     return digest.hexdigest()
 
 
+def combine_typed_edge_index(
+    edges_by_relation: Mapping[int, Sequence[Edge]],
+    template: EdgeSet,
+    node_ids: Sequence[str],
+) -> EdgeIndex:
+    """Build each relation with ``build_edge_index``, concatenate, re-sort.
+
+    A repeated ``(source, target)`` across relations raises, matching
+    :func:`digest_of_graph`. The original screen still calls
+    ``build_edge_index`` once with a single relation.
+    """
+    nodes = tuple(str(node) for node in node_ids)
+    parts: list[EdgeIndex] = []
+    seen: set[Edge] = set()
+    for relation, pairs in sorted(edges_by_relation.items()):
+        if type(relation) is not int or relation < 0:
+            raise ContractViolation(f"relation {relation!r} is not a non-negative integer")
+        ordered = tuple((str(source), str(target)) for source, target in pairs)
+        for pair in ordered:
+            if pair in seen:
+                raise ContractViolation(
+                    f"fold {template.fold_id}: duplicate edge {pair[0]}->{pair[1]}"
+                )
+            seen.add(pair)
+        subset = replace(template, edges=ordered)
+        parts.append(build_edge_index(subset, nodes, relation=relation))
+    if not parts:
+        empty = replace(template, edges=())
+        return build_edge_index(empty, nodes, relation=RELATION_MACRO_TO_MACRO)
+
+    columns: list[tuple[int, int, int, float]] = []
+    for part in parts:
+        for index in range(int(part.edge_index.shape[1])):
+            source = int(part.edge_index[0, index])
+            target = int(part.edge_index[1, index])
+            columns.append(
+                (
+                    source,
+                    target,
+                    int(part.edge_type[index]),
+                    float(part.edge_weight[index]),
+                )
+            )
+    columns.sort(key=lambda row: (row[0], row[1]))
+    if not columns:
+        edge_index = torch.zeros((2, 0), dtype=torch.int64)
+        types = torch.zeros((0,), dtype=torch.int64)
+        weights = torch.zeros((0,), dtype=torch.float32)
+    else:
+        edge_index = torch.tensor(
+            [[row[0] for row in columns], [row[1] for row in columns]],
+            dtype=torch.int64,
+        )
+        types = torch.tensor([row[2] for row in columns], dtype=torch.int64)
+        weights = torch.tensor([row[3] for row in columns], dtype=torch.float32)
+    return EdgeIndex(
+        key=parts[0].key,
+        node_ids=nodes,
+        edge_index=edge_index,
+        edge_type=types,
+        edge_weight=weights,
+    )
+
+
 def empty_graph(node_ids: Sequence[str], horizon: int, fold_id: int, floor: int) -> EdgeIndex:
     """Arm 5's canonical empty graph: ``edge_index`` ``[2, 0]``, ``edge_type`` ``[0]``.
 
@@ -591,6 +665,7 @@ def control_graph(
     source_fallback: bool = False,
     admissible: Sequence[Edge] = (),
     attempt_budget: int | None = None,
+    relation_sources: Mapping[int, EdgeSet] | None = None,
 ) -> ControlGraph:
     """Arm 4's rewired graph or Arm 5's empty graph, with its provenance.
 
@@ -599,6 +674,10 @@ def control_graph(
     ``source_fallback`` records the ``GraphRecord`` fallback flag, which is not
     an ``EdgeSet`` field.  Arm 5 ignores the source and records the zero-graph
     status.  Arm 1 is not a control and is refused.
+
+    ``relation_sources`` is the power-screen path: one ``EdgeSet`` per relation.
+    The original-screen path and report keys are unchanged when it is omitted
+    or when relation 1 is empty.
     """
     nodes = tuple(str(node) for node in node_ids)
     if arm == "arm5":
@@ -629,6 +708,21 @@ def control_graph(
         raise ContractViolation("control_graph accepts only arm4 and arm5")
     if source is None or source_edge_index is None:
         raise ContractViolation("arm4 needs the Arm 1 source EdgeSet and EdgeIndex")
+    if relation_sources is not None:
+        relation_1 = relation_sources.get(1)
+        if relation_1 is not None and relation_1.edges:
+            return _control_graph_power(
+                source=source,
+                source_edge_index=source_edge_index,
+                relation_sources=relation_sources,
+                node_ids=nodes,
+                horizon=horizon,
+                fold_id=fold_id,
+                floor=floor,
+                source_fallback=source_fallback,
+                admissible=admissible,
+                attempt_budget=attempt_budget,
+            )
     rewired = rewire_edges(
         source, nodes, admissible, floor=floor, attempt_budget=attempt_budget,
     )
@@ -658,6 +752,88 @@ def control_graph(
         "empty_graph": False,
     }
     return ControlGraph(arm=arm, edge_index=rewired.edge_index, report=report)
+
+
+def _relation_block(result: RewireResult) -> dict[str, object]:
+    return {
+        "seed": result.seed,
+        "attempts": result.attempts,
+        "accepted": result.accepted,
+        "changed_edges": result.changed_edges,
+        "degenerate": result.degenerate,
+    }
+
+
+def _control_graph_power(
+    *,
+    source: EdgeSet,
+    source_edge_index: EdgeIndex,
+    relation_sources: Mapping[int, EdgeSet],
+    node_ids: tuple[str, ...],
+    horizon: int,
+    fold_id: int,
+    floor: int,
+    source_fallback: bool,
+    admissible: Sequence[Edge],
+    attempt_budget: int | None,
+) -> ControlGraph:
+    """Per-relation Arm 4 rewire for the power screen."""
+    if 0 not in relation_sources or 1 not in relation_sources:
+        raise ContractViolation("the power-screen rewire needs relation 0 and relation 1 sources")
+    rel0 = relation_sources[0]
+    rel1 = relation_sources[1]
+    family = tuple((str(pair[0]), str(pair[1])) for pair in admissible)
+    rel1_pairs = frozenset((str(edge[0]), str(edge[1])) for edge in rel1.edges)
+    admissible_0 = [pair for pair in family if pair not in rel1_pairs]
+    rewired_0 = rewire_edges(
+        rel0, node_ids, admissible_0, floor=floor, attempt_budget=attempt_budget,
+        namespace=REWIRE_NAMESPACE,
+    )
+    rewired_0_pairs = frozenset(rewired_0.edges)
+    admissible_1 = [pair for pair in family if pair not in rewired_0_pairs]
+    rewired_1 = rewire_edges(
+        rel1, node_ids, admissible_1, floor=floor, attempt_budget=attempt_budget,
+        namespace=POWER_REWIRE_NAMESPACE_RELATION_1,
+    )
+    combined = combine_typed_edge_index(
+        {0: rewired_0.edges, 1: rewired_1.edges},
+        replace(source, edges=rewired_0.edges + rewired_1.edges, estimator="rewired", arm="arm4"),
+        node_ids,
+    )
+    source_pairs = set(rel0.edges) | set(rel1.edges)
+    rewired_pairs = set(rewired_0.edges) | set(rewired_1.edges)
+    changed_edges = len(source_pairs - rewired_pairs)
+    changed_fraction = changed_edges / len(source_pairs) if source_pairs else 0.0
+    report: dict[str, object] = {
+        "arm": "arm4",
+        "horizon": horizon,
+        "fold_id": fold_id,
+        "floor": floor,
+        "source_estimator": source.estimator,
+        "source_fallback": bool(source_fallback),
+        "source_lag_order": source.lag_order,
+        "source_excluded_pairs": [list(pair) for pair in sorted(source.excluded_pairs)],
+        "source_graph_digest": digest_of_graph(
+            source_edge_index.edge_index, source_edge_index.edge_type, node_ids,
+        ),
+        "rewired_graph_digest": digest_of_graph(
+            combined.edge_index, combined.edge_type, node_ids,
+        ),
+        "seed": rewired_0.seed,
+        "attempt_budget": rewired_0.attempt_budget + rewired_1.attempt_budget,
+        "attempts": rewired_0.attempts + rewired_1.attempts,
+        "accepted": rewired_0.accepted + rewired_1.accepted,
+        "changed_edges": changed_edges,
+        "changed_fraction": changed_fraction,
+        "degenerate": bool(rewired_0.degenerate and rewired_1.degenerate),
+        "low_change": changed_fraction < LOW_CHANGE_THRESHOLD,
+        "empty_graph": False,
+        "relations": {
+            "0": _relation_block(rewired_0),
+            "1": _relation_block(rewired_1),
+        },
+    }
+    return ControlGraph(arm="arm4", edge_index=combined, report=report)
 
 
 def write_rewire_report(

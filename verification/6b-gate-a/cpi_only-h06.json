@@ -1,0 +1,533 @@
+{
+  "alpha": 0.1,
+  "arm": "arm1",
+  "case": "cpi_only",
+  "descriptive": false,
+  "gate": {
+    "alpha": 0.1,
+    "horizon": 6,
+    "pairs": [
+      {
+        "benchmark_id": "matched_random_walk",
+        "gw_estimable": true,
+        "gw_verdict": "inconclusive",
+        "mase_available": true,
+        "mase_improvement": true,
+        "paired_observations": 185,
+        "reasons": [
+          "gw_inconclusive"
+        ],
+        "required_origins": 192
+      },
+      {
+        "benchmark_id": "atkeson_ohanian",
+        "gw_estimable": true,
+        "gw_verdict": "inconclusive",
+        "mase_available": true,
+        "mase_improvement": true,
+        "paired_observations": 185,
+        "reasons": [
+          "gw_inconclusive"
+        ],
+        "required_origins": 192
+      },
+      {
+        "benchmark_id": "seasonal_naive",
+        "gw_estimable": true,
+        "gw_verdict": "inconclusive",
+        "mase_available": true,
+        "mase_improvement": false,
+        "paired_observations": 185,
+        "reasons": [
+          "no_mase_improvement",
+          "gw_inconclusive"
+        ],
+        "required_origins": 192
+      },
+      {
+        "benchmark_id": "bridge",
+        "gw_estimable": true,
+        "gw_verdict": "inconclusive",
+        "mase_available": true,
+        "mase_improvement": false,
+        "paired_observations": 185,
+        "reasons": [
+          "no_mase_improvement",
+          "gw_inconclusive"
+        ],
+        "required_origins": 192
+      },
+      {
+        "benchmark_id": "sarima",
+        "gw_estimable": true,
+        "gw_verdict": "inconclusive",
+        "mase_available": true,
+        "mase_improvement": false,
+        "paired_observations": 185,
+        "reasons": [
+          "no_mase_improvement",
+          "gw_inconclusive"
+        ],
+        "required_origins": 192
+      },
+      {
+        "benchmark_id": "xgboost",
+        "gw_estimable": true,
+        "gw_verdict": "inconclusive",
+        "mase_available": true,
+        "mase_improvement": true,
+        "paired_observations": 185,
+        "reasons": [
+          "gw_inconclusive"
+        ],
+        "required_origins": 192
+      }
+    ],
+    "reasons": [],
+    "scope": "panel/test/cpi_only/arm1/h=6",
+    "status": "fail",
+    "synthetic": false
+  },
+  "gating": true,
+  "horizon": 6,
+  "identity": {
+    "benchmark_freeze_digest": "04d35221aac91f2c7295c53b78af24917a3580a56dcbfdb2f43450931f2864fe",
+    "benchmark_panel": {
+      "code_commit": "755d99a55568d2341ec603f2639733807430ec48",
+      "freeze_digest": "04d35221aac91f2c7295c53b78af24917a3580a56dcbfdb2f43450931f2864fe",
+      "mase_reference_digest": "2a6d96391981f13b63dd53f0f14c29deabad0150b2a803b3ed2442a8fd842f02",
+      "mask_digest": "e43996320516144327c62e54535f7b00031028d041e48a76a602b7a2bd0aef1a",
+      "panel_digest": "7d1e7e9e9fd40367ccd775cdc2282262ceb83313b1803721316a3e759bc10d31",
+      "period": "test",
+      "rows": 4608,
+      "target_digest": "8929f5021c9d7b66b7b7b66dadf6adcca9a0fb733616884748c42718067b2c89"
+    },
+    "code_commit": "4d8a1b6b874b6b46e542f82154dd3e116ac3dbf3",
+    "code_digest": "35760c2967b604a88a1cc04dc7d98f0b4ca2a57ead59a30d0744e39b914c90e9",
+    "model_panel": {
+      "code_commit": "755d99a55568d2341ec603f2639733807430ec48",
+      "freeze_digest": "edfda81aac6793ba1289bdf401672a81b6ecde40fd1dea8b4705cd3193f6b0f3",
+      "mase_reference_digest": "2a6d96391981f13b63dd53f0f14c29deabad0150b2a803b3ed2442a8fd842f02",
+      "mask_digest": "f76679844c7d3c9b69ffc76b65d0be7f83d791d23ec6273fe2e5b2ce4e1edb1b",
+      "panel_digest": "a009c12f130c4c4faf4d4aa0441eee30f22b780c005bc523c868d95ea6f120aa",
+      "period": "test",
+      "rows": 1528,
+      "target_digest": "fa542bc713981b2a40640db68f0e14f1ae6f7ad63840a2ea57041ede79486636"
+    },
+    "notebook_cell": "t6b21-run",
+    "tuning_freeze_digest": "edfda81aac6793ba1289bdf401672a81b6ecde40fd1dea8b4705cd3193f6b0f3"
+  },
+  "model_id": "stgnn",
+  "pairs": [
+    {
+      "benchmark_covered": 185,
+      "benchmark_id": "matched_random_walk",
+      "benchmark_mase_mean": 0.8506612714494074,
+      "benchmark_mase_median": 0.7142755423068341,
+      "benchmark_own_coverage": 185,
+      "benchmark_own_mase_mean": 0.8506612714494074,
+      "benchmark_own_mase_median": 0.7142755423068341,
+      "calendar_gap_count": 1,
+      "calendar_span_months": 186,
+      "horizon": 6,
+      "missing_benchmark_keys": 7,
+      "missing_fold_ids": [
+        101,
+        102,
+        103
+      ],
+      "missing_model_keys": 7,
+      "model_covered": 185,
+      "model_id": "stgnn",
+      "model_mase_mean": 0.8086524035901185,
+      "model_mase_median": 0.4493629019755505,
+      "model_own_coverage": 185,
+      "model_own_mase_mean": 0.8086524035901185,
+      "model_own_mase_median": 0.4493629019755505,
+      "notes": [
+        "calendar_gaps:1",
+        "incomplete_folds:3"
+      ],
+      "paired_observations": 185,
+      "required_origins": 192,
+      "sample_id": "c3a38555d7bf4c553c1100da12053cda8b7fd9d396d675470a1b1c1265a9102b",
+      "statistics": {
+        "giacomini_white": {
+          "alpha": 0.1,
+          "benchmark_id": "matched_random_walk",
+          "degrees_of_freedom": null,
+          "hac_lags": 5,
+          "horizon": 6,
+          "long_run_variance": 2902.9300613706946,
+          "loss": "squared_error",
+          "mean_differential": -0.19512233075810387,
+          "mean_squared_loss_difference": -0.19512233075810387,
+          "model_id": "stgnn",
+          "n_eff": 30.833333333333332,
+          "n_obs": 185,
+          "p_value": 0.9635101824490877,
+          "reason": null,
+          "reference": "fixed_b_two_sided",
+          "role": "primary",
+          "signed_statistic": -0.049257748031745756,
+          "significant": false,
+          "statistic": "giacomini_white",
+          "status": "estimable",
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "benchmark_covered": 185,
+      "benchmark_id": "atkeson_ohanian",
+      "benchmark_mase_mean": 0.6595433231894667,
+      "benchmark_mase_median": 0.47500439492017266,
+      "benchmark_own_coverage": 185,
+      "benchmark_own_mase_mean": 0.6595433231894667,
+      "benchmark_own_mase_median": 0.47500439492017266,
+      "calendar_gap_count": 1,
+      "calendar_span_months": 186,
+      "horizon": 6,
+      "missing_benchmark_keys": 7,
+      "missing_fold_ids": [
+        101,
+        102,
+        103
+      ],
+      "missing_model_keys": 7,
+      "model_covered": 185,
+      "model_id": "stgnn",
+      "model_mase_mean": 0.8086524035901185,
+      "model_mase_median": 0.4493629019755505,
+      "model_own_coverage": 185,
+      "model_own_mase_mean": 0.8086524035901185,
+      "model_own_mase_median": 0.4493629019755505,
+      "notes": [
+        "calendar_gaps:1",
+        "incomplete_folds:3"
+      ],
+      "paired_observations": 185,
+      "required_origins": 192,
+      "sample_id": "c3a38555d7bf4c553c1100da12053cda8b7fd9d396d675470a1b1c1265a9102b",
+      "statistics": {
+        "giacomini_white": {
+          "alpha": 0.1,
+          "benchmark_id": "atkeson_ohanian",
+          "degrees_of_freedom": null,
+          "hac_lags": 5,
+          "horizon": 6,
+          "long_run_variance": 2450.211007545194,
+          "loss": "squared_error",
+          "mean_differential": 3.799575947290798,
+          "mean_squared_loss_difference": 3.799575947290798,
+          "model_id": "stgnn",
+          "n_eff": 30.833333333333332,
+          "n_obs": 185,
+          "p_value": 0.327118364408178,
+          "reason": null,
+          "reference": "fixed_b_two_sided",
+          "role": "primary",
+          "signed_statistic": 1.044045078895495,
+          "significant": false,
+          "statistic": "giacomini_white",
+          "status": "estimable",
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "benchmark_covered": 185,
+      "benchmark_id": "seasonal_naive",
+      "benchmark_mase_mean": 0.6611086574096129,
+      "benchmark_mase_median": 0.4126834340006762,
+      "benchmark_own_coverage": 185,
+      "benchmark_own_mase_mean": 0.6611086574096129,
+      "benchmark_own_mase_median": 0.4126834340006762,
+      "calendar_gap_count": 1,
+      "calendar_span_months": 186,
+      "horizon": 6,
+      "missing_benchmark_keys": 7,
+      "missing_fold_ids": [
+        101,
+        102,
+        103
+      ],
+      "missing_model_keys": 7,
+      "model_covered": 185,
+      "model_id": "stgnn",
+      "model_mase_mean": 0.8086524035901185,
+      "model_mase_median": 0.4493629019755505,
+      "model_own_coverage": 185,
+      "model_own_mase_mean": 0.8086524035901185,
+      "model_own_mase_median": 0.4493629019755505,
+      "notes": [
+        "calendar_gaps:1",
+        "incomplete_folds:3"
+      ],
+      "paired_observations": 185,
+      "required_origins": 192,
+      "sample_id": "c3a38555d7bf4c553c1100da12053cda8b7fd9d396d675470a1b1c1265a9102b",
+      "statistics": {
+        "giacomini_white": {
+          "alpha": 0.1,
+          "benchmark_id": "seasonal_naive",
+          "degrees_of_freedom": null,
+          "hac_lags": 5,
+          "horizon": 6,
+          "long_run_variance": 2636.265376279165,
+          "loss": "squared_error",
+          "mean_differential": 3.544310281071392,
+          "mean_squared_loss_difference": 3.544310281071392,
+          "model_id": "stgnn",
+          "n_eff": 30.833333333333332,
+          "n_obs": 185,
+          "p_value": 0.37697811510942447,
+          "reason": null,
+          "reference": "fixed_b_two_sided",
+          "role": "primary",
+          "signed_statistic": 0.9389079920025206,
+          "significant": false,
+          "statistic": "giacomini_white",
+          "status": "estimable",
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "benchmark_covered": 185,
+      "benchmark_id": "bridge",
+      "benchmark_mase_mean": 0.7726858655149758,
+      "benchmark_mase_median": 0.391866210774969,
+      "benchmark_own_coverage": 185,
+      "benchmark_own_mase_mean": 0.7726858655149758,
+      "benchmark_own_mase_median": 0.391866210774969,
+      "calendar_gap_count": 1,
+      "calendar_span_months": 186,
+      "horizon": 6,
+      "missing_benchmark_keys": 7,
+      "missing_fold_ids": [
+        101,
+        102,
+        103
+      ],
+      "missing_model_keys": 7,
+      "model_covered": 185,
+      "model_id": "stgnn",
+      "model_mase_mean": 0.8086524035901185,
+      "model_mase_median": 0.4493629019755505,
+      "model_own_coverage": 185,
+      "model_own_mase_mean": 0.8086524035901185,
+      "model_own_mase_median": 0.4493629019755505,
+      "notes": [
+        "calendar_gaps:1",
+        "incomplete_folds:3"
+      ],
+      "paired_observations": 185,
+      "required_origins": 192,
+      "sample_id": "c3a38555d7bf4c553c1100da12053cda8b7fd9d396d675470a1b1c1265a9102b",
+      "statistics": {
+        "giacomini_white": {
+          "alpha": 0.1,
+          "benchmark_id": "bridge",
+          "degrees_of_freedom": null,
+          "hac_lags": 5,
+          "horizon": 6,
+          "long_run_variance": 299.1613322378577,
+          "loss": "squared_error",
+          "mean_differential": -0.3763395716392985,
+          "mean_squared_loss_difference": -0.3763395716392985,
+          "model_id": "stgnn",
+          "n_eff": 30.833333333333332,
+          "n_obs": 185,
+          "p_value": 0.7792961035194824,
+          "reason": null,
+          "reference": "fixed_b_two_sided",
+          "role": "primary",
+          "signed_statistic": -0.29594637256384165,
+          "significant": false,
+          "statistic": "giacomini_white",
+          "status": "estimable",
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "benchmark_covered": 185,
+      "benchmark_id": "sarima",
+      "benchmark_mase_mean": 0.6466180873666019,
+      "benchmark_mase_median": 0.4150814344160939,
+      "benchmark_own_coverage": 185,
+      "benchmark_own_mase_mean": 0.6466180873666019,
+      "benchmark_own_mase_median": 0.4150814344160939,
+      "calendar_gap_count": 1,
+      "calendar_span_months": 186,
+      "horizon": 6,
+      "missing_benchmark_keys": 7,
+      "missing_fold_ids": [
+        101,
+        102,
+        103
+      ],
+      "missing_model_keys": 7,
+      "model_covered": 185,
+      "model_id": "stgnn",
+      "model_mase_mean": 0.8086524035901185,
+      "model_mase_median": 0.4493629019755505,
+      "model_own_coverage": 185,
+      "model_own_mase_mean": 0.8086524035901185,
+      "model_own_mase_median": 0.4493629019755505,
+      "notes": [
+        "calendar_gaps:1",
+        "incomplete_folds:3"
+      ],
+      "paired_observations": 185,
+      "required_origins": 192,
+      "sample_id": "c3a38555d7bf4c553c1100da12053cda8b7fd9d396d675470a1b1c1265a9102b",
+      "statistics": {
+        "clark_west": {
+          "alpha": 0.1,
+          "benchmark_id": "sarima",
+          "degrees_of_freedom": null,
+          "hac_lags": 5,
+          "horizon": 6,
+          "long_run_variance": 625.4820098610414,
+          "loss": "squared_error",
+          "mean_differential": -1.2704880856946503,
+          "mean_squared_loss_difference": 3.430376293012138,
+          "model_id": "stgnn",
+          "n_eff": 30.833333333333332,
+          "n_obs": 185,
+          "p_value": 0.7552027324074768,
+          "reason": null,
+          "reference": "normal_upper_tail",
+          "role": "supplementary",
+          "signed_statistic": -0.6909538632608838,
+          "significant": false,
+          "statistic": "clark_west",
+          "status": "estimable",
+          "verdict": "inconclusive"
+        },
+        "giacomini_white": {
+          "alpha": 0.1,
+          "benchmark_id": "sarima",
+          "degrees_of_freedom": null,
+          "hac_lags": 5,
+          "horizon": 6,
+          "long_run_variance": 1029.6145684029946,
+          "loss": "squared_error",
+          "mean_differential": 3.430376293012138,
+          "mean_squared_loss_difference": 3.430376293012138,
+          "model_id": "stgnn",
+          "n_eff": 30.833333333333332,
+          "n_obs": 185,
+          "p_value": 0.17853410732946334,
+          "reason": null,
+          "reference": "fixed_b_two_sided",
+          "role": "primary",
+          "signed_statistic": 1.4540866495347702,
+          "significant": false,
+          "statistic": "giacomini_white",
+          "status": "estimable",
+          "verdict": "inconclusive"
+        }
+      }
+    },
+    {
+      "benchmark_covered": 185,
+      "benchmark_id": "xgboost",
+      "benchmark_mase_mean": 0.7157867540219707,
+      "benchmark_mase_median": 0.45386340331423514,
+      "benchmark_own_coverage": 185,
+      "benchmark_own_mase_mean": 0.7157867540219707,
+      "benchmark_own_mase_median": 0.45386340331423514,
+      "calendar_gap_count": 1,
+      "calendar_span_months": 186,
+      "horizon": 6,
+      "missing_benchmark_keys": 7,
+      "missing_fold_ids": [
+        101,
+        102,
+        103
+      ],
+      "missing_model_keys": 7,
+      "model_covered": 185,
+      "model_id": "stgnn",
+      "model_mase_mean": 0.8086524035901185,
+      "model_mase_median": 0.4493629019755505,
+      "model_own_coverage": 185,
+      "model_own_mase_mean": 0.8086524035901185,
+      "model_own_mase_median": 0.4493629019755505,
+      "notes": [
+        "calendar_gaps:1",
+        "incomplete_folds:3"
+      ],
+      "paired_observations": 185,
+      "required_origins": 192,
+      "sample_id": "c3a38555d7bf4c553c1100da12053cda8b7fd9d396d675470a1b1c1265a9102b",
+      "statistics": {
+        "diebold_mariano_hln": {
+          "alpha": 0.1,
+          "benchmark_id": "xgboost",
+          "degrees_of_freedom": null,
+          "hac_lags": null,
+          "horizon": 6,
+          "long_run_variance": null,
+          "loss": "squared_error",
+          "mean_differential": null,
+          "mean_squared_loss_difference": null,
+          "model_id": "stgnn",
+          "n_eff": null,
+          "n_obs": 185,
+          "p_value": null,
+          "reason": "irregular_hln_sample",
+          "reference": "student_t_two_sided",
+          "role": "supplementary",
+          "signed_statistic": null,
+          "significant": null,
+          "statistic": "diebold_mariano_hln",
+          "status": "not_estimable",
+          "verdict": "not_estimable"
+        },
+        "giacomini_white": {
+          "alpha": 0.1,
+          "benchmark_id": "xgboost",
+          "degrees_of_freedom": null,
+          "hac_lags": 5,
+          "horizon": 6,
+          "long_run_variance": 577.7642747675029,
+          "loss": "squared_error",
+          "mean_differential": 2.1621219861036174,
+          "mean_squared_loss_difference": 2.1621219861036174,
+          "model_id": "stgnn",
+          "n_eff": 30.833333333333332,
+          "n_obs": 185,
+          "p_value": 0.253318733406333,
+          "reason": null,
+          "reference": "fixed_b_two_sided",
+          "role": "primary",
+          "signed_statistic": 1.2234626481988993,
+          "significant": false,
+          "statistic": "giacomini_white",
+          "status": "estimable",
+          "verdict": "inconclusive"
+        }
+      }
+    }
+  ],
+  "period": "test",
+  "provenance": {
+    "arm": "arm1",
+    "benchmark_panel_digest": "7d1e7e9e9fd40367ccd775cdc2282262ceb83313b1803721316a3e759bc10d31",
+    "benchmark_panel_rows": "1152",
+    "case": "cpi_only",
+    "horizon": "6",
+    "model_id": "stgnn",
+    "model_panel_digest": "a009c12f130c4c4faf4d4aa0441eee30f22b780c005bc523c868d95ea6f120aa",
+    "model_panel_rows": "191",
+    "period": "test",
+    "source": "abacus_core.inference.compare"
+  },
+  "schema": "abacus-6b-gate-a-report-v1",
+  "scope": "panel/test/cpi_only/arm1/h=6",
+  "synthetic": false
+}
