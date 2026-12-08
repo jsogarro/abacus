@@ -71,14 +71,24 @@ INFRA_PATTERNS = (
     "BrokenProcessPool",
     "cudaErrorDevicesUnavailable",
     "nvidia-cuda-mps",
+    "CUDA_ERROR_MPS",
+    "all CUDA-capable devices are busy",
 )
 # Exclude identifier-prefixed names like PYTORCH_NVML_BASED_CUDA_CHECK (same rule as walkforward.py).
 _NVML_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])NVML")
+MPS_PATTERNS = (
+    "nvidia-cuda-mps",
+    "CUDA_ERROR_MPS",
+    "all CUDA-capable devices are busy",
+)
+# Match standalone "MPS" so env var names like ABACUS_MPS_PIPE_PREFIX do not false-positive.
+_MPS_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])MPS(?![A-Za-z0-9_])")
 OOM_PATTERNS = INFRA_PATTERNS[:3]
 UNREACHABLE_LIMIT = 6  # consecutive polls without SSH while the box reports running
 CPU_PROGRESS_SECONDS = 60.0  # container CPU time that counts as progress while notebook.log is quiet
 HEARTBEAT_MAX_AGE_MINUTES = 10.0
 HEARTBEAT_GRACE_MINUTES = 20.0
+MPS_CHECK_DELAY_SECONDS = 300.0
 CREDIT_WARN_HOURS = 3.0
 CREDIT_CRIT_HOURS = 1.0
 HELPER_RETRY_BACKOFFS = (30.0, 60.0, 120.0)
@@ -127,9 +137,23 @@ def classify(timing: dict[str, Any], tail: str, *, stalled: bool = False) -> str
         return "success"
     if timing.get("timed_out"):
         return "halt"
-    if any(pattern in tail for pattern in INFRA_PATTERNS) or _NVML_TOKEN_RE.search(tail) is not None:
+    if (
+        any(pattern in tail for pattern in INFRA_PATTERNS)
+        or _NVML_TOKEN_RE.search(tail) is not None
+        or _MPS_TOKEN_RE.search(tail) is not None
+    ):
         return "infra"
     return "code"
+
+
+def mps_failure_cause(tail: str) -> str | None:
+    """Return the matched MPS failure signature in ``tail``, or None."""
+    for pattern in MPS_PATTERNS:
+        if pattern in tail:
+            return pattern
+    if _MPS_TOKEN_RE.search(tail) is not None:
+        return "MPS"
+    return None
 
 
 def is_oom(tail: str) -> bool:
@@ -187,14 +211,20 @@ def decide(category: str, used: Used, caps: Caps, budget: Budget, spend_usd: flo
     return "halt"
 
 
-def launch_script(run: str, env: dict[str, str], max_hours: float) -> str:
+def launch_script(run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> str:
     """The remote shell line that starts serve_notebook detached, so a dropped SSH session does not kill it."""
     settings = " ".join(f"{key}={shlex.quote(value)}" for key, value in sorted(env.items()))
+    mps_flag = " --mps" if mps else ""
     return (
         f'cd "$HOME/abacus-src" && {settings} nohup setsid python3 scripts/vast/serve_notebook.py '
-        f'--root "$HOME/abacus" --execute {shlex.quote(run)} --max-hours {max_hours} '
+        f'--root "$HOME/abacus" --execute {shlex.quote(run)} --max-hours {max_hours}{mps_flag} '
         f'> "$HOME/{run}.launch.log" 2>&1 < /dev/null &'
     )
+
+
+def mps_check_command(run: str) -> str:
+    container = f"abacus-run-{run}"
+    return f'cd "$HOME/abacus-src" && python3 scripts/vast/serve_notebook.py mps-check --container {shlex.quote(container)}'
 
 
 # Runs on the VM: one JSON line describing outputs/<run> and whether its processes are alive.
@@ -528,8 +558,15 @@ class Box:
             return None
         return CreditStatus(credit_usd=credit, burn_per_hour_usd=burn)
 
-    def launch(self, run: str, env: dict[str, str], max_hours: float) -> bool:
-        return self.resolve() and self.ssh(launch_script(run, env, max_hours)).returncode == 0
+    def launch(self, run: str, env: dict[str, str], max_hours: float, *, mps: bool = False) -> bool:
+        return self.resolve() and self.ssh(launch_script(run, env, max_hours, mps=mps)).returncode == 0
+
+    def mps_check(self, run: str) -> tuple[bool, str]:
+        if not self.resolve():
+            return False, "could not resolve SSH address"
+        result = self.ssh(mps_check_command(run), timeout=60)
+        detail = result.stdout.strip() or result.stderr.strip() or f"exit {result.returncode}"
+        return result.returncode == 0, detail
 
     def stop_container(self, run: str) -> None:
         self.ssh(f"docker stop --time 60 abacus-run-{shlex.quote(run)}", timeout=180)
@@ -734,7 +771,9 @@ class Watcher:
     fixer: Callable[..., str | None] = default_fixer
     set_sha: Callable[..., Path] = set_source_sha
     total_cap_usd: float | None = None
-    max_runtime_hours: float | None = None
+    mps: bool = False
+    mps_fallback: bool = True
+    mps_check_delay_seconds: float = MPS_CHECK_DELAY_SECONDS
     retry_backoffs: tuple[float, ...] = HELPER_RETRY_BACKOFFS
     notifier: Callable[[str], None] = notify
     sleep: Callable[[float], None] = time.sleep
@@ -746,6 +785,7 @@ class Watcher:
     _credit_alert_tier: int = field(default=0, init=False)
     _sync_alarmed: bool = field(default=False, init=False)
     _last_sync_ok: bool = field(default=True, init=False)
+    _mps_fallback_used: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         validate_workers_env(self.env)
@@ -849,8 +889,9 @@ class Watcher:
 
     def start(self, run: str) -> bool:
         self.attempt = run
-        if self.box.launch(run, self.env, self.max_hours):
-            self.event(f"launched `{run}` with {self.env or 'no ABACUS_6A_ settings'}")
+        if self.box.launch(run, self.env, self.max_hours, mps=self.mps):
+            mps_tag = " (mps)" if self.mps else ""
+            self.event(f"launched `{run}`{mps_tag} with {self.env or 'no ABACUS_6A_ settings'}")
             return True
         self.event(f"could not launch `{run}`", alert=True)
         return False
@@ -865,6 +906,7 @@ class Watcher:
         last_size, last_cpu, last_change, stalled, misses = -1, -1.0, started, False, 0
         heartbeat_alarmed = False
         heartbeat_missing_alarmed = False
+        mps_checked = False
         self._last_sync_ok = True
         while True:
             self.sleep(self.interval)
@@ -883,6 +925,13 @@ class Watcher:
                 return probe.timing, probe.tail, stalled
             if not probe.alive:  # the launcher died, or the stop finished, without writing timing.json
                 return {"exit_code": None}, probe.tail, True
+            if self.mps and not mps_checked and self.clock() - started >= self.mps_check_delay_seconds:
+                mps_checked = True
+                ok, detail = self.box.mps_check(self.attempt)
+                if ok:
+                    self.event(f"`{self.attempt}` mps-check OK: {detail}")
+                else:
+                    self.alarm(f"`{self.attempt}` mps-check FAILED (not every GPU has MPS): {detail}")
             if probe.heartbeat_age_seconds is None:
                 heartbeat_alarmed = False
                 if not heartbeat_missing_alarmed and self.clock() - started > self.heartbeat_grace_minutes * 60:
@@ -931,13 +980,6 @@ class Watcher:
         return False
 
     def loop(self) -> str:
-        if self.max_runtime_hours is not None and self.max_hours > self.max_runtime_hours:
-            self.event(
-                f"--max-hours {self.max_hours:g} exceeds configured max_runtime_hours "
-                f"({self.max_runtime_hours:g}); not launching",
-                alert=True,
-            )
-            return "halt"
         actual, spend, hourly = self.spend()
         if spend is None or hourly is None:
             self.event(f"spend or hourly rate unknown (box {actual}); not launching", alert=True)
@@ -979,7 +1021,11 @@ class Watcher:
                     alert=(category == "infra"),
                 )
             _, spend, _ = self.spend()
+            mps_cause = mps_failure_cause(tail) if (category == "infra" and self.mps and self.mps_fallback) else None
+            can_mps_fallback = mps_cause is not None and not self._mps_fallback_used and budget.allows_another(spend)
             action = decide(category, self.used, self.caps, budget, spend)
+            if action == "halt" and can_mps_fallback:
+                action = "relaunch"
             if action == "finish":
                 label = " (PROVISIONAL: includes an unreviewed autofix)" if self.provisional else ""
                 if not fetched:
@@ -996,6 +1042,11 @@ class Watcher:
                 return "halt"
             if action == "relaunch":
                 self.used.infra += 1
+                if can_mps_fallback:
+                    self.mps = False
+                    self._mps_fallback_used = True
+                    self.env = {key: value for key, value in self.env.items() if key != "ABACUS_MPS_PIPE_PREFIX"}
+                    self.alarm(f"MPS disabled after {mps_cause}; relaunching without MPS")
                 if restart and not self.box.restage(provisional=self.provisional):
                     self.event(f"restarting and restaging the box failed{self.note}", alert=True)
                     return "halt"
@@ -1077,6 +1128,11 @@ def main(argv: list[str] | None = None) -> int:
         help="local directory for per-poll off-box rsync backups (default vast-outputs/sync[/<box>])",
     )
     parser.add_argument("--no-sync", action="store_true", help="disable per-poll off-box rsync")
+    parser.add_argument("--mps", action="store_true", default=False, help="pass --mps to serve_notebook --execute on every launch")
+    parser.add_argument(
+        "--no-mps-fallback", action="store_true", default=False,
+        help="do not disable MPS and relaunch after an MPS infra failure",
+    )
     parser.add_argument("--fix-model", default="sonnet")
     parser.add_argument("--log", type=Path, help="Markdown event log (default vast-outputs[/<box>]/<run>.watch.md)")
     args = parser.parse_args(argv)
@@ -1122,7 +1178,8 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_file=args.heartbeat_file, heartbeat_max_age_minutes=args.heartbeat_max_age_minutes,
         heartbeat_grace_minutes=args.heartbeat_grace_minutes,
         hc_target=args.hc_target, sync_dir=None if args.no_sync else (args.sync_dir or default_sync_dir),
-        fix_model=args.fix_model, total_cap_usd=total_cap, max_runtime_hours=max_runtime,
+        fix_model=args.fix_model, total_cap_usd=total_cap,
+        mps=args.mps, mps_fallback=not args.no_mps_fallback,
     )
     return 0 if watcher.watch() == "success" else 1
 
