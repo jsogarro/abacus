@@ -850,7 +850,7 @@ def sentinel_jobs(
     epochs: int = 20,
     head: HeadSpec | None = None,
 ) -> tuple[tuple[object, ...], ...]:
-    """Fixed, deterministic v2 dev subset for D-111 MPS byte-identity verification.
+    """Fixed, deterministic v2 dev subset for D-111 MPS sentinel verification.
 
     Covers both depths (1, 2), both supervision cases (``cpi_only``, ``forecast_all``),
     both dropouts (0.0, 0.1), both job kinds (``checkpoints``, ``fit``), and one
@@ -986,7 +986,7 @@ def run_v2_sentinel(
     """Run only :func:`sentinel_jobs` and write durable records to ``<run_root>/sentinel-records``.
 
     Used by the notebook's ``t6a-v2-run`` cell when ``ABACUS_6A_SENTINEL=1`` so the
-    unattended execution path can prove D-111 MPS byte-identity without running the full matrix.
+    unattended execution path can run the D-111 MPS sentinel without running the full matrix.
     Requires a fresh (absent or empty) ``sentinel-records`` directory and a bundle whose
     ``code_digest`` matches the running source tree.
     """

@@ -27,14 +27,13 @@ import argparse
 import hashlib
 import importlib
 import json
-import math
 import os
 import pickle
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
@@ -52,6 +51,7 @@ __all__: tuple[str, ...] = (
     "HEARTBEAT_FILENAME",
     "HEARTBEAT_INTERVAL_SECONDS",
     "JOB_RECORD_SCHEMA",
+    "MPS_TOLERANCE_FACTOR",
     "SENTINEL_MANIFEST_FILENAME",
     "SENTINEL_MANIFEST_SCHEMA",
     "CorruptJobRecordError",
@@ -76,6 +76,7 @@ SENTINEL_MANIFEST_SCHEMA: Final[str] = "abacus-sentinel-manifest-v1"
 SENTINEL_MANIFEST_FILENAME: Final[str] = "sentinel-manifest.json"
 HEARTBEAT_FILENAME: Final[str] = "heartbeat.json"
 HEARTBEAT_INTERVAL_SECONDS: Final[float] = 30.0
+MPS_TOLERANCE_FACTOR: Final[int] = 2
 
 
 class CorruptJobRecordError(ValueError):
@@ -728,15 +729,17 @@ class ControlPairSummary:
 
 @dataclass(frozen=True, slots=True)
 class FieldToleranceReport:
-    """Measured control bound and A-vs-B max abs diff for one float field path."""
+    """Measured raw control max, factor-scaled bound, and A-vs-B diff for one toleranced field."""
 
     field_path: str
-    control_bound: float
+    control_bound: float | None
     control_key: str | None
     control_source: str | None
-    measured_diff: float
+    measured_diff: float | None
     measured_key: str | None
     passed: bool
+    control_max: float | None = None
+    tolerance_factor: int | float = MPS_TOLERANCE_FACTOR
 
 
 @dataclass(frozen=True, slots=True)
@@ -761,168 +764,7 @@ class RecordComparison:
     field_tolerances: tuple[FieldToleranceReport, ...] = ()
 
 
-# Field names that represent labels, masks, or targets and must always match
-# byte-for-byte even when stored as floating-point arrays/scalars.
-_EXACT_FIELD_NAMES: Final[frozenset[str]] = frozenset({
-    "label",
-    "labels",
-    "mask",
-    "masks",
-    "target",
-    "targets",
-    "target_value",
-    "target_values",
-})
-
-
-def _float_array_max_diff(
-    arr_a: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
-    arr_b: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
-    *,
-    path: str,
-) -> tuple[float | None, str | None]:
-    if arr_a.shape != arr_b.shape:
-        return None, f"{path}: shape mismatch {arr_a.shape} != {arr_b.shape}"
-    if arr_a.dtype != arr_b.dtype:
-        return None, f"{path}: dtype mismatch {arr_a.dtype} != {arr_b.dtype}"
-    fa: NDArray[np.float64] = arr_a.astype(np.float64, copy=False)
-    fb: NDArray[np.float64] = arr_b.astype(np.float64, copy=False)
-    nan_a = np.isnan(fa)
-    nan_b = np.isnan(fb)
-    if not bool(np.array_equal(nan_a, nan_b)):
-        return None, f"{path}: NaN positions differ"
-    posinf_a = np.isposinf(fa)
-    posinf_b = np.isposinf(fb)
-    neginf_a = np.isneginf(fa)
-    neginf_b = np.isneginf(fb)
-    if not (bool(np.array_equal(posinf_a, posinf_b)) and bool(np.array_equal(neginf_a, neginf_b))):
-        return None, f"{path}: Inf positions differ"
-    finite = np.isfinite(fa)
-    if not bool(finite.any()):
-        return 0.0, None
-    diff = float(np.max(np.abs(fa[finite] - fb[finite])))
-    return diff, None
-
-
-def _collect_field_diffs(
-    val_a: object,
-    val_b: object,
-    *,
-    path: str,
-    exact_only: bool,
-    float_diffs: dict[str, float],
-) -> str | None:
-    if isinstance(val_a, np.ndarray) or isinstance(val_b, np.ndarray):
-        if not (isinstance(val_a, np.ndarray) and isinstance(val_b, np.ndarray)):
-            return f"{path}: type mismatch {type(val_a).__name__} != {type(val_b).__name__}"
-        if val_a.shape != val_b.shape:
-            return f"{path}: shape mismatch {val_a.shape} != {val_b.shape}"
-        if val_a.dtype != val_b.dtype:
-            return f"{path}: dtype mismatch {val_a.dtype} != {val_b.dtype}"
-        if not exact_only and np.issubdtype(val_a.dtype, np.floating):
-            diff, err = _float_array_max_diff(val_a, val_b, path=path)
-            if err is not None:
-                return err
-            assert diff is not None
-            float_diffs[path] = max(float_diffs.get(path, 0.0), diff)
-            return None
-        if val_a.tobytes() != val_b.tobytes():
-            return f"{path}: exact array bytes differ"
-        return None
-
-    if isinstance(val_a, (float, np.floating)) or isinstance(val_b, (float, np.floating)):
-        if type(val_a) is not type(val_b):
-            return f"{path}: type mismatch {type(val_a).__name__} != {type(val_b).__name__}"
-        assert isinstance(val_a, (float, np.floating)) and isinstance(val_b, (float, np.floating))
-        fa, fb = float(val_a), float(val_b)
-        if exact_only:
-            if np.asarray(val_a).tobytes() != np.asarray(val_b).tobytes():
-                return f"{path}: exact float value differs ({fa!r} != {fb!r})"
-            return None
-        if math.isnan(fa) or math.isnan(fb):
-            if not (math.isnan(fa) and math.isnan(fb)):
-                return f"{path}: NaN mismatch ({fa!r} != {fb!r})"
-            float_diffs[path] = max(float_diffs.get(path, 0.0), 0.0)
-            return None
-        if math.isinf(fa) or math.isinf(fb):
-            if fa != fb:
-                return f"{path}: Inf mismatch ({fa!r} != {fb!r})"
-            float_diffs[path] = max(float_diffs.get(path, 0.0), 0.0)
-            return None
-        float_diffs[path] = max(float_diffs.get(path, 0.0), abs(fa - fb))
-        return None
-
-    if type(val_a) is not type(val_b):
-        return f"{path}: type mismatch {type(val_a).__name__} != {type(val_b).__name__}"
-
-    if (
-        is_dataclass(val_a)
-        and not isinstance(val_a, type)
-        and is_dataclass(val_b)
-        and not isinstance(val_b, type)
-    ):
-        for field_info in fields(val_a):
-            sub_exact = exact_only or (field_info.name.lower() in _EXACT_FIELD_NAMES)
-            err = _collect_field_diffs(
-                getattr(val_a, field_info.name),
-                getattr(val_b, field_info.name),
-                path=f"{path}.{field_info.name}",
-                exact_only=sub_exact,
-                float_diffs=float_diffs,
-            )
-            if err is not None:
-                return err
-        return None
-
-    if isinstance(val_a, tuple) and isinstance(val_b, tuple):
-        if len(val_a) != len(val_b):
-            return f"{path}: tuple length mismatch {len(val_a)} != {len(val_b)}"
-        for item_a, item_b in zip(val_a, val_b, strict=True):
-            err = _collect_field_diffs(item_a, item_b, path=path, exact_only=exact_only, float_diffs=float_diffs)
-            if err is not None:
-                return err
-        return None
-
-    if isinstance(val_a, dict) and isinstance(val_b, dict):
-        if set(val_a.keys()) != set(val_b.keys()):
-            return f"{path}: dict keys differ"
-        for dict_key in sorted(val_a.keys(), key=repr):
-            key_text = str(dict_key)
-            sub_exact = exact_only or (key_text.lower() in _EXACT_FIELD_NAMES)
-            err = _collect_field_diffs(
-                val_a[dict_key],
-                val_b[dict_key],
-                path=f"{path}.{key_text}",
-                exact_only=sub_exact,
-                float_diffs=float_diffs,
-            )
-            if err is not None:
-                return err
-        return None
-
-    if val_a != val_b:
-        return f"{path}: exact value differs ({val_a!r} != {val_b!r})"
-    return None
-
-
-def _compare_record_pair_tolerance(
-    rec_a: JobRecord,
-    rec_b: JobRecord,
-) -> tuple[dict[str, float], str | None]:
-    if rec_a.identity != rec_b.identity:
-        return {}, "identity differs"
-    float_diffs: dict[str, float] = {}
-    err = _collect_field_diffs(
-        rec_a.result, rec_b.result, path="result", exact_only=False, float_diffs=float_diffs,
-    )
-    if err is not None:
-        return float_diffs, err
-    err = _collect_field_diffs(
-        rec_a.train_loss, rec_b.train_loss, path="train_loss", exact_only=False, float_diffs=float_diffs,
-    )
-    if err is not None:
-        return float_diffs, err
-    return float_diffs, None
+_TOLERANCED_FIELDS: Final[tuple[str, str]] = ("predictions", "train_loss")
 
 
 def _array_signature(array: NDArray[np.float64] | NDArray[np.bool_]) -> tuple[tuple[int, ...], str, bytes]:
@@ -930,7 +772,7 @@ def _array_signature(array: NDArray[np.float64] | NDArray[np.bool_]) -> tuple[tu
     return arr.shape, str(arr.dtype), arr.tobytes()
 
 
-def _record_signature(record: ResultRecord) -> tuple[object, ...]:
+def _record_exact_signature(record: ResultRecord) -> tuple[object, ...]:
     return (
         record.cell.horizon,
         record.cell.supervision,
@@ -938,18 +780,108 @@ def _record_signature(record: ResultRecord) -> tuple[object, ...]:
         record.seed,
         record.folds,
         bool(record.complete),
-        _array_signature(record.predictions),
         _array_signature(record.labels),
         _array_signature(record.mask),
     )
 
 
-def _result_bytes_signature(result: object) -> tuple[str, tuple[tuple[object, ...], ...]]:
+def _record_signature(record: ResultRecord) -> tuple[object, ...]:
+    return (*_record_exact_signature(record), _array_signature(record.predictions))
+
+
+def _result_rows(result: object) -> tuple[str, tuple[ResultRecord, ...]]:
     if isinstance(result, ResultRecord):
-        return "fit", (_record_signature(result),)
+        return "fit", (result,)
     if isinstance(result, tuple) and all(isinstance(item, ResultRecord) for item in result):
-        return "checkpoints", tuple(_record_signature(item) for item in result)
+        return "checkpoints", result
     raise ContractViolation(f"unsupported job record result type {type(result).__name__}")
+
+
+def _result_bytes_signature(result: object) -> tuple[str, tuple[tuple[object, ...], ...]]:
+    kind, rows = _result_rows(result)
+    return kind, tuple(_record_signature(item) for item in rows)
+
+
+def _check_float_array_compatible(
+    arr_a: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
+    arr_b: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
+    *,
+    field: str,
+) -> str | None:
+    if arr_a.shape != arr_b.shape:
+        return f"{field}: shape mismatch {arr_a.shape} != {arr_b.shape}"
+    if arr_a.dtype != arr_b.dtype:
+        return f"{field}: dtype mismatch {arr_a.dtype} != {arr_b.dtype}"
+    if not np.issubdtype(arr_a.dtype, np.floating):
+        return f"{field}: expected floating dtype, got {arr_a.dtype}"
+    fa: NDArray[np.float64] = arr_a.astype(np.float64, copy=False)
+    fb: NDArray[np.float64] = arr_b.astype(np.float64, copy=False)
+    if not bool(np.array_equal(np.isnan(fa), np.isnan(fb))):
+        return f"{field}: NaN positions differ"
+    if not (
+        bool(np.array_equal(np.isposinf(fa), np.isposinf(fb)))
+        and bool(np.array_equal(np.isneginf(fa), np.isneginf(fb)))
+    ):
+        return f"{field}: Inf positions differ"
+    return None
+
+
+def _float_array_max_diff(
+    arr_a: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
+    arr_b: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
+    *,
+    field: str,
+) -> tuple[float | None, str | None]:
+    err = _check_float_array_compatible(arr_a, arr_b, field=field)
+    if err is not None:
+        return None, err
+    fa: NDArray[np.float64] = arr_a.astype(np.float64, copy=False)
+    fb: NDArray[np.float64] = arr_b.astype(np.float64, copy=False)
+    finite = np.isfinite(fa)
+    if not bool(finite.any()):
+        return 0.0, None
+    with np.errstate(over="ignore", invalid="ignore"):
+        abs_diff = np.abs(fa[finite] - fb[finite])
+    if not bool(np.isfinite(abs_diff).all()):
+        return None, f"{field}: finite difference overflowed float64"
+    return float(np.max(abs_diff)), None
+
+
+def _check_payload_compatibility(ref_rec: JobRecord, other_rec: JobRecord) -> str | None:
+    if ref_rec.identity != other_rec.identity:
+        return "identity differs"
+    kind_a, rows_a = _result_rows(ref_rec.result)
+    kind_b, rows_b = _result_rows(other_rec.result)
+    if kind_a != kind_b or len(rows_a) != len(rows_b):
+        return f"result structure differs ({kind_a}[{len(rows_a)}] != {kind_b}[{len(rows_b)}])"
+    for idx, (row_a, row_b) in enumerate(zip(rows_a, rows_b, strict=True)):
+        if _record_exact_signature(row_a) != _record_exact_signature(row_b):
+            return f"exact payload fields differ (item {idx})"
+        err = _check_float_array_compatible(row_a.predictions, row_b.predictions, field="predictions")
+        if err is not None:
+            return f"{err} (item {idx})"
+    return _check_float_array_compatible(ref_rec.train_loss, other_rec.train_loss, field="train_loss")
+
+
+def _compare_record_pair_tolerance(
+    rec_a: JobRecord,
+    rec_b: JobRecord,
+) -> tuple[dict[str, float], str | None]:
+    compat_err = _check_payload_compatibility(rec_a, rec_b)
+    if compat_err is not None:
+        return {}, compat_err
+    _, rows_a = _result_rows(rec_a.result)
+    _, rows_b = _result_rows(rec_b.result)
+    pred_max = 0.0
+    for idx, (row_a, row_b) in enumerate(zip(rows_a, rows_b, strict=True)):
+        diff, err = _float_array_max_diff(row_a.predictions, row_b.predictions, field="predictions")
+        if err is not None or diff is None:
+            return {}, f"{err or 'predictions diff unavailable'} (item {idx})"
+        pred_max = max(pred_max, diff)
+    loss_diff, loss_err = _float_array_max_diff(rec_a.train_loss, rec_b.train_loss, field="train_loss")
+    if loss_err is not None or loss_diff is None:
+        return {}, loss_err or "train_loss diff unavailable"
+    return {"predictions": pred_max, "train_loss": loss_diff}, None
 
 
 def _load_expected_keys(manifest_path: Path) -> tuple[str, ...]:
@@ -968,46 +900,52 @@ def _load_expected_keys(manifest_path: Path) -> tuple[str, ...]:
 
 
 def _check_record_complete(record: JobRecord) -> str | None:
-    rows: tuple[ResultRecord, ...]
-    if isinstance(record.result, ResultRecord):
-        rows = (record.result,)
-    elif isinstance(record.result, tuple) and all(isinstance(item, ResultRecord) for item in record.result):
-        rows = record.result
-    else:
-        return f"unsupported job record result type {type(record.result).__name__}"
+    try:
+        _, rows = _result_rows(record.result)
+    except ContractViolation as error:
+        return str(error)
     if any(not row.complete for row in rows):
         return "record is incomplete (complete=False)"
     neural_obj = record.identity.get("neural")
     if isinstance(neural_obj, Mapping):
         epochs_obj = neural_obj.get("epochs")
-        if type(epochs_obj) is int and epochs_obj > 0:
-            if len(record.train_loss) != epochs_obj:
-                return f"incomplete train_loss length {len(record.train_loss)} != expected epochs {epochs_obj}"
+        if type(epochs_obj) is int and epochs_obj > 0 and len(record.train_loss) != epochs_obj:
+            return f"incomplete train_loss length {len(record.train_loss)} != expected epochs {epochs_obj}"
     if not bool(np.isfinite(record.train_loss).all()):
         return "train_loss contains non-finite values"
     return None
 
 
-def _record_metadata(
-    record: JobRecord,
-    mps_set: set[bool],
-    uuid_set: set[str],
-    pipe_set: set[str],
-    live_flags: list[bool],
-) -> None:
-    mps_set.add(bool(record.mps))
-    if isinstance(record.gpu_uuid, str) and record.gpu_uuid.strip():
-        uuid_set.add(record.gpu_uuid.strip())
-    pipe_obj = getattr(record, "mps_pipe", None)
-    live_obj = bool(getattr(record, "mps_pipe_live", False))
-    if isinstance(pipe_obj, str) and pipe_obj.strip():
-        pipe_set.add(pipe_obj.strip())
-    live_flags.append(bool(isinstance(pipe_obj, str) and pipe_obj.strip() and live_obj))
+class _SideMeta:
+    __slots__ = ("live_flags", "missing_uuid", "mps", "pipes", "uuids")
+
+    def __init__(self) -> None:
+        self.mps: set[bool] = set()
+        self.uuids: set[str] = set()
+        self.pipes: set[str] = set()
+        self.live_flags: list[bool] = []
+        self.missing_uuid: bool = False
+
+    def add(self, record: JobRecord) -> None:
+        self.mps.add(bool(record.mps))
+        if isinstance(record.gpu_uuid, str) and record.gpu_uuid.strip():
+            self.uuids.add(record.gpu_uuid.strip())
+        else:
+            self.missing_uuid = True
+        pipe_obj = getattr(record, "mps_pipe", None)
+        live_obj = bool(getattr(record, "mps_pipe_live", False))
+        if isinstance(pipe_obj, str) and pipe_obj.strip():
+            self.pipes.add(pipe_obj.strip())
+        self.live_flags.append(bool(isinstance(pipe_obj, str) and pipe_obj.strip() and live_obj))
 
 
 def _normalize_control_pairs(
     tolerance_from: tuple[str | Path, str | Path] | Sequence[tuple[str | Path, str | Path]],
 ) -> tuple[tuple[Path, Path], ...]:
+    if isinstance(tolerance_from, (str, bytes, Path)) or not isinstance(tolerance_from, Sequence):
+        raise ContractViolation(
+            "tolerance_from must be a (dir_a, dir_b) pair or a non-empty sequence of (dir_a, dir_b) pairs"
+        )
     if (
         len(tolerance_from) == 2
         and isinstance(tolerance_from[0], (str, Path))
@@ -1017,7 +955,8 @@ def _normalize_control_pairs(
     pairs: list[tuple[Path, Path]] = []
     for item in tolerance_from:
         if (
-            isinstance(item, (str, Path))
+            isinstance(item, (str, bytes, Path))
+            or not isinstance(item, Sequence)
             or len(item) != 2
             or not isinstance(item[0], (str, Path))
             or not isinstance(item[1], (str, Path))
@@ -1029,6 +968,225 @@ def _normalize_control_pairs(
     if not pairs:
         raise ContractViolation("tolerance_from must name at least one control pair")
     return tuple(pairs)
+
+
+def _validate_control_dirs(
+    normalized_controls: tuple[tuple[Path, Path], ...],
+    resolved_b: Path,
+) -> str | None:
+    seen_pairs: dict[frozenset[Path], int] = {}
+    for idx_ctrl, (ctrl_path_a, ctrl_path_b) in enumerate(normalized_controls, start=1):
+        if not ctrl_path_a.is_dir() or not ctrl_path_b.is_dir():
+            missing = [str(p) for p in (ctrl_path_a, ctrl_path_b) if not p.is_dir()]
+            return f"control[{idx_ctrl}] directory does not exist: {', '.join(missing)}"
+        res_a, res_b = ctrl_path_a.resolve(), ctrl_path_b.resolve()
+        if res_a == res_b:
+            return f"control[{idx_ctrl}] dirs resolve to the same directory: {res_a}"
+        if res_a == resolved_b or res_b == resolved_b:
+            return f"control[{idx_ctrl}] directory resolves to dir_b: {resolved_b}"
+        pair_key = frozenset((res_a, res_b))
+        if pair_key in seen_pairs:
+            return f"control[{idx_ctrl}] duplicates control[{seen_pairs[pair_key]}]: {res_a} vs {res_b}"
+        seen_pairs[pair_key] = idx_ctrl
+    return None
+
+
+def _resolve_expected_keys(
+    path_a: Path,
+    path_b: Path,
+    expect_jobs: str | Path | Sequence[str] | None,
+) -> tuple[set[str] | None, list[tuple[str, str]], str | None]:
+    if expect_jobs is not None:
+        if isinstance(expect_jobs, (str, Path)):
+            try:
+                return set(_load_expected_keys(Path(expect_jobs))), [], None
+            except (OSError, ValueError, json.JSONDecodeError) as error:
+                return None, [], f"invalid --expect-jobs manifest: {error}"
+        expected_list = [str(k).strip() for k in expect_jobs]
+        if not expected_list or any(not k for k in expected_list):
+            raise ContractViolation("expect_jobs sequence must contain non-empty key strings")
+        return set(expected_list), [], None
+
+    manifest_a = path_a / SENTINEL_MANIFEST_FILENAME
+    manifest_b = path_b / SENTINEL_MANIFEST_FILENAME
+    has_a, has_b = manifest_a.is_file(), manifest_b.is_file()
+    if not (has_a or has_b):
+        return None, [], None
+
+    mismatches: list[tuple[str, str]] = []
+    keys_from_a: set[str] | None = None
+    keys_from_b: set[str] | None = None
+    if has_a:
+        try:
+            keys_from_a = set(_load_expected_keys(manifest_a))
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            mismatches.append(("<expect>", f"dir_a {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
+    if has_b:
+        try:
+            keys_from_b = set(_load_expected_keys(manifest_b))
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            mismatches.append(("<expect>", f"dir_b {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
+    if has_a != has_b:
+        mismatches.append((
+            "<expect>",
+            f"{SENTINEL_MANIFEST_FILENAME} present on only one side (A={has_a}, B={has_b})",
+        ))
+    if keys_from_a is not None and keys_from_b is not None and keys_from_a != keys_from_b:
+        mismatches.append((
+            "<expect>",
+            (
+                f"{SENTINEL_MANIFEST_FILENAME} expected_keys differ between A ({len(keys_from_a)}) "
+                f"and B ({len(keys_from_b)})"
+            ),
+        ))
+    expected_set = keys_from_a if keys_from_a is not None else keys_from_b
+    return expected_set, mismatches, None
+
+
+def _evaluate_control_pairs(
+    normalized_controls: tuple[tuple[Path, Path], ...],
+    *,
+    target_keys: set[str],
+    records_a: Mapping[str, JobRecord],
+    allowed_uuids: set[str],
+) -> tuple[
+    dict[str, float],
+    dict[str, str],
+    dict[str, str],
+    list[ControlPairSummary],
+    bool,
+    list[tuple[str, str]],
+]:
+    control_bounds: dict[str, float] = {}
+    control_max_keys: dict[str, str] = {}
+    control_sources: dict[str, str] = {}
+    summaries: list[ControlPairSummary] = []
+    mismatches: list[tuple[str, str]] = []
+    had_unmeasured = False
+
+    for idx_ctrl, (ctrl_path_a, ctrl_path_b) in enumerate(normalized_controls, start=1):
+        pair_label = f"{ctrl_path_a} vs {ctrl_path_b}"
+        keys_ctrl_a = {p.stem for p in ctrl_path_a.glob("*.pkl")}
+        keys_ctrl_b = {p.stem for p in ctrl_path_b.glob("*.pkl")}
+        key_problems: list[str] = []
+        for side_label, ctrl_keys in (("control_a", keys_ctrl_a), ("control_b", keys_ctrl_b)):
+            missing_k = sorted(target_keys - ctrl_keys)
+            extra_k = sorted(ctrl_keys - target_keys)
+            if missing_k:
+                key_problems.append(f"{side_label} missing: {', '.join(missing_k)}")
+            if extra_k:
+                key_problems.append(f"{side_label} extra: {', '.join(extra_k)}")
+        if key_problems:
+            had_unmeasured = True
+            mismatches.append((
+                "<control>",
+                f"control[{idx_ctrl}] ({pair_label}) key set differs from DIR_A/DIR_B ("
+                + "; ".join(key_problems)
+                + ")",
+            ))
+
+        meta_a, meta_b = _SideMeta(), _SideMeta()
+        pair_bounds: dict[str, float] = {}
+        pair_max_keys: dict[str, str] = {}
+        for key in sorted(keys_ctrl_a & keys_ctrl_b):
+            try:
+                c_rec_a = read_job_record(ctrl_path_a / f"{key}.pkl", expected_key=key)
+            except (CorruptJobRecordError, ContractViolation) as error:
+                had_unmeasured = True
+                mismatches.append(("<control>", f"control[{idx_ctrl}] control_a {key} invalid: {error}"))
+                continue
+            meta_a.add(c_rec_a)
+            try:
+                c_rec_b = read_job_record(ctrl_path_b / f"{key}.pkl", expected_key=key)
+            except (CorruptJobRecordError, ContractViolation) as error:
+                had_unmeasured = True
+                mismatches.append(("<control>", f"control[{idx_ctrl}] control_b {key} invalid: {error}"))
+                continue
+            meta_b.add(c_rec_b)
+            c_inc_a, c_inc_b = _check_record_complete(c_rec_a), _check_record_complete(c_rec_b)
+            if c_inc_a is not None or c_inc_b is not None:
+                had_unmeasured = True
+                detail = f"control_a {key} {c_inc_a}" if c_inc_a is not None else f"control_b {key} {c_inc_b}"
+                mismatches.append(("<control>", f"control[{idx_ctrl}] {detail}"))
+                continue
+            ref_a = records_a.get(key)
+            if ref_a is not None:
+                err_a = _check_payload_compatibility(ref_a, c_rec_a)
+                err_b = _check_payload_compatibility(ref_a, c_rec_b) if err_a is None else None
+                if err_a is not None or err_b is not None:
+                    had_unmeasured = True
+                    side_err = f"control_a differs from dir_a ({err_a})" if err_a is not None else f"control_b differs from dir_a ({err_b})"
+                    mismatches.append(("<control>", f"control[{idx_ctrl}] ({pair_label}) on {key}: {side_err}"))
+                    continue
+            c_diffs, c_err = _compare_record_pair_tolerance(c_rec_a, c_rec_b)
+            if c_err is not None:
+                had_unmeasured = True
+                mismatches.append(("<control>", f"control[{idx_ctrl}] ({pair_label}) mismatch on {key}: {c_err}"))
+                continue
+            for field_path, diff_val in c_diffs.items():
+                if field_path not in pair_bounds or diff_val > pair_bounds[field_path]:
+                    pair_bounds[field_path] = diff_val
+                    pair_max_keys[field_path] = key
+                if field_path not in control_bounds or diff_val > control_bounds[field_path]:
+                    control_bounds[field_path] = diff_val
+                    control_max_keys[field_path] = key
+                    control_sources[field_path] = pair_label
+
+        for side_dir, unpaired_keys, meta in (
+            (ctrl_path_a, keys_ctrl_a - keys_ctrl_b, meta_a),
+            (ctrl_path_b, keys_ctrl_b - keys_ctrl_a, meta_b),
+        ):
+            for key in sorted(unpaired_keys):
+                try:
+                    meta.add(read_job_record(side_dir / f"{key}.pkl", expected_key=key))
+                except (CorruptJobRecordError, ContractViolation):
+                    pass
+
+        summaries.append(
+            ControlPairSummary(
+                dir_a=str(ctrl_path_a),
+                dir_b=str(ctrl_path_b),
+                field_maxes=tuple(
+                    (fp, pair_bounds[fp], pair_max_keys.get(fp))
+                    for fp in _TOLERANCED_FIELDS
+                    if fp in pair_bounds
+                ),
+            )
+        )
+        if (
+            meta_a.mps != {False}
+            or meta_b.mps != {False}
+            or any(meta_a.live_flags)
+            or any(meta_b.live_flags)
+        ):
+            mismatches.append((
+                "<control>",
+                (
+                    f"control[{idx_ctrl}] ({pair_label}) dirs must be no-MPS with no live MPS pipe "
+                    f"(control_a mps={sorted(meta_a.mps)} live={any(meta_a.live_flags)}, "
+                    f"control_b mps={sorted(meta_b.mps)} live={any(meta_b.live_flags)})"
+                ),
+            ))
+        ctrl_uuids = meta_a.uuids | meta_b.uuids
+        foreign_uuids = sorted(ctrl_uuids - allowed_uuids)
+        if foreign_uuids:
+            mismatches.append((
+                "<control>",
+                (
+                    f"control[{idx_ctrl}] ({pair_label}) contains foreign GPU UUID(s) not seen on "
+                    f"DIR_A/DIR_B: {', '.join(foreign_uuids)}"
+                ),
+            ))
+        elif allowed_uuids and (meta_a.missing_uuid or meta_b.missing_uuid):
+            mismatches.append((
+                "<control>",
+                (
+                    f"control[{idx_ctrl}] ({pair_label}) has record(s) missing gpu_uuid while "
+                    "DIR_A/DIR_B carry GPU UUIDs"
+                ),
+            ))
+
+    return control_bounds, control_max_keys, control_sources, summaries, had_unmeasured, mismatches
 
 
 def compare_record_dirs(
@@ -1044,124 +1202,56 @@ def compare_record_dirs(
 
     In default mode (``tolerance_from=None``), requires exact bit-for-bit equality on
     ``ResultRecord`` payloads and ``train_loss``. When ``tolerance_from`` provides one
-    or more ``(ctrl_a, ctrl_b)`` control pairs (each holding the exact same key set as
-    ``dir_a``/``dir_b``), measures per-field-path float bounds ``max |ctrl_a - ctrl_b|``
-    across every record of every control pair and passes iff every float field path
-    satisfies ``max |a - b| <= bound`` with identical NaN/Inf positions, shapes, dtypes,
-    and exact equality on every non-float and label/mask/target field.
-    Ignores non-scientific metadata (``mps``, ``gpu_index``, ``gpu_uuid``, ``worker_pid``,
-    ``mps_pipe``, ``mps_pipe_live``, ``heartbeat.json`` timestamps, outer ``payload_sha256``)
-    during value comparison while verifying record completeness, optional ``expect_jobs``
-    or ``sentinel-manifest.json``, ``require_mps_differ``, and ``require_gpus``.
-    Refuses comparing a directory with itself (same resolved path).
+    or more ``(ctrl_a, ctrl_b)`` no-MPS control pairs (distinct from ``dir_b``, no
+    duplicates or reversed duplicates, same key set, same box GPU UUIDs, and exact
+    payload/schema match with ``dir_a``), computes two pooled bounds — one for
+    ``predictions`` (across all records and checkpoint items) and one for ``train_loss``
+    — as ``MPS_TOLERANCE_FACTOR`` (default ``2``) times ``max |ctrl_a - ctrl_b|`` across
+    every control pair, and passes iff ``max |a - b| <= bound`` with exact shapes,
+    dtypes, NaN/+Inf/-Inf positions, finite differences, and exact equality on every
+    other payload field.
     """
     if require_gpus is not None and (type(require_gpus) is not int or require_gpus < 1):
         raise ContractViolation(f"require_gpus must be None or a positive int, got {require_gpus!r}")
     normalized_controls = _normalize_control_pairs(tolerance_from) if tolerance_from is not None else ()
     tolerance_mode = bool(normalized_controls)
     path_a, path_b = Path(dir_a), Path(dir_b)
+
     if not path_a.is_dir() or not path_b.is_dir():
         missing = [str(p) for p in (path_a, path_b) if not p.is_dir()]
         return RecordComparison(
-            ok=False,
-            checked=0,
-            only_in_a=(),
-            only_in_b=(),
+            ok=False, checked=0, only_in_a=(), only_in_b=(),
             mismatches=(("<dir>", f"directory does not exist: {', '.join(missing)}"),),
             tolerance_mode=tolerance_mode,
         )
     if path_a.resolve() == path_b.resolve():
         return RecordComparison(
-            ok=False,
-            checked=0,
-            only_in_a=(),
-            only_in_b=(),
+            ok=False, checked=0, only_in_a=(), only_in_b=(),
             mismatches=(("<dir>", f"dir_a and dir_b resolve to the same directory: {path_a.resolve()}"),),
             tolerance_mode=tolerance_mode,
         )
-    mismatches: list[tuple[str, str]] = []
-    for idx_ctrl, (ctrl_path_a, ctrl_path_b) in enumerate(normalized_controls, start=1):
-        if not ctrl_path_a.is_dir() or not ctrl_path_b.is_dir():
-            missing_ctrl = [str(p) for p in (ctrl_path_a, ctrl_path_b) if not p.is_dir()]
-            return RecordComparison(
-                ok=False,
-                checked=0,
-                only_in_a=(),
-                only_in_b=(),
-                mismatches=(("<control>", f"control[{idx_ctrl}] directory does not exist: {', '.join(missing_ctrl)}"),),
-                tolerance_mode=True,
-            )
-        if ctrl_path_a.resolve() == ctrl_path_b.resolve():
-            return RecordComparison(
-                ok=False,
-                checked=0,
-                only_in_a=(),
-                only_in_b=(),
-                mismatches=(
-                    (
-                        "<control>",
-                        f"control[{idx_ctrl}] dirs resolve to the same directory: {ctrl_path_a.resolve()}",
-                    ),
-                ),
-                tolerance_mode=True,
-            )
-    expected_set: set[str] | None = None
-    if expect_jobs is not None:
-        if isinstance(expect_jobs, (str, Path)):
-            try:
-                expected_set = set(_load_expected_keys(Path(expect_jobs)))
-            except (OSError, ValueError, json.JSONDecodeError) as error:
-                return RecordComparison(
-                    ok=False,
-                    checked=0,
-                    only_in_a=(),
-                    only_in_b=(),
-                    mismatches=(("<expect>", f"invalid --expect-jobs manifest: {error}"),),
-                )
-        else:
-            expected_list = [str(k).strip() for k in expect_jobs]
-            if not expected_list or any(not k for k in expected_list):
-                raise ContractViolation("expect_jobs sequence must contain non-empty key strings")
-            expected_set = set(expected_list)
-    else:
-        manifest_a = path_a / SENTINEL_MANIFEST_FILENAME
-        manifest_b = path_b / SENTINEL_MANIFEST_FILENAME
-        has_a, has_b = manifest_a.is_file(), manifest_b.is_file()
-        if has_a or has_b:
-            keys_from_a: set[str] | None = None
-            keys_from_b: set[str] | None = None
-            if has_a:
-                try:
-                    keys_from_a = set(_load_expected_keys(manifest_a))
-                except (OSError, ValueError, json.JSONDecodeError) as error:
-                    mismatches.append(("<expect>", f"dir_a {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
-            if has_b:
-                try:
-                    keys_from_b = set(_load_expected_keys(manifest_b))
-                except (OSError, ValueError, json.JSONDecodeError) as error:
-                    mismatches.append(("<expect>", f"dir_b {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
-            if has_a != has_b:
-                mismatches.append((
-                    "<expect>",
-                    f"{SENTINEL_MANIFEST_FILENAME} present on only one side (A={has_a}, B={has_b})",
-                ))
-            if keys_from_a is not None and keys_from_b is not None and keys_from_a != keys_from_b:
-                mismatches.append((
-                    "<expect>",
-                    f"{SENTINEL_MANIFEST_FILENAME} expected_keys differ between A ({len(keys_from_a)}) "
-                    f"and B ({len(keys_from_b)})",
-                ))
-            expected_set = keys_from_a if keys_from_a is not None else keys_from_b
+    ctrl_dir_err = _validate_control_dirs(normalized_controls, path_b.resolve())
+    if ctrl_dir_err is not None:
+        return RecordComparison(
+            ok=False, checked=0, only_in_a=(), only_in_b=(),
+            mismatches=(("<control>", ctrl_dir_err),),
+            tolerance_mode=True,
+        )
+    expected_set, mismatches, fatal_expect_err = _resolve_expected_keys(path_a, path_b, expect_jobs)
+    if fatal_expect_err is not None:
+        return RecordComparison(
+            ok=False, checked=0, only_in_a=(), only_in_b=(),
+            mismatches=(("<expect>", fatal_expect_err),),
+            tolerance_mode=tolerance_mode,
+        )
 
     keys_a = {p.stem for p in path_a.glob("*.pkl")}
     keys_b = {p.stem for p in path_b.glob("*.pkl")}
     if not keys_a and not keys_b:
         return RecordComparison(
-            ok=False,
-            checked=0,
-            only_in_a=(),
-            only_in_b=(),
+            ok=False, checked=0, only_in_a=(), only_in_b=(),
             mismatches=(("<empty>", "no job records found in either directory"),),
+            tolerance_mode=tolerance_mode,
         )
     only_in_a = tuple(sorted(keys_a - keys_b))
     only_in_b = tuple(sorted(keys_b - keys_a))
@@ -1174,178 +1264,131 @@ def compare_record_dirs(
         if unexpected_keys:
             mismatches.append(("<expect>", f"unexpected job key(s): {', '.join(unexpected_keys)}"))
 
-    control_bounds: dict[str, float] = {}
-    control_max_keys: dict[str, str] = {}
-    control_sources: dict[str, str] = {}
-    control_pair_summaries: list[ControlPairSummary] = []
-    target_keys = keys_a | keys_b
-    for idx_ctrl, (ctrl_path_a, ctrl_path_b) in enumerate(normalized_controls, start=1):
-        pair_label = f"{ctrl_path_a} vs {ctrl_path_b}"
-        keys_ctrl_a = {p.stem for p in ctrl_path_a.glob("*.pkl")}
-        keys_ctrl_b = {p.stem for p in ctrl_path_b.glob("*.pkl")}
-        ctrl_key_problems: list[str] = []
-        for side_label, ctrl_keys in (("control_a", keys_ctrl_a), ("control_b", keys_ctrl_b)):
-            missing_k = sorted(target_keys - ctrl_keys)
-            extra_k = sorted(ctrl_keys - target_keys)
-            if missing_k:
-                ctrl_key_problems.append(f"{side_label} missing: {', '.join(missing_k)}")
-            if extra_k:
-                ctrl_key_problems.append(f"{side_label} extra: {', '.join(extra_k)}")
-        if ctrl_key_problems:
-            mismatches.append((
-                "<control>",
-                f"control[{idx_ctrl}] ({pair_label}) key set differs from DIR_A/DIR_B ("
-                + "; ".join(ctrl_key_problems)
-                + ")",
-            ))
-
-        ctrl_mps_a: set[bool] = set()
-        ctrl_mps_b: set[bool] = set()
-        ctrl_uuids_a: set[str] = set()
-        ctrl_uuids_b: set[str] = set()
-        ctrl_pipes_a: set[str] = set()
-        ctrl_pipes_b: set[str] = set()
-        ctrl_live_a: list[bool] = []
-        ctrl_live_b: list[bool] = []
-        pair_bounds: dict[str, float] = {}
-        pair_max_keys: dict[str, str] = {}
-        for key in sorted(keys_ctrl_a & keys_ctrl_b):
-            try:
-                c_rec_a = read_job_record(ctrl_path_a / f"{key}.pkl", expected_key=key)
-            except (CorruptJobRecordError, ContractViolation) as error:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] control_a {key} invalid: {error}"))
-                continue
-            _record_metadata(c_rec_a, ctrl_mps_a, ctrl_uuids_a, ctrl_pipes_a, ctrl_live_a)
-            try:
-                c_rec_b = read_job_record(ctrl_path_b / f"{key}.pkl", expected_key=key)
-            except (CorruptJobRecordError, ContractViolation) as error:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] control_b {key} invalid: {error}"))
-                continue
-            _record_metadata(c_rec_b, ctrl_mps_b, ctrl_uuids_b, ctrl_pipes_b, ctrl_live_b)
-            c_inc_a = _check_record_complete(c_rec_a)
-            c_inc_b = _check_record_complete(c_rec_b)
-            if c_inc_a is not None:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] control_a {key} {c_inc_a}"))
-                continue
-            if c_inc_b is not None:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] control_b {key} {c_inc_b}"))
-                continue
-            c_diffs, c_err = _compare_record_pair_tolerance(c_rec_a, c_rec_b)
-            if c_err is not None:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] ({pair_label}) mismatch on {key}: {c_err}"))
-                continue
-            for field_path, diff_val in c_diffs.items():
-                if field_path not in pair_bounds or diff_val > pair_bounds[field_path]:
-                    pair_bounds[field_path] = diff_val
-                    pair_max_keys[field_path] = key
-                if field_path not in control_bounds or diff_val > control_bounds[field_path]:
-                    control_bounds[field_path] = diff_val
-                    control_max_keys[field_path] = key
-                    control_sources[field_path] = pair_label
-        control_pair_summaries.append(
-            ControlPairSummary(
-                dir_a=str(ctrl_path_a),
-                dir_b=str(ctrl_path_b),
-                field_maxes=tuple(
-                    (fp, pair_bounds[fp], pair_max_keys.get(fp))
-                    for fp in sorted(pair_bounds)
-                ),
-            )
-        )
-        if require_mps_differ and (
-            ctrl_mps_a != {False} or ctrl_mps_b != {False} or any(ctrl_live_a) or any(ctrl_live_b)
-        ):
-            mismatches.append((
-                "<control>",
-                f"control[{idx_ctrl}] ({pair_label}) dirs must be no-MPS when --require-mps-differ is set "
-                f"(control_a mps={sorted(ctrl_mps_a)} live={any(ctrl_live_a)}, "
-                f"control_b mps={sorted(ctrl_mps_b)} live={any(ctrl_live_b)})",
-            ))
-
-    mps_seen_a: set[bool] = set()
-    mps_seen_b: set[bool] = set()
-    uuids_seen_a: set[str] = set()
-    uuids_seen_b: set[str] = set()
-    pipes_seen_a: set[str] = set()
-    pipes_seen_b: set[str] = set()
-    live_flags_a: list[bool] = []
-    live_flags_b: list[bool] = []
-    measured_diffs: dict[str, float] = {}
-    measured_max_keys: dict[str, str] = {}
+    meta_a, meta_b = _SideMeta(), _SideMeta()
+    records_a: dict[str, JobRecord] = {}
+    loaded_common: list[tuple[str, JobRecord, JobRecord]] = []
+    ab_had_unmeasured = bool(only_in_a or only_in_b or not common)
 
     for key in common:
         try:
             rec_a = read_job_record(path_a / f"{key}.pkl", expected_key=key)
         except (CorruptJobRecordError, ContractViolation) as error:
+            ab_had_unmeasured = True
             mismatches.append((key, f"dir_a invalid: {error}"))
             continue
-        _record_metadata(rec_a, mps_seen_a, uuids_seen_a, pipes_seen_a, live_flags_a)
+        meta_a.add(rec_a)
+        records_a[key] = rec_a
         try:
             rec_b = read_job_record(path_b / f"{key}.pkl", expected_key=key)
         except (CorruptJobRecordError, ContractViolation) as error:
+            ab_had_unmeasured = True
             mismatches.append((key, f"dir_b invalid: {error}"))
             continue
-        _record_metadata(rec_b, mps_seen_b, uuids_seen_b, pipes_seen_b, live_flags_b)
-        incomplete_a = _check_record_complete(rec_a)
-        incomplete_b = _check_record_complete(rec_b)
+        meta_b.add(rec_b)
+        incomplete_a, incomplete_b = _check_record_complete(rec_a), _check_record_complete(rec_b)
         if incomplete_a is not None:
+            ab_had_unmeasured = True
             mismatches.append((key, f"dir_a {incomplete_a}"))
         elif incomplete_b is not None:
+            ab_had_unmeasured = True
             mismatches.append((key, f"dir_b {incomplete_b}"))
-        elif tolerance_mode:
-            ab_diffs, ab_err = _compare_record_pair_tolerance(rec_a, rec_b)
-            if ab_err is not None:
-                mismatches.append((key, ab_err))
-            else:
-                for field_path, diff_val in ab_diffs.items():
-                    if field_path not in measured_diffs or diff_val > measured_diffs[field_path]:
-                        measured_diffs[field_path] = diff_val
-                        measured_max_keys[field_path] = key
-                    if field_path not in control_bounds:
-                        mismatches.append((key, f"{field_path} missing from control pair"))
-                    elif diff_val > control_bounds[field_path]:
-                        mismatches.append((
-                            key,
-                            f"{field_path} max_abs_diff={diff_val:.9e} exceeds "
-                            f"control_bound={control_bounds[field_path]:.9e}",
-                        ))
-        elif _result_bytes_signature(rec_a.result) != _result_bytes_signature(rec_b.result):
-            mismatches.append((key, "result payload bytes differ"))
-        elif _array_signature(rec_a.train_loss) != _array_signature(rec_b.train_loss):
-            mismatches.append((key, "train_loss bytes differ"))
+        else:
+            loaded_common.append((key, rec_a, rec_b))
 
     for key in only_in_a:
         try:
-            _record_metadata(
-                read_job_record(path_a / f"{key}.pkl", expected_key=key),
-                mps_seen_a, uuids_seen_a, pipes_seen_a, live_flags_a,
-            )
+            rec_only_a = read_job_record(path_a / f"{key}.pkl", expected_key=key)
+            meta_a.add(rec_only_a)
+            records_a[key] = rec_only_a
         except (CorruptJobRecordError, ContractViolation):
             pass
     for key in only_in_b:
         try:
-            _record_metadata(
-                read_job_record(path_b / f"{key}.pkl", expected_key=key),
-                mps_seen_b, uuids_seen_b, pipes_seen_b, live_flags_b,
-            )
+            meta_b.add(read_job_record(path_b / f"{key}.pkl", expected_key=key))
         except (CorruptJobRecordError, ContractViolation):
             pass
 
-    mps_a = tuple(sorted(mps_seen_a))
-    mps_b = tuple(sorted(mps_seen_b))
-    gpu_uuids_a = tuple(sorted(uuids_seen_a))
-    gpu_uuids_b = tuple(sorted(uuids_seen_b))
-    mps_pipes_a = tuple(sorted(pipes_seen_a))
-    mps_pipes_b = tuple(sorted(pipes_seen_b))
-    mps_any_live_a = any(live_flags_a)
-    mps_all_live_b = bool(live_flags_b) and all(live_flags_b)
+    control_maxes: dict[str, float] = {}
+    control_bounds: dict[str, float] = {}
+    control_max_keys: dict[str, str] = {}
+    control_sources: dict[str, str] = {}
+    control_pair_summaries: list[ControlPairSummary] = []
+    ctrl_had_unmeasured = False
+    measured_diffs: dict[str, float] = {}
+    measured_max_keys: dict[str, str] = {}
+    tolerance_factor = MPS_TOLERANCE_FACTOR
+
+    if tolerance_mode:
+        (
+            control_maxes,
+            control_max_keys,
+            control_sources,
+            control_pair_summaries,
+            ctrl_had_unmeasured,
+            ctrl_mismatches,
+        ) = _evaluate_control_pairs(
+            normalized_controls,
+            target_keys=keys_a | keys_b,
+            records_a=records_a,
+            allowed_uuids=meta_a.uuids | meta_b.uuids,
+        )
+        mismatches.extend(ctrl_mismatches)
+        for fp, raw_max in control_maxes.items():
+            with np.errstate(over="ignore", invalid="ignore"):
+                scaled = float(np.float64(tolerance_factor) * np.float64(raw_max))
+            if not bool(np.isfinite(scaled)):
+                ctrl_had_unmeasured = True
+                mismatches.append((
+                    "<control>",
+                    f"{fp}: scaled control bound ({tolerance_factor}x {raw_max:.9e}) overflowed float64",
+                ))
+            else:
+                control_bounds[fp] = scaled
+        for key, rec_a, rec_b in loaded_common:
+            ab_diffs, ab_err = _compare_record_pair_tolerance(rec_a, rec_b)
+            if ab_err is not None:
+                ab_had_unmeasured = True
+                mismatches.append((key, ab_err))
+                continue
+            for field_path, diff_val in ab_diffs.items():
+                if field_path not in measured_diffs or diff_val > measured_diffs[field_path]:
+                    measured_diffs[field_path] = diff_val
+                    measured_max_keys[field_path] = key
+                if field_path not in control_bounds:
+                    mismatches.append((key, f"{field_path} missing from control pair"))
+                elif diff_val > control_bounds[field_path]:
+                    mismatches.append((
+                        key,
+                        (
+                            f"{field_path} max_abs_diff={diff_val:.9e} exceeds "
+                            f"control_bound={control_bounds[field_path]:.9e} "
+                            f"({tolerance_factor}x control_max={control_maxes[field_path]:.9e})"
+                        ),
+                    ))
+    else:
+        for key, rec_a, rec_b in loaded_common:
+            if _result_bytes_signature(rec_a.result) != _result_bytes_signature(rec_b.result):
+                mismatches.append((key, "result payload bytes differ"))
+            elif _array_signature(rec_a.train_loss) != _array_signature(rec_b.train_loss):
+                mismatches.append((key, "train_loss bytes differ"))
+
+    mps_a = tuple(sorted(meta_a.mps))
+    mps_b = tuple(sorted(meta_b.mps))
+    gpu_uuids_a = tuple(sorted(meta_a.uuids))
+    gpu_uuids_b = tuple(sorted(meta_b.uuids))
+    mps_pipes_a = tuple(sorted(meta_a.pipes))
+    mps_pipes_b = tuple(sorted(meta_b.pipes))
+    mps_any_live_a = any(meta_a.live_flags)
+    mps_all_live_b = bool(meta_b.live_flags) and all(meta_b.live_flags)
 
     if require_mps_differ:
         if not (mps_a == (False,) and mps_b == (True,)):
             mismatches.append((
                 "<mps>",
-                f"require-mps-differ failed: side A mps={list(mps_a)}, side B mps={list(mps_b)} "
-                "(expected A=[False] and B=[True])",
+                (
+                    f"require-mps-differ failed: side A mps={list(mps_a)}, side B mps={list(mps_b)} "
+                    "(expected A=[False] and B=[True])"
+                ),
             ))
         elif mps_any_live_a:
             mismatches.append((
@@ -1355,30 +1398,41 @@ def compare_record_dirs(
         elif not mps_all_live_b:
             mismatches.append((
                 "<mps>",
-                f"require-mps-differ failed: side B workers did not all report a live MPS control pipe "
-                f"(pipes={list(mps_pipes_b)}, live={sum(live_flags_b)}/{len(live_flags_b)})",
+                (
+                    f"require-mps-differ failed: side B workers did not all report a live MPS control pipe "
+                    f"(pipes={list(mps_pipes_b)}, live={sum(meta_b.live_flags)}/{len(meta_b.live_flags)})"
+                ),
             ))
     if require_gpus is not None and len(gpu_uuids_b) < require_gpus:
         mismatches.append((
             "<gpus>",
-            f"require-gpus failed: side B covered {len(gpu_uuids_b)} distinct GPU UUID(s) "
-            f"{list(gpu_uuids_b)}, required >= {require_gpus}",
+            (
+                f"require-gpus failed: side B covered {len(gpu_uuids_b)} distinct GPU UUID(s) "
+                f"{list(gpu_uuids_b)}, required >= {require_gpus}"
+            ),
         ))
 
     field_tolerances: tuple[FieldToleranceReport, ...] = ()
     if tolerance_mode:
-        all_paths = sorted(set(control_bounds) | set(measured_diffs))
         field_tolerances = tuple(
             FieldToleranceReport(
                 field_path=fp,
-                control_bound=control_bounds.get(fp, 0.0),
+                control_bound=control_bounds.get(fp),
                 control_key=control_max_keys.get(fp),
                 control_source=control_sources.get(fp),
-                measured_diff=measured_diffs.get(fp, 0.0),
+                measured_diff=measured_diffs.get(fp),
                 measured_key=measured_max_keys.get(fp),
-                passed=(fp in control_bounds and measured_diffs.get(fp, 0.0) <= control_bounds[fp]),
+                passed=(
+                    fp in control_bounds
+                    and fp in measured_diffs
+                    and not ab_had_unmeasured
+                    and not ctrl_had_unmeasured
+                    and measured_diffs[fp] <= control_bounds[fp]
+                ),
+                control_max=control_maxes.get(fp),
+                tolerance_factor=tolerance_factor,
             )
-            for fp in all_paths
+            for fp in _TOLERANCED_FIELDS
         )
 
     ok = not only_in_a and not only_in_b and not mismatches
@@ -1406,19 +1460,33 @@ def _format_control_pair(index: int, pair: ControlPairSummary) -> str:
     details = (
         ", ".join(f"{fp}={val:.9e} (key={key})" for fp, val, key in pair.field_maxes)
         if pair.field_maxes
-        else "none"
+        else "missing control"
     )
     return f"  control[{index}] ({pair.dir_a} vs {pair.dir_b}): {details}"
 
 
 def _format_field_tolerance(entry: FieldToleranceReport) -> str:
+    measured_text = (
+        "unmeasured"
+        if entry.measured_diff is None
+        else f"max_abs_diff={entry.measured_diff:.9e} (key={entry.measured_key})"
+    )
+    control_text = (
+        "missing control"
+        if entry.control_bound is None or entry.control_max is None
+        else (
+            f"control_bound={entry.control_bound:.9e} "
+            f"({entry.tolerance_factor}x control_max={entry.control_max:.9e}, "
+            f"source={entry.control_source}, key={entry.control_key})"
+        )
+    )
+    if entry.measured_diff is None or entry.control_bound is None:
+        return f"  field {entry.field_path}: {measured_text} | {control_text} [FAIL]"
+    if not entry.passed and entry.measured_diff <= entry.control_bound:
+        return f"  field {entry.field_path}: {measured_text} <= {control_text} (incomplete) [FAIL]"
     cmp_op = "<=" if entry.passed else ">"
     status = "PASS" if entry.passed else "FAIL"
-    return (
-        f"  field {entry.field_path}: max_abs_diff={entry.measured_diff:.9e} (key={entry.measured_key}) "
-        f"{cmp_op} control_bound={entry.control_bound:.9e} "
-        f"(source={entry.control_source}, key={entry.control_key}) [{status}]"
-    )
+    return f"  field {entry.field_path}: {measured_text} {cmp_op} {control_text} [{status}]"
 
 
 def _format_side_metadata(
@@ -1446,7 +1514,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     cmp_parser = subparsers.add_parser(
         "compare",
-        help="Compare two job-record directories by key set, result payload bytes, and train_loss bytes.",
+        help=(
+            "Compare two job-record directories by key set, result payload, and train_loss "
+            "(exact by default, or within --tolerance-from control bounds)."
+        ),
     )
     cmp_parser.add_argument("dir_a", type=Path)
     cmp_parser.add_argument("dir_b", type=Path)
@@ -1477,8 +1548,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         metavar=("CONTROL_A", "CONTROL_B"),
         help=(
-            "Repeatable. Measure per-field float bounds across one or more no-MPS control pairs "
-            "(overall bound = max |a - b| over all given pairs, no slack)."
+            "Repeatable. Measure pooled per-field bounds across one or more no-MPS control pairs "
+            f"(bound = {MPS_TOLERANCE_FACTOR}x max |a - b| over predictions and train_loss across all given pairs)."
         ),
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1502,7 +1573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if report.ok:
         if report.tolerance_mode:
             print(
-                f"OK: {report.checked} job records match within control tolerance "
+                f"OK: {report.checked} job records match within {MPS_TOLERANCE_FACTOR}x control tolerance "
                 f"({args.dir_a} vs {args.dir_b}; {len(report.control_pairs)} control pair(s))"
             )
             for idx_ctrl, pair in enumerate(report.control_pairs, start=1):

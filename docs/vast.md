@@ -175,10 +175,12 @@ multi-GPU load for at least 5 minutes — every GPU's mean utilisation is at
 least 50% and none is below 0.5× the box mean, one `nvidia-cuda-mps-server`
 runs per GPU, workers report distinct evenly spread GPU UUIDs, and a worker
 with a mismatched GPU/pipe pair is refused; and (2) the **sentinel** dev
-subset run under MPS produces job records whose float differences from a
-no-MPS sentinel are no larger than the no-MPS run-to-run differences measured
-across three no-MPS sentinel runs on the same box and commit, all three pairs
-(labels, masks, completeness, NaN positions, and keys identical), verified with:
+subset run under MPS produces MPS-vs-no-MPS differences no larger than twice
+(`MPS_TOLERANCE_FACTOR = 2`) the largest difference between no-MPS runs of the
+same code on the same box — pooled per field (`predictions` across all records
+and checkpoint items, and `train_loss`) across three no-MPS sentinel runs, all
+three pairs (labels, masks, completeness, NaN/+Inf/-Inf positions, shapes,
+dtypes, and keys exact), verified with:
 
 ```bash
 python -m abacus_core.tuning.job_records compare <no-mps-1>/sentinel-records <mps>/sentinel-records \

@@ -5959,7 +5959,7 @@ on the v1 search, are v2.1 and v1.1 (`tuning/power_launch.py`). Default
   new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
 - `sentinel_jobs(provider, *, device="cuda", horizon=1, fold_id=None, seeds=None, epochs=20, head=None) -> tuple[tuple[object, ...], ...]`:
-  fixed, deterministic dev subset for D-111 MPS byte-identity checks (both depths, both supervision cases, dropout 0 and 0.1, both `checkpoints` and `fit` kinds, and one floor-cross fit at floor 15). Uses seeds strictly from `VALIDATION_SEEDS` `(0, 1, 2)` and expands across legal folds/configs when `ABACUS_WORKER_GPUS` has `>4` GPUs so job count is at least `max(9, 2 * len(ABACUS_WORKER_GPUS))`.
+  fixed, deterministic dev subset for D-111 MPS sentinel verification (both depths, both supervision cases, dropout 0 and 0.1, both `checkpoints` and `fit` kinds, and one floor-cross fit at floor 15). Uses seeds strictly from `VALIDATION_SEEDS` `(0, 1, 2)` and expands across legal folds/configs when `ABACUS_WORKER_GPUS` has `>4` GPUs so job count is at least `max(9, 2 * len(ABACUS_WORKER_GPUS))`.
 - `run_v2_sentinel(*, bundle=None, run_root=None, validation_options=None, workers=None, device=None) -> Path`:
   verifies the bundle `code_digest` against the running source tree, refuses an existing non-empty or symlinked `<run_root>/sentinel-records` directory, defaults `workers` to `max(4, 2 * len(ABACUS_WORKER_GPUS))`, writes `<run_root>/sentinel-records/sentinel-manifest.json` with all expected job keys, and dispatches only `sentinel_jobs` through `JobRecordStore`. Called by the notebook's `t6a-v2-run` cell when `ABACUS_6A_SENTINEL=1` (skipping the full matrix).
 - `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ..., record_dir=None) -> V2Selection`.
@@ -6113,7 +6113,8 @@ enters `ResultRecord`, `selection_fingerprint`, the selection, its receipt, or
 the freeze.
 
 - `JOB_RECORD_SCHEMA = "abacus-v2-job-record-v1"`,
-  `HEARTBEAT_FILENAME = "heartbeat.json"`, `HEARTBEAT_INTERVAL_SECONDS = 30.0`
+  `HEARTBEAT_FILENAME = "heartbeat.json"`, `HEARTBEAT_INTERVAL_SECONDS = 30.0`,
+  `MPS_TOLERANCE_FACTOR = 2`
 - `class CorruptJobRecordError(ValueError)`: torn, unreadable, or
   SHA-256-mismatched record file; `JobRecordStore.load_or_prune` deletes the
   file and refits the job.
@@ -6151,7 +6152,7 @@ the freeze.
   `ABACUS_MPS_PIPE_PREFIX` + `ABACUS_WORKER_GPUS` when omitted), and heartbeat
   for `_dispatch` resume and per-result writes.
 - `class ControlPairSummary(dir_a, dir_b, field_maxes)`,
-  `class FieldToleranceReport(field_path, control_bound, control_key, control_source, measured_diff, measured_key, passed)`,
+  `class FieldToleranceReport(field_path, control_bound, control_key, control_source, measured_diff, measured_key, passed, control_max=None, tolerance_factor=2)`,
   `class RecordComparison(ok, checked, only_in_a, only_in_b, mismatches, mps_a=(), mps_b=(), gpu_uuids_a=(), gpu_uuids_b=(), mps_pipes_a=(), mps_pipes_b=(), mps_live_a=False, mps_live_b=False, tolerance_mode=False, control_pairs=(), field_tolerances=())`,
   and `compare_record_dirs(dir_a, dir_b, *, require_mps_differ=False, require_gpus=None, expect_jobs=None, tolerance_from=None) -> RecordComparison`:
   compares two distinct job-record directories (refusing the same resolved
@@ -6159,24 +6160,34 @@ the freeze.
   `train_loss`), per-record `ResultRecord` payload, and `train_loss`, verifying
   against `expect_jobs` or `sentinel-manifest.json` when present. Default mode
   (`tolerance_from=None`) requires exact byte equality; with `tolerance_from`
-  given one `(control_a, control_b)` pair or a sequence of control pairs (each
-  holding the exact same key set), measures per-field-path float bounds
-  `max |control_a - control_b|` across every record of every pair (no slack)
-  and passes iff every float field satisfies `max |a - b| <= bound` with exact
-  NaN/Inf positions, shapes, dtypes, labels, masks, targets, and non-float
-  fields. Ignores non-scientific metadata (`mps`, `gpu_index`, `gpu_uuid`,
-  `worker_pid`, `mps_pipe`, `mps_pipe_live`, timestamps, `heartbeat.json`,
-  outer `payload_sha256`) during value comparison while reporting per-side
-  `mps` flags, MPS pipe status, GPU UUIDs, each control pair's per-field max,
-  and overall tolerance bounds with their source pair, and optionally enforcing
-  `require_mps_differ` and `require_gpus`.
+  given one `(control_a, control_b)` pair or a sequence of distinct no-MPS
+  control pairs (refusing duplicate or reversed pairs, non-sequence containers
+  such as `str`/`bytes`/`Path`, any control resolving to `dir_b`, any control
+  record with `mps=True` or a live MPS pipe, foreign GPU UUIDs outside
+  `dir_a`/`dir_b`, or payload/schema disagreement with `dir_a`), computes two
+  pooled absolute bounds — one for `predictions` (across all records and
+  checkpoint items) and one for `train_loss` — as `MPS_TOLERANCE_FACTOR` (`2`)
+  times `max |control_a - control_b|` across all control pairs, rejecting
+  float64 difference or scaling overflow, and passes iff `max |a - b| <= bound`
+  with exact shapes, dtypes, NaN/+Inf/-Inf positions, and byte-exact equality
+  on every other payload field (`identity`, `cell`, `config_id`, `seed`,
+  `folds`, `complete`, `labels`, `mask`). Ignores non-scientific metadata
+  (`mps`, `gpu_index`, `gpu_uuid`, `worker_pid`, `mps_pipe`, `mps_pipe_live`,
+  timestamps, `heartbeat.json`, outer `payload_sha256`) during value comparison
+  while reporting per-side `mps` flags, MPS pipe status, GPU UUIDs, each
+  control pair's maxima, and overall raw `control_max` plus factor-scaled
+  `control_bound` with its source pair (printing `unmeasured` /
+  `missing control` without `[PASS]` whenever a field was not measured or
+  lacked a control bound), and optionally enforcing `require_mps_differ` and
+  `require_gpus`.
 - `main(argv=None) -> int`: CLI entry point for
   `python -m abacus_core.tuning.job_records compare DIR_A DIR_B [--require-mps-differ] [--require-gpus N] [--expect-jobs MANIFEST] [--tolerance-from CONTROL_A CONTROL_B ...]`,
   printing per-side `mps` flags, MPS pipe status, GPU UUIDs, and (in tolerance
-  mode) each control pair's per-field max plus overall control bounds (with
-  source pair) vs measured max abs diffs, exiting 0 only when all records are
-  complete, pass the byte or control-tolerance check, and satisfy any requested
-  gates (1 otherwise).
+  mode) each control pair's maxima plus pooled `predictions` and `train_loss`
+  raw control maxes and `MPS_TOLERANCE_FACTOR`-scaled bounds (with source pair,
+  or `unmeasured` / `missing control` on failure) vs measured max abs diffs,
+  exiting 0 only when all records are complete, pass the exact or
+  control-tolerance check, and satisfy any requested gates (1 otherwise).
 
 **Tests:** `tests/shared/test_tuning_job_records.py`, `tests/shared/test_mps_sentinel.py`.
 
