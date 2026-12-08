@@ -513,6 +513,25 @@ class JobKeyAndIdentityTests(unittest.TestCase):
             with self.assertRaises(ContractViolation):
                 device_class_string("cuda")
 
+    def test_device_class_refuses_missing_gpu_id_in_abacus_worker_gpus(self) -> None:
+        real_import = importlib.import_module
+
+        def no_pynvml(name: str, package: str | None = None) -> object:
+            if name == "pynvml":
+                raise ImportError("no pynvml")
+            return real_import(name, package)
+
+        fake_done = subprocess.CompletedProcess(
+            args=["nvidia-smi"], returncode=0, stdout="0, GPU-0000, NVIDIA GeForce RTX 5090\n", stderr="",
+        )
+        env = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")}
+        env["ABACUS_WORKER_GPUS"] = "0,1"
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
+            with self.assertRaisesRegex(ContractViolation, "'1'"):
+                device_class_string("cuda")
+
     def test_device_class_refuses_when_nvml_and_nvidia_smi_fail_without_calling_torch_cuda(self) -> None:
         import torch
 
