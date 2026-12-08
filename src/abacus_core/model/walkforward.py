@@ -873,6 +873,20 @@ def _worker_gpu_metadata(device: str) -> tuple[int | None, str | None]:
     return gpu_index, uuid_str
 
 
+def _worker_mps_metadata() -> tuple[str | None, bool]:
+    """Return ``(mps_pipe, mps_pipe_live)`` observed inside this worker at fit time."""
+    raw_pipe = os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+    if raw_pipe is None or not raw_pipe.strip():
+        return None, False
+    pipe_dir = raw_pipe.strip()
+    control = os.path.join(pipe_dir, "control")
+    try:
+        live = os.path.exists(control) and not os.path.isdir(control)
+    except OSError:
+        live = False
+    return pipe_dir, live
+
+
 def _start_spawned_worker(
     settings: _WorkerSettings,
     parent_pid: int,

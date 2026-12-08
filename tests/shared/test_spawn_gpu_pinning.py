@@ -630,6 +630,80 @@ print(json.dumps(rows))
         self.assertEqual(sorted(row[1] for row in rows), ["2", "5"])
         self.assertEqual([row[2] for row in rows], ["PCI_BUS_ID", "PCI_BUS_ID"])
 
+    def test_eight_gpu_recorded_job_plan_covers_all_eight_gpus_and_passes_compare(self) -> None:
+        """Host-side proof for HIGH F: 2 x count legal jobs across 8 workers cover GPUs 0..7."""
+        done = _run_pool_script(
+            """
+import numpy as np
+from pathlib import Path
+from abacus_core.model.fold_fit import HeadSpec, NeuralSpec
+from abacus_core.tuning.job_records import (
+    JobRecordStore,
+    compare_record_dirs,
+    device_class_string,
+    job_key,
+)
+from abacus_core.tuning.protocol import Cell
+from abacus_core.tuning.search import ResultRecord
+
+gpu_count = 8
+head = HeadSpec(3, 12)
+neural = NeuralSpec(0.003, 8, 0.0, 20, network="v2", lags=6, weight_decay=0.1, rgat_layers=1)
+cell = Cell(horizon=1, supervision="cpi_only")
+jobs = [
+    ("fit", None, "cpu", cell, "V2-D1-L6-W8-DR0-LM0-G30", seed, fold_id, head, neural, 0.0, 30)
+    for fold_id in range(gpu_count)
+    for seed in (0, 1)
+]
+with tempfile.TemporaryDirectory() as barrier, tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+    # Barrier forces all 8 spawned workers to start and hold their pinned GPU before completing.
+    wave_1 = list(walkforward._map_spawned(probe.gpu_env_barrier, [(barrier, gpu_count)] * gpu_count, gpu_count))
+    wave_2 = list(walkforward._map_spawned(probe.gpu_env, [0.05] * gpu_count, gpu_count))
+    assignments = wave_1 + wave_2
+    dcls = device_class_string("cpu")
+    store_a = JobRecordStore(tmp_a, bundle_digest="a" * 64, code_digest="b" * 64, device_class=dcls, mps=False)
+    store_b = JobRecordStore(tmp_b, bundle_digest="a" * 64, code_digest="b" * 64, device_class=dcls, mps=True)
+    losses = np.linspace(1.0, 0.2, 20, dtype=np.float64)
+    for job, row in zip(jobs, assignments, strict=True):
+        gpu_idx = int(row[1])
+        rec = ResultRecord(
+            cell=cell,
+            config_id="V2-D1-L6-W8-DR0-LM0-G30",
+            seed=job[5],
+            folds=(job[6],),
+            predictions=np.array([0.1 * gpu_idx], dtype=np.float64),
+            labels=np.array([0.2], dtype=np.float64),
+            mask=np.array([True], dtype=np.bool_),
+            complete=True,
+        )
+        ident = store_a.identity_for(job)
+        key = job_key(ident)
+        store_a.save(key, ident, rec, losses, gpu_index=gpu_idx, gpu_uuid=f"uuid-{gpu_idx}")
+        store_b.save(
+            key, ident, rec, losses,
+            gpu_index=gpu_idx, gpu_uuid=f"uuid-{gpu_idx}",
+            mps_pipe=f"/tmp/nvidia-mps-{gpu_idx}", mps_pipe_live=True,
+        )
+    rep_ok = compare_record_dirs(tmp_a, tmp_b, require_mps_differ=True, require_gpus=gpu_count)
+    rep_9 = compare_record_dirs(tmp_a, tmp_b, require_mps_differ=True, require_gpus=gpu_count + 1)
+    print(json.dumps({
+        "n_jobs": len(jobs),
+        "wave_1_gpus": sorted(int(r[1]) for r in wave_1),
+        "gpus_b": list(rep_ok.gpu_uuids_b),
+        "rep_ok": rep_ok.ok,
+        "rep_9": rep_9.ok,
+    }))
+""",
+            env={"ABACUS_WORKER_GPUS": "0,1,2,3,4,5,6,7"},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["n_jobs"], 16)
+        self.assertEqual(out["wave_1_gpus"], list(range(8)))
+        self.assertEqual(out["gpus_b"], [f"uuid-{i}" for i in range(8)])
+        self.assertTrue(out["rep_ok"])
+        self.assertFalse(out["rep_9"])
+
 
 if __name__ == "__main__":
     unittest.main()

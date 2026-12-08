@@ -1,6 +1,7 @@
 """Durable per-job validation records, resume, train_loss, and parent heartbeat (T4)."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib
 import io
@@ -726,6 +727,52 @@ class JobRecordPersistenceTests(unittest.TestCase):
         reloaded = read_job_record(torn_path, expected_key=key, expected_identity=identity)
         assert isinstance(reloaded.result, ResultRecord)
         np.testing.assert_array_equal(reloaded.result.predictions, true_record.predictions)
+
+    def test_transient_os_error_propagates_and_keeps_valid_record(self) -> None:
+        store = JobRecordStore(
+            self.record_dir,
+            bundle_digest=BUNDLE_DIGEST,
+            code_digest=CODE_DIGEST,
+            device_class=DEVICE_CLASS,
+        )
+        job = _sample_fit_job()
+        identity = store.identity_for(job)
+        key = job_key(identity)
+        path = write_job_record(
+            self.record_dir,
+            key,
+            identity,
+            _sample_record(pred=4.5),
+            np.array([1.0, 0.5], dtype=np.float64),
+        )
+        original_bytes = path.read_bytes()
+
+        with mock.patch.object(
+            Path, "read_bytes", side_effect=OSError(errno.EIO, os.strerror(errno.EIO)),
+        ):
+            with self.assertRaises(OSError) as read_ctx:
+                read_job_record(path, expected_key=key, expected_identity=identity)
+            self.assertEqual(read_ctx.exception.errno, errno.EIO)
+
+            with self.assertRaises(OSError) as load_ctx:
+                store.load_or_prune(key, identity)
+            self.assertEqual(load_ctx.exception.errno, errno.EIO)
+
+            with (
+                mock.patch(
+                    "abacus_core.tuning.v2_launch._run_v2_job_with_losses",
+                    side_effect=AssertionError("must not refit after transient read OSError"),
+                ),
+                self.assertRaises(OSError) as dispatch_ctx,
+            ):
+                _dispatch([job], workers=1, progress="Pass 2 h=1 cpi_only", record_store=store)
+            self.assertEqual(dispatch_ctx.exception.errno, errno.EIO)
+
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), original_bytes)
+        reloaded = read_job_record(path, expected_key=key, expected_identity=identity)
+        assert isinstance(reloaded.result, ResultRecord)
+        np.testing.assert_array_equal(reloaded.result.predictions, _sample_record(pred=4.5).predictions)
 
     def test_hash_mismatch_is_deleted_and_refitted(self) -> None:
         """Mutation guard: dropping the SHA-256 check lets altered payload survive without refit."""
@@ -1556,7 +1603,10 @@ class CliRecordDirTests(unittest.TestCase):
             rc = cli.main([*base_argv, "--benchmark-root", "/tmp/bench-flag"])
         self.assertEqual(rc, 0)
         load_bench.assert_called_once_with(
-            Path("/tmp/bench-flag"), target_digest="d" * 64, tuning_freeze=fake_v1,
+            Path("/tmp/bench-flag"),
+            target_digest="d" * 64,
+            tuning_freeze=fake_v1,
+            periods=("validation",),
         )
         self.assertEqual(v2_run.call_args.kwargs["benchmarks"], sentinel_benchmarks)
 
@@ -1578,7 +1628,10 @@ class CliRecordDirTests(unittest.TestCase):
             rc = cli.main(base_argv)
         self.assertEqual(rc, 0)
         load_bench.assert_called_once_with(
-            Path("/tmp/bench-env"), target_digest="e" * 64, tuning_freeze=fake_v1,
+            Path("/tmp/bench-env"),
+            target_digest="e" * 64,
+            tuning_freeze=fake_v1,
+            periods=("validation",),
         )
         self.assertEqual(v2_run.call_args.kwargs["benchmarks"], sentinel_benchmarks)
 
@@ -1595,6 +1648,34 @@ class CliRecordDirTests(unittest.TestCase):
             rc = cli.main(base_argv)
         self.assertEqual(rc, 0)
         self.assertEqual(v2_run.call_args.kwargs["benchmarks"], ())
+
+    def test_benchmarks_for_validation_passes_validation_only_period(self) -> None:
+        from abacus_core.recorded_benchmarks import RecordedBenchmarkError
+        from abacus_core.tuning.freeze import BenchmarkFreeze
+
+        fake_row = BenchmarkFreeze(
+            benchmark_id="sarima",
+            horizon=1,
+            status="selected",
+            candidate_id="S1",
+            detail="order=(1,0,0)",
+            results_digest="1" * 64,
+        )
+        fake_v1 = mock.MagicMock(benchmarks=(fake_row,))
+        fake_bundle = mock.MagicMock()
+
+        def validation_only_loader(_root: Path, *, periods: tuple[str, ...], **_kwargs: object) -> object:
+            if "test" in periods:
+                raise RecordedBenchmarkError("missing benchmarks-test panel")
+            return mock.MagicMock()
+
+        with mock.patch("abacus_core.recorded_benchmarks.validation_target_digest", return_value="d" * 64), \
+                mock.patch("abacus_core.recorded_benchmarks.read_benchmark_freeze", return_value=mock.MagicMock(digest="f" * 64, configs={})), \
+                mock.patch("abacus_core.recorded_benchmarks.benchmark_status_from_harness", return_value=[fake_row.to_dict()]), \
+                mock.patch("abacus_core.recorded_benchmarks.load_recorded_benchmarks", side_effect=validation_only_loader) as load_panels:
+            rows = cli._benchmarks_for_validation("/tmp/val-only-bench", fake_bundle, fake_v1)
+        self.assertEqual(rows, (fake_row,))
+        self.assertEqual(load_panels.call_args.kwargs["periods"], ("validation",))
 
 
 if __name__ == "__main__":

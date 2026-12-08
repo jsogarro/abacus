@@ -10,7 +10,8 @@ directory fsync (reusing :mod:`abacus_core.model.artefacts`).
 
 On resume:
 - A missing key is fitted.
-- A torn, unreadable, or hash-mismatched file is deleted and refitted.
+- A torn, malformed, or hash-mismatched file is deleted and refitted; I/O
+  errors (``OSError``) propagate without unlinking the file.
 - A file whose verified payload carries an embedded identity disagreeing with
   its filename or expected key raises :class:`ContractViolation`.
 - A second write to an existing key is a no-op when the existing file verifies
@@ -50,6 +51,8 @@ __all__: tuple[str, ...] = (
     "HEARTBEAT_FILENAME",
     "HEARTBEAT_INTERVAL_SECONDS",
     "JOB_RECORD_SCHEMA",
+    "SENTINEL_MANIFEST_FILENAME",
+    "SENTINEL_MANIFEST_SCHEMA",
     "CorruptJobRecordError",
     "RecordComparison",
     "HeartbeatWriter",
@@ -60,17 +63,20 @@ __all__: tuple[str, ...] = (
     "job_key",
     "read_job_record",
     "write_job_record",
+    "write_sentinel_manifest",
     "compare_record_dirs",
     "main",
 )
 
 JOB_RECORD_SCHEMA: Final[str] = "abacus-v2-job-record-v1"
+SENTINEL_MANIFEST_SCHEMA: Final[str] = "abacus-sentinel-manifest-v1"
+SENTINEL_MANIFEST_FILENAME: Final[str] = "sentinel-manifest.json"
 HEARTBEAT_FILENAME: Final[str] = "heartbeat.json"
 HEARTBEAT_INTERVAL_SECONDS: Final[float] = 30.0
 
 
 class CorruptJobRecordError(ValueError):
-    """Raised when a job record file is torn, unreadable, or fails its SHA-256 check."""
+    """Raised when bytes read from a job record are torn, malformed, or fail their SHA-256 check."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +92,8 @@ class JobRecord:
     gpu_index: int | None = None
     gpu_uuid: str | None = None
     worker_pid: int | None = None
+    mps_pipe: str | None = None
+    mps_pipe_live: bool = False
 
 
 def _utc_now() -> str:
@@ -358,6 +366,8 @@ def write_job_record(
     gpu_index: int | None = None,
     gpu_uuid: str | None = None,
     worker_pid: int | None = None,
+    mps_pipe: str | None = None,
+    mps_pipe_live: bool = False,
 ) -> Path:
     """Atomically write one immutable job record with embedded payload SHA-256.
 
@@ -366,8 +376,9 @@ def write_job_record(
     :class:`ContractViolation` (identity mismatch) or
     :class:`CorruptJobRecordError` (corrupt/torn file). Uses temp file + fsync +
     ``os.replace`` + directory fsync from :mod:`abacus_core.model.artefacts`.
-    ``mps``, ``gpu_index``, ``gpu_uuid``, and ``worker_pid`` record run metadata
-    (D-111) in payload metadata outside ``identity`` and ``key``.
+    ``mps``, ``gpu_index``, ``gpu_uuid``, ``worker_pid``, ``mps_pipe``, and
+    ``mps_pipe_live`` record run metadata (D-111) in payload metadata outside
+    ``identity`` and ``key``.
     """
     actual_key = job_key(identity)
     if actual_key != key:
@@ -384,6 +395,13 @@ def write_job_record(
         raise ContractViolation(f"gpu_uuid must be None or a non-empty string, got {gpu_uuid!r}")
     if worker_pid is not None and (type(worker_pid) is not int or worker_pid <= 0):
         raise ContractViolation(f"worker_pid must be None or a positive int, got {worker_pid!r}")
+    if mps_pipe is not None and (not isinstance(mps_pipe, str) or not mps_pipe.strip()):
+        raise ContractViolation(f"mps_pipe must be None or a non-empty string, got {mps_pipe!r}")
+    if type(mps_pipe_live) is not bool:
+        raise ContractViolation(f"mps_pipe_live must be a bool, got {mps_pipe_live!r}")
+    clean_pipe = mps_pipe.strip() if mps_pipe is not None else None
+    if mps_pipe_live and clean_pipe is None:
+        raise ContractViolation("mps_pipe_live cannot be True when mps_pipe is None")
     clean_uuid = gpu_uuid.strip() if gpu_uuid is not None else None
 
     record_dir.mkdir(parents=True, exist_ok=True)
@@ -402,6 +420,8 @@ def write_job_record(
             "gpu_index": gpu_index,
             "gpu_uuid": clean_uuid,
             "worker_pid": worker_pid,
+            "mps_pipe": clean_pipe,
+            "mps_pipe_live": mps_pipe_live,
         },
         protocol=pickle.HIGHEST_PROTOCOL,
     )
@@ -420,7 +440,9 @@ def write_job_record(
 
 
 _BODY_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"schema", "identity", "result", "train_loss", "mps"})
-_BODY_ALLOWED_KEYS: Final[frozenset[str]] = _BODY_REQUIRED_KEYS | frozenset({"gpu_index", "gpu_uuid", "worker_pid"})
+_BODY_ALLOWED_KEYS: Final[frozenset[str]] = _BODY_REQUIRED_KEYS | frozenset(
+    {"gpu_index", "gpu_uuid", "worker_pid", "mps_pipe", "mps_pipe_live"}
+)
 
 
 def read_job_record(
@@ -431,15 +453,14 @@ def read_job_record(
 ) -> JobRecord:
     """Read and verify one job record file.
 
-    Raises :class:`CorruptJobRecordError` for unreadable/torn files or a
-    payload SHA-256 mismatch. Raises :class:`ContractViolation` when a
+    Raises :class:`CorruptJobRecordError` when the bytes read are torn,
+    malformed, or fail their payload SHA-256 check. I/O errors
+    (:class:`OSError`) propagate directly so transient read failures are not
+    mistaken for corruption. Raises :class:`ContractViolation` when a
     hash-verified file's embedded identity disagrees with its filename or caller
     expectations.
     """
-    try:
-        raw = path.read_bytes()
-    except OSError as error:
-        raise CorruptJobRecordError(f"{path}: unreadable job record: {error}") from error
+    raw = path.read_bytes()
     try:
         envelope_obj: object = pickle.loads(raw)
     except Exception as error:
@@ -494,6 +515,18 @@ def read_job_record(
         raise CorruptJobRecordError(f"{path}: job record worker_pid must be None or a positive int")
     worker_pid: int | None = worker_pid_obj
 
+    mps_pipe_obj: object = body_obj.get("mps_pipe")
+    if mps_pipe_obj is not None and (not isinstance(mps_pipe_obj, str) or not mps_pipe_obj.strip()):
+        raise CorruptJobRecordError(f"{path}: job record mps_pipe must be None or a non-empty string")
+    mps_pipe: str | None = mps_pipe_obj.strip() if isinstance(mps_pipe_obj, str) else None
+
+    mps_pipe_live_obj: object = body_obj.get("mps_pipe_live", False)
+    if type(mps_pipe_live_obj) is not bool:
+        raise CorruptJobRecordError(f"{path}: job record mps_pipe_live must be a bool")
+    if mps_pipe_live_obj and mps_pipe is None:
+        raise CorruptJobRecordError(f"{path}: job record mps_pipe_live is True without mps_pipe")
+    mps_pipe_live: bool = mps_pipe_live_obj
+
     identity_obj: object = body_obj["identity"]
     if not isinstance(identity_obj, dict) or not all(isinstance(k, str) for k in identity_obj):
         raise ContractViolation(f"{path}: embedded job identity must be a string-keyed dict")
@@ -528,6 +561,8 @@ def read_job_record(
         gpu_index=gpu_index,
         gpu_uuid=gpu_uuid,
         worker_pid=worker_pid,
+        mps_pipe=mps_pipe,
+        mps_pipe_live=mps_pipe_live,
     )
 
 
@@ -635,6 +670,8 @@ class JobRecordStore:
         gpu_index: int | None = None,
         gpu_uuid: str | None = None,
         worker_pid: int | None = None,
+        mps_pipe: str | None = None,
+        mps_pipe_live: bool = False,
     ) -> Path:
         return write_job_record(
             self.record_dir,
@@ -646,7 +683,35 @@ class JobRecordStore:
             gpu_index=gpu_index,
             gpu_uuid=gpu_uuid,
             worker_pid=worker_pid,
+            mps_pipe=mps_pipe,
+            mps_pipe_live=mps_pipe_live,
         )
+
+
+def write_sentinel_manifest(
+    record_dir: Path,
+    expected_keys: Sequence[str],
+    *,
+    bundle_digest: str,
+    code_digest: str,
+    device_class: str,
+) -> Path:
+    """Atomically write ``sentinel-manifest.json`` listing the expected job keys."""
+    keys = [str(k) for k in expected_keys]
+    if not keys or len(set(keys)) != len(keys) or any(not k.strip() for k in keys):
+        raise ContractViolation("sentinel manifest requires non-empty unique expected job keys")
+    record_dir.mkdir(parents=True, exist_ok=True)
+    target = record_dir / SENTINEL_MANIFEST_FILENAME
+    payload = {
+        "schema": SENTINEL_MANIFEST_SCHEMA,
+        "bundle_digest": _require_nonempty(bundle_digest, "bundle_digest"),
+        "code_digest": _require_nonempty(code_digest, "code_digest"),
+        "device_class": _require_nonempty(device_class, "device_class"),
+        "expected_keys": keys,
+    }
+    _write_durable(target, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    _fsync_dir(record_dir)
+    return target
 
 
 @dataclass(frozen=True, slots=True)
@@ -662,6 +727,10 @@ class RecordComparison:
     mps_b: tuple[bool, ...] = ()
     gpu_uuids_a: tuple[str, ...] = ()
     gpu_uuids_b: tuple[str, ...] = ()
+    mps_pipes_a: tuple[str, ...] = ()
+    mps_pipes_b: tuple[str, ...] = ()
+    mps_live_a: bool = False
+    mps_live_b: bool = False
 
 
 def _array_signature(array: NDArray[np.float64] | NDArray[np.bool_]) -> tuple[tuple[int, ...], str, bytes]:
@@ -691,10 +760,57 @@ def _result_bytes_signature(result: object) -> tuple[str, tuple[tuple[object, ..
     raise ContractViolation(f"unsupported job record result type {type(result).__name__}")
 
 
-def _record_metadata(record: JobRecord, mps_set: set[bool], uuid_set: set[str]) -> None:
+def _load_expected_keys(manifest_path: Path) -> tuple[str, ...]:
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        keys_obj = raw.get("expected_keys")
+    elif isinstance(raw, list):
+        keys_obj = raw
+    else:
+        raise ValueError(f"{manifest_path}: expected JSON object with 'expected_keys' or JSON list")
+    if not isinstance(keys_obj, list) or not keys_obj or not all(
+        isinstance(item, str) and item.strip() for item in keys_obj
+    ):
+        raise ValueError(f"{manifest_path}: expected_keys must be a non-empty list of strings")
+    return tuple(item.strip() for item in keys_obj)
+
+
+def _check_record_complete(record: JobRecord) -> str | None:
+    rows: tuple[ResultRecord, ...]
+    if isinstance(record.result, ResultRecord):
+        rows = (record.result,)
+    elif isinstance(record.result, tuple) and all(isinstance(item, ResultRecord) for item in record.result):
+        rows = record.result
+    else:
+        return f"unsupported job record result type {type(record.result).__name__}"
+    if any(not row.complete for row in rows):
+        return "record is incomplete (complete=False)"
+    neural_obj = record.identity.get("neural")
+    if isinstance(neural_obj, Mapping):
+        epochs_obj = neural_obj.get("epochs")
+        if type(epochs_obj) is int and epochs_obj > 0:
+            if len(record.train_loss) != epochs_obj:
+                return f"incomplete train_loss length {len(record.train_loss)} != expected epochs {epochs_obj}"
+    if not bool(np.isfinite(record.train_loss).all()):
+        return "train_loss contains non-finite values"
+    return None
+
+
+def _record_metadata(
+    record: JobRecord,
+    mps_set: set[bool],
+    uuid_set: set[str],
+    pipe_set: set[str],
+    live_flags: list[bool],
+) -> None:
     mps_set.add(bool(record.mps))
     if isinstance(record.gpu_uuid, str) and record.gpu_uuid.strip():
         uuid_set.add(record.gpu_uuid.strip())
+    pipe_obj = getattr(record, "mps_pipe", None)
+    live_obj = bool(getattr(record, "mps_pipe_live", False))
+    if isinstance(pipe_obj, str) and pipe_obj.strip():
+        pipe_set.add(pipe_obj.strip())
+    live_flags.append(bool(isinstance(pipe_obj, str) and pipe_obj.strip() and live_obj))
 
 
 def compare_record_dirs(
@@ -703,14 +819,18 @@ def compare_record_dirs(
     *,
     require_mps_differ: bool = False,
     require_gpus: int | None = None,
+    expect_jobs: str | Path | Sequence[str] | None = None,
 ) -> RecordComparison:
     """Compare two job-record directories by key set, result payload bytes, and train_loss bytes.
 
     Ignores non-scientific metadata (such as ``mps`` flags, ``gpu_index``, ``gpu_uuid``,
-    ``worker_pid``, ``heartbeat.json`` timestamps, and outer pickle ``payload_sha256``)
-    when comparing payload bytes, while reporting per-side ``mps`` flags and distinct GPU
-    UUIDs and optionally enforcing ``require_mps_differ`` and ``require_gpus``.
-    Refuses comparing a directory with itself (same resolved path).
+    ``worker_pid``, ``mps_pipe``, ``mps_pipe_live``, ``heartbeat.json`` timestamps, and
+    outer pickle ``payload_sha256``) when comparing payload bytes, while verifying every
+    record is complete (``complete=True`` with full-epoch finite ``train_loss``),
+    verifying against ``expect_jobs`` or ``sentinel-manifest.json`` when present, and
+    optionally enforcing ``require_mps_differ`` (side A all ``mps=False`` with no live
+    MPS pipe; side B all ``mps=True`` with a worker-reported live MPS control pipe) and
+    ``require_gpus``. Refuses comparing a directory with itself (same resolved path).
     """
     if require_gpus is not None and (type(require_gpus) is not int or require_gpus < 1):
         raise ContractViolation(f"require_gpus must be None or a positive int, got {require_gpus!r}")
@@ -732,6 +852,55 @@ def compare_record_dirs(
             only_in_b=(),
             mismatches=(("<dir>", f"dir_a and dir_b resolve to the same directory: {path_a.resolve()}"),),
         )
+    mismatches: list[tuple[str, str]] = []
+    expected_set: set[str] | None = None
+    if expect_jobs is not None:
+        if isinstance(expect_jobs, (str, Path)):
+            try:
+                expected_set = set(_load_expected_keys(Path(expect_jobs)))
+            except (OSError, ValueError, json.JSONDecodeError) as error:
+                return RecordComparison(
+                    ok=False,
+                    checked=0,
+                    only_in_a=(),
+                    only_in_b=(),
+                    mismatches=(("<expect>", f"invalid --expect-jobs manifest: {error}"),),
+                )
+        else:
+            expected_list = [str(k).strip() for k in expect_jobs]
+            if not expected_list or any(not k for k in expected_list):
+                raise ContractViolation("expect_jobs sequence must contain non-empty key strings")
+            expected_set = set(expected_list)
+    else:
+        manifest_a = path_a / SENTINEL_MANIFEST_FILENAME
+        manifest_b = path_b / SENTINEL_MANIFEST_FILENAME
+        has_a, has_b = manifest_a.is_file(), manifest_b.is_file()
+        if has_a or has_b:
+            keys_from_a: set[str] | None = None
+            keys_from_b: set[str] | None = None
+            if has_a:
+                try:
+                    keys_from_a = set(_load_expected_keys(manifest_a))
+                except (OSError, ValueError, json.JSONDecodeError) as error:
+                    mismatches.append(("<expect>", f"dir_a {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
+            if has_b:
+                try:
+                    keys_from_b = set(_load_expected_keys(manifest_b))
+                except (OSError, ValueError, json.JSONDecodeError) as error:
+                    mismatches.append(("<expect>", f"dir_b {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
+            if has_a != has_b:
+                mismatches.append((
+                    "<expect>",
+                    f"{SENTINEL_MANIFEST_FILENAME} present on only one side (A={has_a}, B={has_b})",
+                ))
+            if keys_from_a is not None and keys_from_b is not None and keys_from_a != keys_from_b:
+                mismatches.append((
+                    "<expect>",
+                    f"{SENTINEL_MANIFEST_FILENAME} expected_keys differ between A ({len(keys_from_a)}) "
+                    f"and B ({len(keys_from_b)})",
+                ))
+            expected_set = keys_from_a if keys_from_a is not None else keys_from_b
+
     keys_a = {p.stem for p in path_a.glob("*.pkl")}
     keys_b = {p.stem for p in path_b.glob("*.pkl")}
     if not keys_a and not keys_b:
@@ -745,11 +914,22 @@ def compare_record_dirs(
     only_in_a = tuple(sorted(keys_a - keys_b))
     only_in_b = tuple(sorted(keys_b - keys_a))
     common = sorted(keys_a & keys_b)
-    mismatches: list[tuple[str, str]] = []
+    if expected_set is not None:
+        missing_expected = sorted(expected_set - set(common))
+        unexpected_keys = sorted((keys_a | keys_b) - expected_set)
+        if missing_expected:
+            mismatches.append(("<expect>", f"missing expected job key(s): {', '.join(missing_expected)}"))
+        if unexpected_keys:
+            mismatches.append(("<expect>", f"unexpected job key(s): {', '.join(unexpected_keys)}"))
+
     mps_seen_a: set[bool] = set()
     mps_seen_b: set[bool] = set()
     uuids_seen_a: set[str] = set()
     uuids_seen_b: set[str] = set()
+    pipes_seen_a: set[str] = set()
+    pipes_seen_b: set[str] = set()
+    live_flags_a: list[bool] = []
+    live_flags_b: list[bool] = []
 
     for key in common:
         try:
@@ -757,26 +937,38 @@ def compare_record_dirs(
         except (CorruptJobRecordError, ContractViolation) as error:
             mismatches.append((key, f"dir_a invalid: {error}"))
             continue
-        _record_metadata(rec_a, mps_seen_a, uuids_seen_a)
+        _record_metadata(rec_a, mps_seen_a, uuids_seen_a, pipes_seen_a, live_flags_a)
         try:
             rec_b = read_job_record(path_b / f"{key}.pkl", expected_key=key)
         except (CorruptJobRecordError, ContractViolation) as error:
             mismatches.append((key, f"dir_b invalid: {error}"))
             continue
-        _record_metadata(rec_b, mps_seen_b, uuids_seen_b)
-        if _result_bytes_signature(rec_a.result) != _result_bytes_signature(rec_b.result):
+        _record_metadata(rec_b, mps_seen_b, uuids_seen_b, pipes_seen_b, live_flags_b)
+        incomplete_a = _check_record_complete(rec_a)
+        incomplete_b = _check_record_complete(rec_b)
+        if incomplete_a is not None:
+            mismatches.append((key, f"dir_a {incomplete_a}"))
+        elif incomplete_b is not None:
+            mismatches.append((key, f"dir_b {incomplete_b}"))
+        elif _result_bytes_signature(rec_a.result) != _result_bytes_signature(rec_b.result):
             mismatches.append((key, "result payload bytes differ"))
         elif _array_signature(rec_a.train_loss) != _array_signature(rec_b.train_loss):
             mismatches.append((key, "train_loss bytes differ"))
 
     for key in only_in_a:
         try:
-            _record_metadata(read_job_record(path_a / f"{key}.pkl", expected_key=key), mps_seen_a, uuids_seen_a)
+            _record_metadata(
+                read_job_record(path_a / f"{key}.pkl", expected_key=key),
+                mps_seen_a, uuids_seen_a, pipes_seen_a, live_flags_a,
+            )
         except (CorruptJobRecordError, ContractViolation):
             pass
     for key in only_in_b:
         try:
-            _record_metadata(read_job_record(path_b / f"{key}.pkl", expected_key=key), mps_seen_b, uuids_seen_b)
+            _record_metadata(
+                read_job_record(path_b / f"{key}.pkl", expected_key=key),
+                mps_seen_b, uuids_seen_b, pipes_seen_b, live_flags_b,
+            )
         except (CorruptJobRecordError, ContractViolation):
             pass
 
@@ -784,13 +976,29 @@ def compare_record_dirs(
     mps_b = tuple(sorted(mps_seen_b))
     gpu_uuids_a = tuple(sorted(uuids_seen_a))
     gpu_uuids_b = tuple(sorted(uuids_seen_b))
+    mps_pipes_a = tuple(sorted(pipes_seen_a))
+    mps_pipes_b = tuple(sorted(pipes_seen_b))
+    mps_any_live_a = any(live_flags_a)
+    mps_all_live_b = bool(live_flags_b) and all(live_flags_b)
 
-    if require_mps_differ and not (mps_a == (False,) and mps_b == (True,)):
-        mismatches.append((
-            "<mps>",
-            f"require-mps-differ failed: side A mps={list(mps_a)}, side B mps={list(mps_b)} "
-            "(expected A=[False] and B=[True])",
-        ))
+    if require_mps_differ:
+        if not (mps_a == (False,) and mps_b == (True,)):
+            mismatches.append((
+                "<mps>",
+                f"require-mps-differ failed: side A mps={list(mps_a)}, side B mps={list(mps_b)} "
+                "(expected A=[False] and B=[True])",
+            ))
+        elif mps_any_live_a:
+            mismatches.append((
+                "<mps>",
+                f"require-mps-differ failed: side A workers reported live MPS pipe(s) {list(mps_pipes_a)}",
+            ))
+        elif not mps_all_live_b:
+            mismatches.append((
+                "<mps>",
+                f"require-mps-differ failed: side B workers did not all report a live MPS control pipe "
+                f"(pipes={list(mps_pipes_b)}, live={sum(live_flags_b)}/{len(live_flags_b)})",
+            ))
     if require_gpus is not None and len(gpu_uuids_b) < require_gpus:
         mismatches.append((
             "<gpus>",
@@ -809,13 +1017,27 @@ def compare_record_dirs(
         mps_b=mps_b,
         gpu_uuids_a=gpu_uuids_a,
         gpu_uuids_b=gpu_uuids_b,
+        mps_pipes_a=mps_pipes_a,
+        mps_pipes_b=mps_pipes_b,
+        mps_live_a=mps_any_live_a,
+        mps_live_b=mps_all_live_b,
     )
 
 
-def _format_side_metadata(label: str, mps: tuple[bool, ...], gpu_uuids: tuple[str, ...]) -> str:
+def _format_side_metadata(
+    label: str,
+    mps: tuple[bool, ...],
+    gpu_uuids: tuple[str, ...],
+    mps_pipes: tuple[str, ...],
+    mps_live: bool,
+) -> str:
     mps_text = ",".join("true" if flag else "false" for flag in mps) if mps else "none"
     gpu_text = ",".join(gpu_uuids) if gpu_uuids else "none"
-    return f"  side {label}: mps=[{mps_text}] gpus={len(gpu_uuids)} [{gpu_text}]"
+    pipe_text = ",".join(mps_pipes) if mps_pipes else "none"
+    return (
+        f"  side {label}: mps=[{mps_text}] mps_live={str(mps_live).lower()} "
+        f"mps_pipes=[{pipe_text}] gpus={len(gpu_uuids)} [{gpu_text}]"
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -834,7 +1056,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmp_parser.add_argument(
         "--require-mps-differ",
         action="store_true",
-        help="Fail unless side A records are all mps=false and side B records are all mps=true.",
+        help="Fail unless side A records are all mps=false (no live pipe) and side B records are all mps=true with a live MPS control pipe.",
     )
     cmp_parser.add_argument(
         "--require-gpus",
@@ -842,6 +1064,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         metavar="N",
         help="Fail unless side B covers at least N distinct GPU UUIDs.",
+    )
+    cmp_parser.add_argument(
+        "--expect-jobs",
+        type=Path,
+        default=None,
+        metavar="MANIFEST",
+        help="Fail unless both sides contain exactly the expected job keys listed in MANIFEST (JSON).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command != "compare":
@@ -853,19 +1082,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.dir_b,
         require_mps_differ=bool(args.require_mps_differ),
         require_gpus=args.require_gpus,
+        expect_jobs=args.expect_jobs,
     )
     if report.ok:
         print(f"OK: {report.checked} job records match bit-for-bit ({args.dir_a} vs {args.dir_b})")
-        print(_format_side_metadata("A", report.mps_a, report.gpu_uuids_a))
-        print(_format_side_metadata("B", report.mps_b, report.gpu_uuids_b))
+        print(_format_side_metadata("A", report.mps_a, report.gpu_uuids_a, report.mps_pipes_a, report.mps_live_a))
+        print(_format_side_metadata("B", report.mps_b, report.gpu_uuids_b, report.mps_pipes_b, report.mps_live_b))
         return 0
     print(
         f"DIFF: checked={report.checked} only_in_a={len(report.only_in_a)} "
         f"only_in_b={len(report.only_in_b)} mismatches={len(report.mismatches)}",
         file=sys.stderr,
     )
-    print(_format_side_metadata("A", report.mps_a, report.gpu_uuids_a), file=sys.stderr)
-    print(_format_side_metadata("B", report.mps_b, report.gpu_uuids_b), file=sys.stderr)
+    print(
+        _format_side_metadata("A", report.mps_a, report.gpu_uuids_a, report.mps_pipes_a, report.mps_live_a),
+        file=sys.stderr,
+    )
+    print(
+        _format_side_metadata("B", report.mps_b, report.gpu_uuids_b, report.mps_pipes_b, report.mps_live_b),
+        file=sys.stderr,
+    )
     for key in report.only_in_a:
         print(f"  only in A: {key}", file=sys.stderr)
     for key in report.only_in_b:

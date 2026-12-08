@@ -25,6 +25,7 @@ from abacus_core.model.fold_fit import (
     HeadSpec,
     NeuralSpec,
 )
+from abacus_core.model.run_specs import VALIDATION_SEEDS
 from abacus_core.tuning import job_records, v2_launch
 from abacus_core.tuning.bundle import LoadedBundle, load_bundle, write_bundle
 from abacus_core.tuning.graph import GraphRecord
@@ -115,7 +116,7 @@ def _sample_record_pair() -> list[tuple[str, dict[str, object], object, np.ndarr
             complete=True,
         ),
     )
-    ckpt_loss = np.array([1.25, 0.75, 0.5], dtype=np.float64)
+    ckpt_loss = np.linspace(1.25, 0.5, 20, dtype=np.float64)
 
     fit_job = ("fit", None, "cpu", cell_all, "V2B-D1-L03-H08-P00-F02-G30", 0, 0, head, neural, 0.2, 30)
     fit_id = job_identity(fit_job, bundle_digest=BUNDLE_DIGEST, code_digest=CODE_DIGEST, device_class=DEVICE_CLASS)
@@ -130,7 +131,7 @@ def _sample_record_pair() -> list[tuple[str, dict[str, object], object, np.ndarr
         mask=np.array([True, True, True], dtype=np.bool_),
         complete=True,
     )
-    fit_loss = np.array([2.0, 1.5, 1.0], dtype=np.float64)
+    fit_loss = np.linspace(2.0, 1.0, 20, dtype=np.float64)
 
     return [
         (ckpt_key, ckpt_id, ckpt_rec, ckpt_loss),
@@ -358,43 +359,58 @@ with tempfile.TemporaryDirectory() as tmp:
             )
 
     def test_sentinel_jobs_scales_default_seeds_for_worker_gpu_count(self) -> None:
-        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
         base_env = {k: v for k, v in os.environ.items() if k != "ABACUS_WORKER_GPUS"}
 
-        for gpu_spec, expected_count, expected_seeds in (
-            (None, 9, (0, 1)),
-            ("0", 9, (0, 1)),
-            ("0,1,2,3", 9, (0, 1)),
-            ("0,1,2,3,4,5,6,7", 17, (0, 1, 2, 3)),
-        ):
-            env = dict(base_env)
-            if gpu_spec is not None:
-                env["ABACUS_WORKER_GPUS"] = gpu_spec
-            with self.subTest(gpus=gpu_spec), mock.patch.dict(os.environ, env, clear=True):
-                jobs = v2_launch.sentinel_jobs(provider, device="cpu")
-                self.assertEqual(len(jobs), expected_count)
+        for folds_per_horizon in (2, 1):
+            provider = SyntheticProvider(horizons=(1,), folds_per_horizon=folds_per_horizon)
+            for gpu_spec in (None, "0", "0,1", "0,1,2,3", "0,1,2,3,4,5,6,7"):
+                env = dict(base_env)
                 if gpu_spec is not None:
-                    n_gpus = len(gpu_spec.split(","))
-                    self.assertGreaterEqual(len(jobs), 2 * n_gpus)
-                # Keep full D-111 axis coverage and unique job keys.
-                self.assertEqual({job[8].rgat_layers for job in jobs}, {1, 2})
-                self.assertEqual({job[3].supervision for job in jobs}, {"cpi_only", "forecast_all"})
-                self.assertEqual({job[8].shared_dropout for job in jobs}, {0.0, 0.1})
-                self.assertEqual({job[10] for job in jobs}, {15, 30})
-                self.assertEqual({job[0] for job in jobs}, {"checkpoints", "fit"})
-                self.assertEqual(tuple(sorted({job[5] for job in jobs})), expected_seeds)
-                keys = {
-                    job_key(
-                        job_identity(
-                            job,
-                            bundle_digest=BUNDLE_DIGEST,
-                            code_digest=CODE_DIGEST,
-                            device_class=DEVICE_CLASS,
+                    env["ABACUS_WORKER_GPUS"] = gpu_spec
+                with self.subTest(folds=folds_per_horizon, gpus=gpu_spec), mock.patch.dict(os.environ, env, clear=True):
+                    jobs = v2_launch.sentinel_jobs(provider, device="cpu")
+                    n_gpus = len(gpu_spec.split(",")) if gpu_spec is not None else 0
+                    self.assertGreaterEqual(len(jobs), max(9, 2 * n_gpus))
+                    # Keep full D-111 axis coverage and unique job keys.
+                    self.assertEqual({job[8].rgat_layers for job in jobs}, {1, 2})
+                    self.assertEqual({job[3].supervision for job in jobs}, {"cpi_only", "forecast_all"})
+                    self.assertEqual({job[8].shared_dropout for job in jobs}, {0.0, 0.1})
+                    self.assertEqual({job[10] for job in jobs}, {15, 30})
+                    self.assertEqual({job[0] for job in jobs}, {"checkpoints", "fit"})
+                    # Every job must use only legal VALIDATION_SEEDS and construct a real ResultRecord.
+                    keys = set()
+                    for job in jobs:
+                        seed = job[5]
+                        fold_id = job[6]
+                        self.assertIn(seed, VALIDATION_SEEDS)
+                        config_id = f"{job[4]}-E{job[11][0]:03d}" if job[0] == "checkpoints" else str(job[4])
+                        rec = ResultRecord(
+                            cell=job[3],
+                            config_id=config_id,
+                            seed=seed,
+                            folds=(fold_id,),
+                            predictions=np.array([0.1], dtype=np.float64),
+                            labels=np.array([0.2], dtype=np.float64),
+                            mask=np.array([True], dtype=np.bool_),
+                            complete=True,
                         )
-                    )
-                    for job in jobs
-                }
-                self.assertEqual(len(keys), len(jobs))
+                        self.assertTrue(rec.complete)
+                        keys.add(
+                            job_key(
+                                job_identity(
+                                    job,
+                                    bundle_digest=BUNDLE_DIGEST,
+                                    code_digest=CODE_DIGEST,
+                                    device_class=DEVICE_CLASS,
+                                )
+                            )
+                        )
+                    self.assertEqual(len(keys), len(jobs))
+
+        # Explicit seed outside VALIDATION_SEEDS must be refused immediately.
+        provider_2 = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+        with self.assertRaises(ContractViolation):
+            v2_launch.sentinel_jobs(provider_2, device="cpu", seeds=(0, 3))
 
     def test_run_v2_sentinel_refuses_nonempty_or_symlink_record_dir(self) -> None:
         provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
@@ -448,9 +464,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
             for idx, (gpu_spec, expected_workers) in enumerate((
                 (None, 4),
+                ("0", 4),
                 ("0,1", 4),
-                ("0,1,2,3", 4),
-                ("0,1,2,3,4,5,6,7", 8),
+                ("0,1,2,3", 8),
+                ("0,1,2,3,4,5,6,7", 16),
             )):
                 env = dict(base_env)
                 if gpu_spec is not None:
@@ -546,6 +563,77 @@ with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(KeyError):
                 walkforward._worker_gpu_metadata("cuda")
             smi_run.assert_not_called()
+
+    def test_worker_mps_metadata_records_pipe_and_live_control_socket(self) -> None:
+        from abacus_core.model import walkforward
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "CUDA_MPS_PIPE_DIRECTORY"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(walkforward._worker_mps_metadata(), (None, False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe_dir = Path(tmp) / "nvidia-mps-0"
+            pipe_dir.mkdir()
+            with mock.patch.dict(os.environ, {**clean_env, "CUDA_MPS_PIPE_DIRECTORY": str(pipe_dir)}, clear=True):
+                self.assertEqual(walkforward._worker_mps_metadata(), (str(pipe_dir), False))
+                # A directory named 'control' does not count as a control socket/pipe.
+                (pipe_dir / "control").mkdir()
+                self.assertEqual(walkforward._worker_mps_metadata(), (str(pipe_dir), False))
+                (pipe_dir / "control").rmdir()
+                # A real control pipe/socket file makes it live.
+                os.mkfifo(pipe_dir / "control")
+                self.assertEqual(walkforward._worker_mps_metadata(), (str(pipe_dir), True))
+
+        # Spawned workers persist mps_pipe and mps_pipe_live into durable job records.
+        script = """
+import json, os, sys, tempfile, torch
+from pathlib import Path
+sys.path[:0] = json.loads(sys.argv[1])
+from abacus_core.model.fold_fit import HeadSpec, NeuralSpec
+from abacus_core.tuning.job_records import JobRecordStore, device_class_string, read_job_record
+from abacus_core.tuning.protocol import Cell
+from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.v2_launch import _dispatch
+
+torch.use_deterministic_algorithms(True)
+torch.set_num_threads(1)
+provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+head = HeadSpec(3, 12)
+neural = NeuralSpec(0.003, 8, 0.0, 20, network="v2", lags=6, weight_decay=0.1, rgat_layers=1)
+cell = Cell(horizon=1, supervision="cpi_only")
+jobs = [
+    ("fit", provider, "cpu", cell, "V2B-D1-L06-H08-P00-F00-G30", 0, 0, head, neural, 0.0, 30),
+    ("fit", provider, "cpu", cell, "V2B-D1-L06-H08-P00-F00-G30", 1, 0, head, neural, 0.0, 30),
+]
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    for idx in (0, 1):
+        p = root / f"mps-{idx}"
+        p.mkdir()
+        os.mkfifo(p / "control")
+    os.environ["ABACUS_WORKER_GPUS"] = "0,1"
+    os.environ["ABACUS_MPS_PIPE_PREFIX"] = str(root / "mps-")
+    os.environ.pop("CUDA_MPS_PIPE_DIRECTORY", None)
+    store = JobRecordStore(root / "rec", bundle_digest="a" * 64, code_digest="b" * 64, device_class=device_class_string("cpu"))
+    _dispatch(jobs, workers=2, record_store=store)
+    recs = [read_job_record(p) for p in sorted((root / "rec").glob("*.pkl"))]
+    print(json.dumps([(r.mps, r.mps_pipe, r.mps_pipe_live) for r in recs]))
+"""
+        done = subprocess.run(
+            [sys.executable, "-c", script, json.dumps(sys.path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), 2)
+        for mps_flag, pipe, live in rows:
+            self.assertTrue(mps_flag)
+            self.assertIsInstance(pipe, str)
+            self.assertTrue(pipe.endswith(("mps-0", "mps-1")))
+            self.assertTrue(live)
 
 
 class JobRecordCompareTests(unittest.TestCase):
@@ -787,9 +875,13 @@ class JobRecordCompareTests(unittest.TestCase):
             uuids_b = ("uuid-b-0", "uuid-b-1")
             for idx, (key, identity, result, loss) in enumerate(entries):
                 write_job_record(dir_a, key, identity, result, loss, mps=False, gpu_index=idx, gpu_uuid=uuids_a[idx])
-                write_job_record(dir_b, key, identity, result, loss, mps=True, gpu_index=idx, gpu_uuid=uuids_b[idx])
+                write_job_record(
+                    dir_b, key, identity, result, loss,
+                    mps=True, gpu_index=idx, gpu_uuid=uuids_b[idx],
+                    mps_pipe=f"/tmp/nvidia-mps-{idx}", mps_pipe_live=True,
+                )
 
-            # Valid proof: A all mps=False, B all mps=True, B covers 2 distinct GPU UUIDs.
+            # Valid proof: A all mps=False, B all mps=True with live MPS pipes, B covers 2 distinct GPU UUIDs.
             report = job_records.compare_record_dirs(dir_a, dir_b, require_mps_differ=True, require_gpus=2)
             self.assertTrue(report.ok)
             self.assertEqual(report.mps_a, (False,))
@@ -820,6 +912,27 @@ class JobRecordCompareTests(unittest.TestCase):
             cli_rev_fail = self._run_cli(dir_b, dir_a, "--require-mps-differ")
             self.assertEqual(cli_rev_fail.returncode, 1)
 
+        # Side B with mps=True but missing/dead worker MPS pipe fails --require-mps-differ (D-ii).
+        for case, pipe_val, live_val in (
+            ("no_pipe", None, False),
+            ("dead_pipe", "/tmp/nvidia-mps-0", False),
+        ):
+            with self.subTest(mps_b_case=case), \
+                    tempfile.TemporaryDirectory() as tmp_a, \
+                    tempfile.TemporaryDirectory() as tmp_b:
+                dir_a, dir_b = Path(tmp_a), Path(tmp_b)
+                for key, identity, result, loss in _sample_record_pair():
+                    write_job_record(dir_a, key, identity, result, loss, mps=False)
+                    write_job_record(
+                        dir_b, key, identity, result, loss,
+                        mps=True, mps_pipe=pipe_val, mps_pipe_live=live_val,
+                    )
+                rep = job_records.compare_record_dirs(dir_a, dir_b, require_mps_differ=True)
+                self.assertFalse(rep.ok)
+                self.assertTrue(any(k == "<mps>" for k, _ in rep.mismatches))
+                cli_dead = self._run_cli(dir_a, dir_b, "--require-mps-differ")
+                self.assertEqual(cli_dead.returncode, 1)
+
         # Both sides mps=False fail --require-mps-differ; missing GPU UUIDs fail --require-gpus 1.
         with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
             dir_a, dir_b = Path(tmp_a), Path(tmp_b)
@@ -837,6 +950,88 @@ class JobRecordCompareTests(unittest.TestCase):
 
             cli_both_false = self._run_cli(dir_a, dir_b, "--require-mps-differ", "--require-gpus", "1")
             self.assertEqual(cli_both_false.returncode, 1)
+
+    def test_compare_enforces_expected_manifest_and_record_completeness(self) -> None:
+        # 1. Dropping the SAME job on BOTH sides fails when sentinel-manifest.json or --expect-jobs is used.
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            dir_a, dir_b = Path(tmp_a), Path(tmp_b)
+            entries = self._write_fixture_dirs(dir_a, dir_b)
+            expected_keys = [e[0] for e in entries]
+            manifest_payload = json.dumps({"schema": "abacus-sentinel-manifest-v1", "expected_keys": expected_keys}) + "\n"
+            (dir_a / job_records.SENTINEL_MANIFEST_FILENAME).write_text(manifest_payload, encoding="utf-8")
+            (dir_b / job_records.SENTINEL_MANIFEST_FILENAME).write_text(manifest_payload, encoding="utf-8")
+
+            # Complete pair passes with manifest auto-detected and with explicit --expect-jobs.
+            self.assertTrue(job_records.compare_record_dirs(dir_a, dir_b).ok)
+            cli_ok = self._run_cli(
+                dir_a, dir_b, "--expect-jobs", str(dir_a / job_records.SENTINEL_MANIFEST_FILENAME),
+            )
+            self.assertEqual(cli_ok.returncode, 0, cli_ok.stderr)
+
+            # Drop the same job on BOTH sides -> both auto-manifest and --expect-jobs must fail.
+            dropped_key = entries[1][0]
+            (dir_a / f"{dropped_key}.pkl").unlink()
+            (dir_b / f"{dropped_key}.pkl").unlink()
+
+            rep_auto = job_records.compare_record_dirs(dir_a, dir_b)
+            self.assertFalse(rep_auto.ok)
+            self.assertTrue(any(k == "<expect>" and dropped_key in reason for k, reason in rep_auto.mismatches))
+            cli_auto = self._run_cli(dir_a, dir_b)
+            self.assertEqual(cli_auto.returncode, 1)
+
+            manifest_copy = dir_a.parent / "expected.json"
+            manifest_copy.write_text(manifest_payload, encoding="utf-8")
+            (dir_a / job_records.SENTINEL_MANIFEST_FILENAME).unlink()
+            (dir_b / job_records.SENTINEL_MANIFEST_FILENAME).unlink()
+            rep_explicit = job_records.compare_record_dirs(dir_a, dir_b, expect_jobs=manifest_copy)
+            self.assertFalse(rep_explicit.ok)
+            self.assertTrue(any(k == "<expect>" and dropped_key in reason for k, reason in rep_explicit.mismatches))
+            cli_explicit = self._run_cli(dir_a, dir_b, "--expect-jobs", str(manifest_copy))
+            self.assertEqual(cli_explicit.returncode, 1)
+
+        # 2. Incomplete record (complete=False or truncated train_loss) fails even if both sides match identically.
+        for bad_mode in ("complete_false", "truncated_loss"):
+            with self.subTest(bad_mode=bad_mode), \
+                    tempfile.TemporaryDirectory() as tmp_a, \
+                    tempfile.TemporaryDirectory() as tmp_b:
+                dir_a, dir_b = Path(tmp_a), Path(tmp_b)
+                key, identity, rec_obj, loss = _sample_record_pair()[1]
+                assert isinstance(rec_obj, ResultRecord)
+                if bad_mode == "complete_false":
+                    bad_rec = ResultRecord(
+                        cell=rec_obj.cell,
+                        config_id=rec_obj.config_id,
+                        seed=rec_obj.seed,
+                        folds=rec_obj.folds,
+                        predictions=rec_obj.predictions.copy(),
+                        labels=rec_obj.labels.copy(),
+                        mask=rec_obj.mask.copy(),
+                        complete=False,
+                    )
+                    bad_loss = loss
+                else:
+                    bad_rec = rec_obj
+                    bad_loss = loss[:3]
+                write_job_record(dir_a, key, identity, bad_rec, bad_loss)
+                write_job_record(dir_b, key, identity, bad_rec, bad_loss)
+                rep = job_records.compare_record_dirs(dir_a, dir_b)
+                self.assertFalse(rep.ok)
+                self.assertTrue(any(k == key for k, _ in rep.mismatches))
+                cli_bad = self._run_cli(dir_a, dir_b)
+                self.assertEqual(cli_bad.returncode, 1)
+
+        # 3. run_v2_sentinel writes sentinel-manifest.json listing all expected keys.
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loaded = _write_synthetic_bundle(root / "bundle", provider)
+            with mock.patch.object(v2_launch, "_dispatch", return_value=[]):
+                rec_dir = v2_launch.run_v2_sentinel(bundle=loaded, run_root=root / "run", workers=1, device="cpu")
+            manifest_path = rec_dir / job_records.SENTINEL_MANIFEST_FILENAME
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["expected_keys"]), 9)
+            self.assertEqual(len(set(manifest["expected_keys"])), 9)
 
 
 if __name__ == "__main__":

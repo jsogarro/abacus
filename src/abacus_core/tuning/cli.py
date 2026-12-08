@@ -908,6 +908,7 @@ def _benchmarks_for_validation(
         bench_root,
         target_digest=validation_target_digest(bundle),
         tuning_freeze=v1_freeze,
+        periods=("validation",),
     )
 
 
