@@ -3315,16 +3315,18 @@ either is missing or when determinism is set to `warn_only`.
   `python -c` and `python -m pkg` (a package's `__main__`) are accepted; `python -m some_module`
   is refused like a script. When `ABACUS_WORKER_GPUS` (comma-separated GPU ids) is set,
   if `CUDA_VISIBLE_DEVICES` is also set in the parent every id must appear in it (else
-  `ValueError` before spawning); spawned workers receive ids round-robin in the pool initializer and set `CUDA_VISIBLE_DEVICES`
+  `ValueError` before spawning); spawned workers receive ids round-robin in the pool initializer and set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES`
   (and `CUDA_MPS_PIPE_DIRECTORY=<prefix><id>` when `ABACUS_MPS_PIPE_PREFIX` is set) before any
   CUDA call, refusing a mismatched pipe directory as `WorkerSetupError` and logging
   `worker <pid> gpu <id> uuid <uuid>` once to stderr when CUDA is available; leaving the env unset
   preserves single-visibility behaviour. `_map_spawned` also accepts an optional `shared` object
   pickled once into the initializer and read by workers through `_spawned_shared()`. On
   `BrokenProcessPool` or a worker error matching the CUDA/NVML-unavailable family, `_map_spawned`
-  probes CUDA across every target GPU id in fresh spawned processes; if all probes succeed, it logs one line to stderr,
+  probes CUDA across every target GPU id in fresh spawned processes (each probe sets
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID` and logs one stderr line on failure); if all probes succeed, it logs one line to stderr,
   rebuilds the pool at most once with the same initializer arguments (refilled GPU queue and same
-  `shared` payload), and resubmits only unyielded items in order (a second such failure or any
+  `shared` payload), and resubmits only unyielded items in order (if a probe fails, the re-raised
+  error includes `probe failed on GPU <id>`; a second such failure or any
   non-infra exception re-raises immediately). A spawned group that runs over `group_timeout` seconds
   (`GROUP_TIMEOUT_SECONDS`, 3600: a group is about 10 s on a GPU and 80 s on a CPU) stops the
   run with a `RuntimeError` naming the horizon, fold and arm, as does a dead pool. An error, a

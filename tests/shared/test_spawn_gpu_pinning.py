@@ -402,13 +402,14 @@ print(json.dumps(rows))
                     self.assertEqual(pipe_dir, expected_pipe)
 
     def test_env_set_before_first_torch_cuda_call_and_uuid_logged_once(self) -> None:
-        events: list[tuple[str, str | None, str | None]] = []
+        events: list[tuple[str, str | None, str | None, str | None]] = []
 
         def fake_is_available() -> bool:
             events.append((
                 "is_available",
                 os.environ.get("CUDA_VISIBLE_DEVICES"),
                 os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+                os.environ.get("CUDA_DEVICE_ORDER"),
             ))
             return True
 
@@ -417,6 +418,7 @@ print(json.dumps(rows))
                 f"get_device_properties({device})",
                 os.environ.get("CUDA_VISIBLE_DEVICES"),
                 os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+                os.environ.get("CUDA_DEVICE_ORDER"),
             ))
             return SimpleNamespace(uuid="GPU-11111111-2222-3333-4444-555555555555")
 
@@ -427,7 +429,7 @@ print(json.dumps(rows))
 
         clean_env = {
             k: v for k, v in os.environ.items()
-            if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY")
+            if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_MPS_PIPE_DIRECTORY", "CUDA_DEVICE_ORDER")
         }
         with mock.patch.dict(os.environ, clean_env, clear=True), \
                 mock.patch.object(walkforward, "_exit_with_parent", return_value=None), \
@@ -445,15 +447,17 @@ print(json.dumps(rows))
             self.assertIsNone(walkforward._init_error)
             self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "3")
             self.assertEqual(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"), "/tmp/nvidia-mps-3")
+            self.assertEqual(os.environ.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
             # Running multiple tasks on the initialised worker must not log the UUID again.
             walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(1)))
             walkforward._unwrap(walkforward._call_spawned(lambda x: x, pickle.dumps(2)))
 
         self.assertGreaterEqual(len(events), 2)
-        for name, visible, pipe in events:
+        for name, visible, pipe, order in events:
             with self.subTest(call=name):
                 self.assertEqual(visible, "3")
                 self.assertEqual(pipe, "/tmp/nvidia-mps-3")
+                self.assertEqual(order, "PCI_BUS_ID")
         self.assertEqual([e[0] for e in events].count("get_device_properties(0)"), 1)
         expected_line = f"worker {os.getpid()} gpu 3 uuid GPU-11111111-2222-3333-4444-555555555555"
         self.assertEqual(stderr_buf.getvalue().splitlines(), [expected_line])
@@ -487,6 +491,7 @@ print(json.dumps(rows))
                 },
                 1,
                 [0.0],
+                r"raised WorkerSetupError CUDA_MPS_PIPE_DIRECTORY='/tmp/nvidia-mps-1' does not match GPU id '0' \(expected '/tmp/nvidia-mps-0'\)",
             ),
             (
                 "preset_pipe_disagrees_without_prefix",
@@ -496,6 +501,7 @@ print(json.dumps(rows))
                 },
                 1,
                 [0.0],
+                r"raised WorkerSetupError CUDA_MPS_PIPE_DIRECTORY='/tmp/nvidia-mps-1' does not match GPU id '0'",
             ),
             (
                 "prefix_ending_in_digit_produces_wrong_id",
@@ -505,6 +511,7 @@ print(json.dumps(rows))
                 },
                 1,
                 [0.0],
+                r"raised WorkerSetupError MPS pipe directory '/tmp/nvidia-mps-10' does not match GPU id '0'",
             ),
             (
                 "preset_pipe_without_numeric_suffix",
@@ -514,6 +521,7 @@ print(json.dumps(rows))
                 },
                 1,
                 [0.0],
+                r"raised WorkerSetupError CUDA_MPS_PIPE_DIRECTORY='/tmp/nvidia-mps' does not match GPU id '0'",
             ),
             (
                 "second_worker_mismatches_single_preset_pipe",
@@ -523,9 +531,10 @@ print(json.dumps(rows))
                 },
                 2,
                 [0.3, 0.3],
+                r"raised WorkerSetupError CUDA_MPS_PIPE_DIRECTORY='/tmp/nvidia-mps-0' does not match GPU id '1'",
             ),
         )
-        for label, env, workers, items in cases:
+        for label, env, workers, items, expected_pattern in cases:
             with self.subTest(case=label):
                 done = _run_pool_script(
                     f"""
@@ -537,7 +546,7 @@ except Exception as error:
                     env=env,
                 )
                 self.assertEqual(done.returncode, 0, done.stderr[-2000:])
-                self.assertRegex(done.stdout, r"raised WorkerSetupError .*")
+                self.assertRegex(done.stdout, expected_pattern)
 
     def test_invalid_gpu_env_is_refused_before_spawning(self) -> None:
         for label, env in (
@@ -606,6 +615,20 @@ except ValueError as error:
                 self.assertIn("raised ValueError", done.stdout)
                 self.assertIn("ABACUS_WORKER_GPUS", done.stdout)
                 self.assertIn("CUDA_VISIBLE_DEVICES", done.stdout)
+
+    def test_pin_worker_gpu_sets_cuda_device_order_pci_bus_id_in_spawned_workers(self) -> None:
+        done = _run_pool_script(
+            """
+with tempfile.TemporaryDirectory() as barrier:
+    rows = list(walkforward._map_spawned(probe.gpu_env_order, [(barrier, 2), (barrier, 2)], 2))
+print(json.dumps(rows))
+""",
+            env={"ABACUS_WORKER_GPUS": "2,5"},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(sorted(row[1] for row in rows), ["2", "5"])
+        self.assertEqual([row[2] for row in rows], ["PCI_BUS_ID", "PCI_BUS_ID"])
 
 
 if __name__ == "__main__":
