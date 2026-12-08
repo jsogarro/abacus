@@ -37,15 +37,35 @@ Benchmarks were not fitted. The notebook read the recorded v1 Arm 1 panels at
    ABACUS_6A_EXPECT=/outputs/v2-validation/expect.json
    ABACUS_6A_V1_FREEZE=/work/verification/6a-freeze/freeze.json
    ABACUS_6A_ARM1_DIGEST=/outputs/v2-arm1-digest/arm1-digest.json
-   ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root
    python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" --execute v2-test-arm45 --max-hours 15
    ```
+
+   `serve_notebook.py` at `e1f81273` forwards only `ABACUS_6A_*` variables, so
+   `ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root` was set directly on the container, not
+   through that command. A replay must add it to the container environment explicitly — for
+   example `--env ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root` on a direct `docker run`,
+   as `docs/development.md` shows.
 
    15,375 output files were copied back before the box was destroyed. Bridge, SARIMA and XGBoost
    printed "not fitted".
 3. Attribution, locally, offline, against the v2 Arm 1 panel in `verification/v2-arm1-test/root`.
-   The same freeze, `ABACUS_6A_NETWORK=v2` and `ABACUS_6A_V1_FREEZE`. `evaluate_attribution` was
-   pointed at panel ids `stgnn-v2`, `stgnn-v2-arm4` and `stgnn-v2-arm5`. Nothing was fitted.
+   The same freeze, `ABACUS_6A_NETWORK=v2` and `ABACUS_6A_V1_FREEZE`. The step is
+   `attribution/run_attribution.py`: it reads the three saved panels, relabels their `model_id`
+   from `stgnn-v2`, `stgnn-v2-arm4` and `stgnn-v2-arm5` to the registered `stgnn`, `stgnn-arm4`
+   and `stgnn-arm5` that `evaluate_attribution` accepts, and calls it. Arm 1's panel is pinned at
+   `panel_digest` `5265afeb7db608b06825525078752c4cb7499e88b14ad1a6e1d7911ae35ada47` (code
+   `e1f81273`, #254). Nothing was fitted.
+
+   ```
+   python verification/v2-arm45-oos/attribution/run_attribution.py \
+       --arm1-root verification/v2-arm1-test/root \
+       --control-root verification/v2-arm45-oos/root \
+       --freeze verification/v2-arm1-validation/freeze.json \
+       --out /tmp/attribution.json
+   ```
+
+   Re-running it reproduces `attribution/attribution.json`: every verdict, p-value, MASE and
+   count matches, and `gw_signed` differs only in its last bits (at most 8.9e-16).
 
 ## Rewiring
 
@@ -94,8 +114,11 @@ h=12 is descriptive; p and z are still shown. The gate is the PR-8.3 conjunction
 | forecast_all | Arm 5 | 0.656 | 0.651 | −0.005 | descriptive | 0.406 | −0.93 | 179 |
 
 On this run, the source graph does not improve on a rewired graph or no graph at the gating
-horizon, in either case. Dropping the 12 degenerate keys does not change any h=6 verdict.
-Dropping the 91 low-change keys still fails both h=6 gates. Those variants are in
+horizon, in either case. All 12 degenerate keys are at h=12 (dropping them leaves h=6 at n=185),
+so that variant cannot change h=6. The 91 low-change keys are the variant that moves h=6: the
+MASE gaps shrink from −0.040/−0.085 (cpi_only) and −0.091/−0.082 (forecast_all) to
+−0.006/+0.010 and −0.014/+0.006, and cpi_only against Arm 4 becomes a win for Arm 1 (z −2.21,
+p 0.051, n 167). Both h=6 gates still fail, so the verdict stands. Those variants are in
 `attribution/attribution.json`; they never replace the headline.
 
 ## Files
@@ -106,5 +129,6 @@ Dropping the 91 low-change keys still fails both h=6 gates. Those variants are i
   `outputs.npz`. No benchmark panels.
 - `run/`: the control run's cell log, `timing.json`, GPU sampler and `run.log`.
 - `preflight/`: the Arm 1 source-graph digest the control run consumed.
-- `attribution/`: `attribution.json` and the printed output.
+- `attribution/`: `attribution.json`, the printed output, and `run_attribution.py`, the step that
+  rebuilds the JSON from the saved panels.
 - The executed notebook is not tracked.
