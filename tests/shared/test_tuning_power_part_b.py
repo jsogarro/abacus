@@ -1010,7 +1010,18 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         self.assertFalse((root / "mismatch" / "power-test-graph-manifest.json").exists())
 
         def mixed(horizon: int, fold_id: int, floor: int) -> PowerGraphRecord:
-            return replace(build_test_graph(horizon, fold_id, floor), n_obs=(240, 100))
+            return replace(build_test_graph(horizon, fold_id, floor), n_obs=(240, 150))
+
+        with mock.patch("abacus_core.tuning.oos.run_frozen_matrix", lambda *_a, **_k: ()):
+            run_v11_test(
+                str(root / "freeze.json"), str(expect), {1: (40,)}, lambda key: key,
+                cases=("cpi_only",), output_root=root / "mixed_ok",
+                screen_n_obs={(1, 40): 150}, build_test_graph=mixed,
+            )
+        mixed_manifest = json.loads(
+            (root / "mixed_ok" / "power-test-graph-manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(mixed_manifest[0]["n_obs"], 150)
 
         with self.assertRaises(ContractViolation) as mixed_gate:
             run_v11_test(
@@ -1020,6 +1031,18 @@ class V21FreezeRoundTripTests(unittest.TestCase):
             )
         self.assertIn("does not match", str(mixed_gate.exception))
         self.assertFalse((root / "mixed" / "power-test-graph-manifest.json").exists())
+
+        def empty_obs(horizon: int, fold_id: int, floor: int) -> PowerGraphRecord:
+            return replace(build_test_graph(horizon, fold_id, floor), n_obs=())
+
+        with self.assertRaises(ContractViolation) as empty_gate:
+            run_v11_test(
+                str(root / "freeze.json"), str(expect), {1: (40,)}, lambda key: key,
+                cases=("cpi_only",), output_root=root / "empty_obs",
+                screen_n_obs={(1, 40): 240}, build_test_graph=empty_obs,
+            )
+        self.assertIn("does not match", str(empty_gate.exception))
+        self.assertFalse((root / "empty_obs" / "power-test-graph-manifest.json").exists())
 
     def test_v21_validation_writes_the_three_block_selection_and_freeze(self) -> None:
         import numpy as np

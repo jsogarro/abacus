@@ -646,10 +646,10 @@ def _write_power_test_manifest(
                 graphs[(horizon, fold_id, floor)] = graph
                 gated = int(screen_n_obs[(horizon, fold_id)])
                 tested = tuple(int(value) for value in graph.n_obs)
-                if set(tested) != {gated}:
+                if not tested or min(tested) < gated:
                     raise ContractViolation(
                         f"horizon {horizon} fold {fold_id} graph n_obs {tested} "
-                        f"does not match the gated n_obs {gated}"
+                        f"does not match the gated minimum n_obs {gated}"
                     )
                 rows.append(power_test_graph_manifest_row(
                     graph, n_obs=gated, mde=by_fold[fold_id],

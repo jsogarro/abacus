@@ -5619,9 +5619,11 @@ screen still builds today's graph.
   Relation-1 edges alone do not fall back. `class TypedEdge(source, target,
   relation)` and `class PowerGraphRecord`: candidate, raw and final digests are
   `digest_of_graph` over the typed edge index.
-- `power_screen_n_obs(inputs, definitions, *, floor) -> int`: the design-row
-  count shared by every admissible pair that clears the floor, before any
-  p-value. The test launcher's gate reads this number.
+- `power_screen_n_obs(inputs, definitions, *, floor) -> int`: the smallest
+  design-row count over the admissible pairs that clear the floor, before any
+  p-value (raising if no pair qualifies). The test launcher's gate reads this
+  minimum so the MDE gate is conservative when series start dates or transform
+  depths differ.
 - `feasibility_mde(n_obs, *, alpha=0.05, power=0.80, restrictions=3,
   design_width=11) -> float` and `feasibility_gate(n_obs_by_fold, *,
   mde_ceiling=0.10, family_size=860, relaxed_q=0.10) -> FeasibilityReport`:
@@ -6089,8 +6091,9 @@ below. This does not admit other `tuning` modules. Synthetic import cases in
   `require_test_graph_access`, then `feasibility_gate` on each horizon's
   `screen_n_obs`. A horizon above the ceiling is refused before any test graph
   is built. Otherwise `build_test_graph` builds the graph at the frozen floor.
-  Every tested pair's `n_obs` must equal the gated value for that fold, so a
-  family of several pairs at that count is accepted. The manifest is written
+  Every tested pair's `n_obs` must be at least the gated minimum for that fold
+  (and the tested set must be non-empty), while the manifest row records the
+  gated `n_obs`. The manifest is written
   under `output_root`; fitted inputs must carry that graph's edges and identity.
   Frozen specs with different floors or AR heads run in separate batches.
   Supply `inputs_for_spec` for those mixed-case runs so each batch receives
