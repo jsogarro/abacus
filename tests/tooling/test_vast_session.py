@@ -144,13 +144,13 @@ class SessionLifecycleHarness(unittest.TestCase):
         self.log = self.tmp / "calls.log"
         self.log.touch()
         self.config = self.tmp / "instance.json"
-        self.config.write_text(
-            json.dumps({
-                "source_sha": SHA, "operator_ssh_key_fingerprint": OTHER_FINGERPRINT,
-                "rental": {"max_hourly_usd": 1.25, "max_total_usd": 100.0, "max_runtime_hours": 6},
-            }),
-            encoding="utf-8",
-        )
+        example_cfg = json.loads((ROOT / "infra/vast/instance.example.json").read_text(encoding="utf-8"))
+        example_cfg["source_sha"] = SHA
+        example_cfg["operator_ssh_key_fingerprint"] = OTHER_FINGERPRINT
+        example_cfg["rental"]["max_hourly_usd"] = 1.25
+        example_cfg["rental"]["max_total_usd"] = 100.0
+        example_cfg["rental"]["max_runtime_hours"] = 6
+        self.config.write_text(json.dumps(example_cfg), encoding="utf-8")
         (self.fake / "plan.json").write_text(json.dumps(PLAN), encoding="utf-8")
         self.set_status("running", hourly=0.55)
         log = f'echo "${{0##*/}} $*" >> "{self.log}"'
@@ -770,6 +770,33 @@ class SessionPerBoxCapsAndSha256Tests(SessionLifecycleHarness):
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertIn("--no-price-ceiling", allowed.stdout + allowed.stderr)
         self.assertIn("--no-price-ceiling", self.called("manage create")[0])
+
+    def test_up_refuses_config_that_vm_setup_would_reject_before_renting(self) -> None:
+        base_cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        cases = (
+            ("hourly_over_5", {"max_hourly_usd": 12.0}, ("--max-hourly-usd", "15", "--max-total-usd", "300")),
+            ("total_over_100", {"max_total_usd": 300.0}, ("--max-hourly-usd", "15", "--max-total-usd", "400")),
+            ("hourly_null", {"max_hourly_usd": None}, ("--max-hourly-usd", "none", "--no-price-ceiling")),
+            ("total_null", {"max_total_usd": None}, ("--max-total-usd", "none", "--no-price-ceiling")),
+        )
+        for label, rental_patch, flags in cases:
+            with self.subTest(case=label):
+                cfg = json.loads(json.dumps(base_cfg))
+                cfg["rental"].update(rental_patch)
+                self.config.write_text(json.dumps(cfg), encoding="utf-8")
+                self.log.write_text("", encoding="utf-8")
+                refused = self.session("up", "--yes", *flags)
+                self.assertNotEqual(refused.returncode, 0, (label, refused.stdout, refused.stderr))
+                self.assertIn("setup/preflight", refused.stderr)
+                self.assertEqual(self.called("manage create"), [])
+                self.assertEqual(self.called("manage plan"), [])
+
+        # Restoring instance.json within default ceilings lets per-run override flags proceed to create.
+        self.config.write_text(json.dumps(base_cfg), encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        ok = self.session("up", "--yes", "--max-hourly-usd", "15", "--max-total-usd", "300")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(len(self.called("manage create")), 1)
 
     def test_down_destroy_no_outputs_passes_force_unverified(self) -> None:
         self.write_state("ready")
