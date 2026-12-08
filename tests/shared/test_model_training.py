@@ -206,6 +206,21 @@ def _float_bits(values):
     return [struct.pack("!d", v) for v in values]
 
 
+def _validate_reference_checkpoints(epochs, checkpoints):
+    if type(epochs) is not int or epochs < 1:
+        raise ValueError("epochs must be a positive integer")
+    if not checkpoints:
+        return
+    if any(type(k) is not int for k in checkpoints):
+        raise ValueError("checkpoints must be integers")
+    if checkpoints != tuple(sorted(checkpoints)) or len(set(checkpoints)) != len(checkpoints):
+        raise ValueError("checkpoints must be strictly ascending")
+    if checkpoints[0] < 1:
+        raise ValueError("checkpoints must be positive")
+    if checkpoints[-1] != epochs:
+        raise ValueError("the last checkpoint must equal epochs")
+
+
 def _reference_fit_fixed_epochs(
     modules,
     step,
@@ -216,17 +231,7 @@ def _reference_fit_fixed_epochs(
     on_checkpoint=None,
 ):
     """Pre-single-sync loop kept test-local to verify bit-identity and divergence parity."""
-    if type(epochs) is not int or epochs < 1:
-        raise ValueError("epochs must be a positive integer")
-    if checkpoints:
-        if any(type(k) is not int for k in checkpoints):
-            raise ValueError("checkpoints must be integers")
-        if checkpoints != tuple(sorted(checkpoints)) or len(set(checkpoints)) != len(checkpoints):
-            raise ValueError("checkpoints must be strictly ascending")
-        if checkpoints[0] < 1:
-            raise ValueError("checkpoints must be positive")
-        if checkpoints[-1] != epochs:
-            raise ValueError("the last checkpoint must equal epochs")
+    _validate_reference_checkpoints(epochs, checkpoints)
     marked = set(checkpoints)
     for module in modules:
         module.train()
@@ -335,62 +340,65 @@ def _deterministic_cpu():
 
 
 class SingleSyncEpochTests(unittest.TestCase):
+    def _assert_loss_divergence_case(self, bad, fail_epoch):
+        outcomes = []
+        for runner in (_reference_fit_fixed_epochs, fit_fixed_epochs):
+            m, head, base_step = setup(seed=5)
+            initial = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
+            opt = make_optimizer(m, linear_heads=[head])
+            calls = {"n": 0}
+
+            def step(calls=calls, base_step=base_step, fail_epoch=fail_epoch, bad=bad):
+                calls["n"] += 1
+                loss = base_step()
+                if calls["n"] == fail_epoch:
+                    return loss * bad
+                return loss
+
+            with self.assertRaises(TrainingDivergence) as ctx:
+                runner([m, head], step, opt, epochs=6)
+            all_params = [*m.parameters(), *head.parameters()]
+            params = [p.detach().clone() for p in all_params]
+            grads = [None if p.grad is None else p.grad.detach().clone() for p in all_params]
+            outcomes.append((ctx.exception, params, grads, initial))
+
+        expected_err, expected_params, expected_grads, _ = outcomes[0]
+        actual_err, actual_params, actual_grads, initial_params = outcomes[1]
+        self.assertIs(type(actual_err), TrainingDivergence)
+        self.assertEqual(str(actual_err), "non-finite training loss")
+        self.assertEqual(str(actual_err), str(expected_err))
+        self.assertEqual(actual_err.epoch, fail_epoch)
+        self.assertEqual(actual_err.epoch, expected_err.epoch)
+        self.assertEqual(len(actual_err.losses), fail_epoch - 1)
+        self.assertEqual(_float_bits(actual_err.losses), _float_bits(expected_err.losses))
+        for a, b in zip(actual_params, expected_params, strict=True):
+            self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+        for g_actual, g_expected in zip(actual_grads, expected_grads, strict=True):
+            if g_expected is None:
+                self.assertIsNone(g_actual)
+            else:
+                self.assertIsNotNone(g_actual)
+                self.assertTrue(torch.equal(g_actual.view(torch.int32), g_expected.view(torch.int32)))
+
+        if fail_epoch == 1:
+            for a, b in zip(actual_params, initial_params, strict=True):
+                self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+        else:
+            m_clean, head_clean, step_clean = setup(seed=5)
+            clean_losses = fit_fixed_epochs(
+                [m_clean, head_clean], step_clean,
+                make_optimizer(m_clean, linear_heads=[head_clean]), epochs=fail_epoch - 1,
+            )
+            self.assertEqual(_float_bits(actual_err.losses), _float_bits(clean_losses))
+            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()], strict=True):
+                self.assertTrue(torch.equal(a.view(torch.int32), b.detach().view(torch.int32)))
+
     def test_non_finite_loss_divergence_matches_reference(self):
         with _deterministic_cpu():
             for bad in (math.nan, math.inf, -math.inf):
                 for fail_epoch in (1, 4):
                     with self.subTest(bad=bad, fail_epoch=fail_epoch):
-                        outcomes = []
-                        for runner in (_reference_fit_fixed_epochs, fit_fixed_epochs):
-                            m, head, base_step = setup(seed=5)
-                            initial = [p.detach().clone() for p in [*m.parameters(), *head.parameters()]]
-                            opt = make_optimizer(m, linear_heads=[head])
-                            calls = {"n": 0}
-
-                            def step():
-                                calls["n"] += 1
-                                loss = base_step()
-                                if calls["n"] == fail_epoch:
-                                    return loss * bad
-                                return loss
-
-                            with self.assertRaises(TrainingDivergence) as ctx:
-                                runner([m, head], step, opt, epochs=6)
-                            all_params = [*m.parameters(), *head.parameters()]
-                            params = [p.detach().clone() for p in all_params]
-                            grads = [None if p.grad is None else p.grad.detach().clone() for p in all_params]
-                            outcomes.append((ctx.exception, params, grads, initial))
-
-                        expected_err, expected_params, expected_grads, _ = outcomes[0]
-                        actual_err, actual_params, actual_grads, initial_params = outcomes[1]
-                        self.assertIs(type(actual_err), TrainingDivergence)
-                        self.assertEqual(str(actual_err), "non-finite training loss")
-                        self.assertEqual(str(actual_err), str(expected_err))
-                        self.assertEqual(actual_err.epoch, fail_epoch)
-                        self.assertEqual(actual_err.epoch, expected_err.epoch)
-                        self.assertEqual(len(actual_err.losses), fail_epoch - 1)
-                        self.assertEqual(_float_bits(actual_err.losses), _float_bits(expected_err.losses))
-                        for a, b in zip(actual_params, expected_params, strict=True):
-                            self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
-                        for g_actual, g_expected in zip(actual_grads, expected_grads):
-                            if g_expected is None:
-                                self.assertIsNone(g_actual)
-                            else:
-                                self.assertIsNotNone(g_actual)
-                                self.assertTrue(torch.equal(g_actual.view(torch.int32), g_expected.view(torch.int32)))
-
-                        if fail_epoch == 1:
-                            for a, b in zip(actual_params, initial_params, strict=True):
-                                self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
-                        else:
-                            m_clean, head_clean, step_clean = setup(seed=5)
-                            clean_losses = fit_fixed_epochs(
-                                [m_clean, head_clean], step_clean,
-                                make_optimizer(m_clean, linear_heads=[head_clean]), epochs=fail_epoch - 1,
-                            )
-                            self.assertEqual(_float_bits(actual_err.losses), _float_bits(clean_losses))
-                            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()], strict=True):
-                                self.assertTrue(torch.equal(a.view(torch.int32), b.detach().view(torch.int32)))
+                        self._assert_loss_divergence_case(bad, fail_epoch)
 
             # Non-finite tensor without requires_grad must still raise TrainingDivergence, not RuntimeError.
             m, head, base_step = setup(seed=5)
@@ -431,7 +439,7 @@ class SingleSyncEpochTests(unittest.TestCase):
                             opt = make_optimizer(m, linear_heads=[head])
                             calls = {"n": 0}
 
-                            def poison_grad(grad):
+                            def poison_grad(grad, calls=calls, fail_epoch=fail_epoch, bad=bad):
                                 calls["n"] += 1
                                 if calls["n"] == fail_epoch:
                                     return torch.full_like(grad, bad)

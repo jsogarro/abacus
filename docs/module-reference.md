@@ -6169,8 +6169,7 @@ the freeze.
   payload/schema disagreement with `dir_a`), computes two pooled float64
   absolute bounds — one for `predictions` (across all records and checkpoint
   items) and one for `train_loss` — scaled by `MPS_TOLERANCE_FACTOR` (`2`,
-  checked via `diff / MPS_TOLERANCE_FACTOR <= raw_max` with zero-bound guard),
-  requiring non-empty finite `float32`/`float64` evidence, rejecting float64
+  checked via `diff <= MPS_TOLERANCE_FACTOR * raw_max`), requiring non-empty finite `float32`/`float64` evidence, rejecting float64
   subtraction overflow, and requiring exact shapes, dtypes, NaN/+Inf/-Inf
   positions, and byte-exact equality on every other payload field (`identity`,
   `cell`, `config_id`, `seed`, `folds`, `complete`, `labels`, `mask`). Ignores

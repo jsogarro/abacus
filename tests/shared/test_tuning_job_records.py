@@ -17,10 +17,6 @@ from dataclasses import fields
 from pathlib import Path
 from unittest import mock
 
-_SHARED_DIR = str(Path(__file__).resolve().parent)
-if _SHARED_DIR not in sys.path:
-    sys.path.insert(0, _SHARED_DIR)
-
 import numpy as np
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.model.fold_fit import (
@@ -71,8 +67,13 @@ from abacus_core.tuning.v2_registry import (
     pass2_id,
     v2_search_plan,
 )
-from test_tuning_power_part_b import records_for as power_records_for
-from test_tuning_v2 import (
+
+_SHARED_DIR = str(Path(__file__).resolve().parent)
+if _SHARED_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_DIR)
+
+from test_tuning_power_part_b import records_for as power_records_for  # noqa: E402  # sibling test module requires _SHARED_DIR on sys.path
+from test_tuning_v2 import (  # noqa: E402  # sibling test module requires _SHARED_DIR on sys.path
     COMMIT,
     FREEZE_ID,
     HEAD,
@@ -86,15 +87,17 @@ from test_tuning_v2 import (
 BUNDLE_DIGEST = "a" * 64
 CODE_DIGEST = "b" * 64
 DEVICE_CLASS = '{"device":"cpu","torch":"2.6.0"}'
+_DEFAULT_CELL = Cell(horizon=1, supervision="cpi_only")
+_DEFAULT_HEAD = HeadSpec(3, 12)
 
 
 def _sample_fit_job(
     *,
-    cell: Cell = Cell(horizon=1, supervision="cpi_only"),
+    cell: Cell = _DEFAULT_CELL,
     config_id: str = "V2B-D1-L03-H08-P00-M00-G30",
     seed: int = 0,
     fold_id: int = 0,
-    head: HeadSpec = HeadSpec(3, 12),
+    head: HeadSpec = _DEFAULT_HEAD,
     neural: NeuralSpec | None = None,
     lam: float = 0.0,
     floor: int = 30,
@@ -107,11 +110,11 @@ def _sample_fit_job(
 
 def _sample_checkpoints_job(
     *,
-    cell: Cell = Cell(horizon=1, supervision="cpi_only"),
+    cell: Cell = _DEFAULT_CELL,
     base_id: str = "V2A-D1-R003-W01",
     seed: int = 0,
     fold_id: int = 0,
-    head: HeadSpec = HeadSpec(3, 12),
+    head: HeadSpec = _DEFAULT_HEAD,
     neural: NeuralSpec | None = None,
     lam: float = 0.0,
     floor: int = 30,
@@ -128,7 +131,7 @@ def _sample_checkpoints_job(
 
 def _sample_record(
     *,
-    cell: Cell = Cell(horizon=1, supervision="cpi_only"),
+    cell: Cell = _DEFAULT_CELL,
     config_id: str = "V2B-D1-L03-H08-P00-M00-G30",
     seed: int = 0,
     fold_id: int = 0,
@@ -447,9 +450,9 @@ class JobKeyAndIdentityTests(unittest.TestCase):
         # Via nvidia-smi fallback
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
-                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
-            with self.assertRaisesRegex(ContractViolation, "mixed GPU models"):
-                device_class_string("cuda")
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml), \
+                self.assertRaisesRegex(ContractViolation, "mixed GPU models"):
+            device_class_string("cuda")
 
         # Via NVML
         class FakeNvml:
@@ -478,9 +481,9 @@ class JobKeyAndIdentityTests(unittest.TestCase):
             return real_import(name, package)
 
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=with_fake_nvml):
-            with self.assertRaisesRegex(ContractViolation, "mixed GPU models"):
-                device_class_string("cuda")
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=with_fake_nvml), \
+                self.assertRaisesRegex(ContractViolation, "mixed GPU models"):
+            device_class_string("cuda")
 
     def test_device_class_matches_uuid_via_nvidia_smi_and_refuses_unknown_uuid(self) -> None:
         real_import = importlib.import_module
@@ -510,9 +513,9 @@ class JobKeyAndIdentityTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {**base_env, "CUDA_VISIBLE_DEVICES": "GPU-unknown"}, clear=True), \
                 mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
-                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
-            with self.assertRaises(ContractViolation):
-                device_class_string("cuda")
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml), \
+                self.assertRaises(ContractViolation):
+            device_class_string("cuda")
 
     def test_device_class_refuses_missing_gpu_id_in_abacus_worker_gpus(self) -> None:
         real_import = importlib.import_module
@@ -529,9 +532,9 @@ class JobKeyAndIdentityTests(unittest.TestCase):
         env["ABACUS_WORKER_GPUS"] = "0,1"
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch("abacus_core.tuning.job_records.subprocess.run", return_value=fake_done), \
-                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
-            with self.assertRaisesRegex(ContractViolation, "'1'"):
-                device_class_string("cuda")
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml), \
+                self.assertRaisesRegex(ContractViolation, "'1'"):
+            device_class_string("cuda")
 
     def test_device_class_refuses_when_nvml_and_nvidia_smi_fail_without_calling_torch_cuda(self) -> None:
         import torch
@@ -550,9 +553,9 @@ class JobKeyAndIdentityTests(unittest.TestCase):
         with mock.patch.dict(os.environ, base_env, clear=True), \
                 mock.patch("abacus_core.tuning.job_records.subprocess.run", side_effect=FileNotFoundError), \
                 mock.patch.object(torch.cuda, "get_device_name", side_effect=AssertionError("parent CUDA init")), \
-                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml):
-            with self.assertRaises(ContractViolation):
-                device_class_string("cuda")
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=no_pynvml), \
+                self.assertRaises(ContractViolation):
+            device_class_string("cuda")
 
     def test_device_class_does_not_swallow_unexpected_exceptions(self) -> None:
         real_import = importlib.import_module
@@ -575,9 +578,9 @@ class JobKeyAndIdentityTests(unittest.TestCase):
             if k not in ("CUDA_VISIBLE_DEVICES", "ABACUS_WORKER_GPUS")
         }
         with mock.patch.dict(os.environ, base_env, clear=True), \
-                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=with_broken_nvml):
-            with self.assertRaisesRegex(RuntimeError, "unexpected programming bug"):
-                device_class_string("cuda")
+                mock.patch("abacus_core.tuning.job_records.importlib.import_module", side_effect=with_broken_nvml), \
+                self.assertRaisesRegex(RuntimeError, "unexpected programming bug"):
+            device_class_string("cuda")
 
     def test_device_class_string_uses_shared_cuda_device_class_helper(self) -> None:
         from abacus_core.model.device import cuda_device_class
@@ -793,7 +796,7 @@ class JobRecordPersistenceTests(unittest.TestCase):
             np.array([0.8, 0.4], dtype=np.float64),
         )
         # Replace inner payload with an altered ResultRecord while keeping the old SHA-256.
-        envelope = pickle.loads(path.read_bytes())
+        envelope = pickle.loads(path.read_bytes())  # noqa: S301  # test mutates a locally written record pickle
         altered_payload = pickle.dumps(
             {
                 "schema": JOB_RECORD_SCHEMA,
@@ -947,9 +950,9 @@ class JobRecordPersistenceTests(unittest.TestCase):
             return gen
 
         with mock.patch("abacus_core.model.walkforward._map_spawned", side_effect=fake_map_spawned), \
-                mock.patch.object(store, "save", side_effect=OSError("disk full")):
-            with self.assertRaisesRegex(OSError, "disk full"):
-                _dispatch(jobs, workers=2, progress="Pass 2 h=1 cpi_only", record_store=store)
+                mock.patch.object(store, "save", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            _dispatch(jobs, workers=2, progress="Pass 2 h=1 cpi_only", record_store=store)
 
         self.assertEqual(closed, [True])
         self.assertEqual(len(kept), 1)
@@ -966,7 +969,7 @@ class JobRecordPersistenceTests(unittest.TestCase):
 
         with mock.patch.dict(
             os.environ,
-            {**base_env, "ABACUS_MPS_PIPE_PREFIX": "/tmp/nvidia-mps-", "ABACUS_WORKER_GPUS": "0,1"},
+            {**base_env, "ABACUS_MPS_PIPE_PREFIX": "/run/nvidia-mps-", "ABACUS_WORKER_GPUS": "0,1"},
             clear=True,
         ):
             mps_store = JobRecordStore(
@@ -978,7 +981,7 @@ class JobRecordPersistenceTests(unittest.TestCase):
 
         with mock.patch.dict(
             os.environ,
-            {**base_env, "CUDA_MPS_PIPE_DIRECTORY": "/tmp/nvidia-mps-0"},
+            {**base_env, "CUDA_MPS_PIPE_DIRECTORY": "/run/nvidia-mps-0"},
             clear=True,
         ):
             direct_store = JobRecordStore(
@@ -1429,8 +1432,12 @@ class EndToEndValidationResumeTests(unittest.TestCase):
 
                 fit_calls: list[object] = []
 
-                def fail_if_fitted(*args: object, **kwargs: object) -> object:
-                    fit_calls.append((args, kwargs))
+                def fail_if_fitted(
+                    *args: object,
+                    _calls: list[object] = fit_calls,
+                    **kwargs: object,
+                ) -> object:
+                    _calls.append((args, kwargs))
                     raise AssertionError("run_v21_validation started fitting despite existing destination")
 
                 with (
@@ -1592,8 +1599,8 @@ class CliRecordDirTests(unittest.TestCase):
         default_args = parser.parse_args(base_argv)
         self.assertIsNone(default_args.record_dir)
 
-        with_dir = parser.parse_args([*base_argv, "--record-dir", "/tmp/abacus-records"])
-        self.assertEqual(with_dir.record_dir, "/tmp/abacus-records")
+        with_dir = parser.parse_args([*base_argv, "--record-dir", "/run/abacus-records"])
+        self.assertEqual(with_dir.record_dir, "/run/abacus-records")
 
     def test_cli_threads_record_dir_to_v2_and_v21_launchers(self) -> None:
         fake_bundle = mock.Mock()
@@ -1610,7 +1617,7 @@ class CliRecordDirTests(unittest.TestCase):
             "--freeze-out", "freeze.json",
             "--freeze-id", "v2.1",
             "--device", "cpu",
-            "--record-dir", "/tmp/my-records",
+            "--record-dir", "/run/my-records",
         ]
 
         clean_env = {k: v for k, v in os.environ.items() if k != "ABACUS_BENCH_ROOT"}
@@ -1625,7 +1632,7 @@ class CliRecordDirTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             rc = cli.main(common_argv)
         self.assertEqual(rc, 0)
-        self.assertEqual(v2_run.call_args.kwargs["record_dir"], "/tmp/my-records")
+        self.assertEqual(v2_run.call_args.kwargs["record_dir"], "/run/my-records")
 
         with mock.patch.dict(os.environ, clean_env, clear=True), \
                 mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
@@ -1639,7 +1646,7 @@ class CliRecordDirTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             rc = cli.main([*common_argv, "--screen", "power", "--seconds-per-fit", "1.0"])
         self.assertEqual(rc, 0)
-        self.assertEqual(v21_run.call_args.kwargs["record_dir"], "/tmp/my-records")
+        self.assertEqual(v21_run.call_args.kwargs["record_dir"], "/run/my-records")
 
     def test_cli_threads_benchmark_root_flag_and_env_to_plain_v2_launcher(self) -> None:
         fake_bundle = mock.Mock()
@@ -1674,10 +1681,10 @@ class CliRecordDirTests(unittest.TestCase):
                 mock.patch("abacus_core.tuning.cli.expected_context", return_value="exp"), \
                 mock.patch("abacus_core.tuning.v2_launch.run_v2_validation", return_value=fake_selection) as v2_run, \
                 redirect_stdout(io.StringIO()):
-            rc = cli.main([*base_argv, "--benchmark-root", "/tmp/bench-flag"])
+            rc = cli.main([*base_argv, "--benchmark-root", "/run/bench-flag"])
         self.assertEqual(rc, 0)
         load_bench.assert_called_once_with(
-            Path("/tmp/bench-flag"),
+            Path("/run/bench-flag"),
             target_digest="d" * 64,
             tuning_freeze=fake_v1,
             periods=("validation",),
@@ -1685,7 +1692,7 @@ class CliRecordDirTests(unittest.TestCase):
         self.assertEqual(v2_run.call_args.kwargs["benchmarks"], sentinel_benchmarks)
 
         # 2. ABACUS_BENCH_ROOT env var reaches run_v2_validation(benchmarks=...).
-        with mock.patch.dict(os.environ, {**clean_env, "ABACUS_BENCH_ROOT": "/tmp/bench-env"}, clear=True), \
+        with mock.patch.dict(os.environ, {**clean_env, "ABACUS_BENCH_ROOT": "/run/bench-env"}, clear=True), \
                 mock.patch("abacus_core.tuning.bundle.load_bundle", return_value=fake_bundle), \
                 mock.patch("abacus_core.recorded_benchmarks.validation_target_digest", return_value="e" * 64), \
                 mock.patch(
@@ -1702,7 +1709,7 @@ class CliRecordDirTests(unittest.TestCase):
             rc = cli.main(base_argv)
         self.assertEqual(rc, 0)
         load_bench.assert_called_once_with(
-            Path("/tmp/bench-env"),
+            Path("/run/bench-env"),
             target_digest="e" * 64,
             tuning_freeze=fake_v1,
             periods=("validation",),

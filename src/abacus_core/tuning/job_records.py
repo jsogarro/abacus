@@ -24,6 +24,7 @@ receipt, or the freeze.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib
 import json
@@ -54,21 +55,21 @@ __all__: tuple[str, ...] = (
     "MPS_TOLERANCE_FACTOR",
     "SENTINEL_MANIFEST_FILENAME",
     "SENTINEL_MANIFEST_SCHEMA",
-    "CorruptJobRecordError",
     "ControlPairSummary",
+    "CorruptJobRecordError",
     "FieldToleranceReport",
-    "RecordComparison",
     "HeartbeatWriter",
     "JobRecord",
     "JobRecordStore",
+    "RecordComparison",
+    "compare_record_dirs",
     "device_class_string",
     "job_identity",
     "job_key",
+    "main",
     "read_job_record",
     "write_job_record",
     "write_sentinel_manifest",
-    "compare_record_dirs",
-    "main",
 )
 
 JOB_RECORD_SCHEMA: Final[str] = "abacus-v2-job-record-v1"
@@ -244,6 +245,57 @@ def _require_nonempty(value: object, name: str) -> str:
     return value
 
 
+def _require_exact_int(value: object, message: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ContractViolation(message)
+    return value
+
+
+def _unpack_job_tuple(
+    job: Sequence[object],
+) -> tuple[str, tuple[object, ...], list[int] | None]:
+    if not job:
+        raise ContractViolation("job tuple is empty")
+    kind = job[0]
+    if kind == "checkpoints":
+        if len(job) != 12:
+            raise ContractViolation(f"checkpoints job must have 12 fields, got {len(job)}")
+        checkpoints_raw = job[11]
+        if not isinstance(checkpoints_raw, Sequence) or isinstance(checkpoints_raw, (str, bytes)):
+            raise ContractViolation("checkpoints must be a sequence of integers")
+        checkpoints_list = [
+            _require_exact_int(entry, f"checkpoint must be an int, got {entry!r}")
+            for entry in checkpoints_raw
+        ]
+        return "checkpoints", tuple(job[3:11]), checkpoints_list
+    if kind == "fit":
+        if len(job) != 11:
+            raise ContractViolation(f"fit job must have 11 fields, got {len(job)}")
+        return "fit", tuple(job[3:11]), None
+    raise ContractViolation(f"unsupported job kind for durable record key: {kind!r}")
+
+
+def _validate_job_fields(
+    fields: tuple[object, ...],
+) -> tuple[Cell, str, int, int, HeadSpec, NeuralSpec, float, int]:
+    cell, config_id, seed, fold_id, head, neural, lam, floor = fields
+    if not isinstance(cell, Cell):
+        raise ContractViolation(f"job cell must be a Cell, got {type(cell).__name__}")
+    if not isinstance(config_id, str) or not config_id.strip():
+        raise ContractViolation("job config/base id must be a nonempty string")
+    int_err = "job seed, fold_id and floor must be exact integers"
+    seed_int = _require_exact_int(seed, int_err)
+    fold_int = _require_exact_int(fold_id, int_err)
+    floor_int = _require_exact_int(floor, int_err)
+    if not isinstance(head, HeadSpec):
+        raise ContractViolation(f"job head must be a HeadSpec, got {type(head).__name__}")
+    if not isinstance(neural, NeuralSpec):
+        raise ContractViolation(f"job neural must be a NeuralSpec, got {type(neural).__name__}")
+    if not isinstance(lam, (int, float)) or isinstance(lam, bool):
+        raise ContractViolation(f"job lam must be a number, got {lam!r}")
+    return cell, config_id, seed_int, fold_int, head, neural, float(lam), floor_int
+
+
 def job_identity(
     job: Sequence[object],
     *,
@@ -255,47 +307,8 @@ def job_identity(
     _require_nonempty(bundle_digest, "bundle_digest")
     _require_nonempty(code_digest, "code_digest")
     _require_nonempty(device_class, "device_class")
-    if not job:
-        raise ContractViolation("job tuple is empty")
-    kind = job[0]
-    checkpoints_list: list[int] | None
-    if kind == "checkpoints":
-        kind_str = "checkpoints"
-        if len(job) != 12:
-            raise ContractViolation(f"checkpoints job must have 12 fields, got {len(job)}")
-        cell, config_id, seed, fold_id, head, neural, lam, floor, checkpoints_raw = job[3:12]
-        if not isinstance(checkpoints_raw, Sequence) or isinstance(checkpoints_raw, (str, bytes)):
-            raise ContractViolation("checkpoints must be a sequence of integers")
-        checkpoints_list = []
-        for entry in checkpoints_raw:
-            if not isinstance(entry, int) or isinstance(entry, bool):
-                raise ContractViolation(f"checkpoint must be an int, got {entry!r}")
-            checkpoints_list.append(entry)
-    elif kind == "fit":
-        kind_str = "fit"
-        if len(job) != 11:
-            raise ContractViolation(f"fit job must have 11 fields, got {len(job)}")
-        cell, config_id, seed, fold_id, head, neural, lam, floor = job[3:11]
-        checkpoints_list = None
-    else:
-        raise ContractViolation(f"unsupported job kind for durable record key: {kind!r}")
-
-    if not isinstance(cell, Cell):
-        raise ContractViolation(f"job cell must be a Cell, got {type(cell).__name__}")
-    if not isinstance(config_id, str) or not config_id.strip():
-        raise ContractViolation("job config/base id must be a nonempty string")
-    if (
-        not isinstance(seed, int) or isinstance(seed, bool)
-        or not isinstance(fold_id, int) or isinstance(fold_id, bool)
-        or not isinstance(floor, int) or isinstance(floor, bool)
-    ):
-        raise ContractViolation("job seed, fold_id and floor must be exact integers")
-    if not isinstance(head, HeadSpec):
-        raise ContractViolation(f"job head must be a HeadSpec, got {type(head).__name__}")
-    if not isinstance(neural, NeuralSpec):
-        raise ContractViolation(f"job neural must be a NeuralSpec, got {type(neural).__name__}")
-    if not isinstance(lam, (int, float)) or isinstance(lam, bool):
-        raise ContractViolation(f"job lam must be a number, got {lam!r}")
+    kind_str, raw_fields, checkpoints_list = _unpack_job_tuple(job)
+    cell, config_id, seed, fold_id, head, neural, lam, floor = _validate_job_fields(raw_fields)
 
     # Include all resolved NeuralSpec fields explicitly so locked lr/wd/epochs are always bound.
     neural_dict: dict[str, object] = {
@@ -317,7 +330,7 @@ def job_identity(
         "fold_id": fold_id,
         "head": dict(head.to_dict()),
         "neural": neural_dict,
-        "lam": float(lam),
+        "lam": lam,
         "floor": floor,
         "checkpoints": checkpoints_list,
         "bundle_digest": bundle_digest,
@@ -359,7 +372,32 @@ def _validate_result_shape(identity: Mapping[str, object], result: object) -> No
     raise ContractViolation(f"unknown job record kind {kind!r}")
 
 
-def write_job_record(
+def _validate_optional_int(
+    value: object,
+    min_value: int,
+    message: str,
+    exc_type: type[Exception],
+) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < min_value:
+        raise exc_type(message)
+    return value
+
+
+def _clean_optional_str(
+    value: object,
+    message: str,
+    exc_type: type[Exception],
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise exc_type(message)
+    return value.strip()
+
+
+def write_job_record(  # noqa: PLR0913  # public durable-record writer API with keyword-only D-111 audit metadata
     record_dir: Path,
     key: str,
     identity: Mapping[str, object],
@@ -393,20 +431,22 @@ def write_job_record(
         raise ContractViolation(f"train_loss must be 1-D, got shape {loss_array.shape}")
     if type(mps) is not bool:
         raise ContractViolation(f"mps must be a bool, got {mps!r}")
-    if gpu_index is not None and (type(gpu_index) is not int or gpu_index < 0):
-        raise ContractViolation(f"gpu_index must be None or a non-negative int, got {gpu_index!r}")
-    if gpu_uuid is not None and (not isinstance(gpu_uuid, str) or not gpu_uuid.strip()):
-        raise ContractViolation(f"gpu_uuid must be None or a non-empty string, got {gpu_uuid!r}")
-    if worker_pid is not None and (type(worker_pid) is not int or worker_pid <= 0):
-        raise ContractViolation(f"worker_pid must be None or a positive int, got {worker_pid!r}")
-    if mps_pipe is not None and (not isinstance(mps_pipe, str) or not mps_pipe.strip()):
-        raise ContractViolation(f"mps_pipe must be None or a non-empty string, got {mps_pipe!r}")
+    gpu_index = _validate_optional_int(
+        gpu_index, 0, f"gpu_index must be None or a non-negative int, got {gpu_index!r}", ContractViolation,
+    )
+    clean_uuid = _clean_optional_str(
+        gpu_uuid, f"gpu_uuid must be None or a non-empty string, got {gpu_uuid!r}", ContractViolation,
+    )
+    worker_pid = _validate_optional_int(
+        worker_pid, 1, f"worker_pid must be None or a positive int, got {worker_pid!r}", ContractViolation,
+    )
+    clean_pipe = _clean_optional_str(
+        mps_pipe, f"mps_pipe must be None or a non-empty string, got {mps_pipe!r}", ContractViolation,
+    )
     if type(mps_pipe_live) is not bool:
         raise ContractViolation(f"mps_pipe_live must be a bool, got {mps_pipe_live!r}")
-    clean_pipe = mps_pipe.strip() if mps_pipe is not None else None
     if mps_pipe_live and clean_pipe is None:
         raise ContractViolation("mps_pipe_live cannot be True when mps_pipe is None")
-    clean_uuid = gpu_uuid.strip() if gpu_uuid is not None else None
 
     record_dir.mkdir(parents=True, exist_ok=True)
     target = record_dir / f"{key}.pkl"
@@ -449,24 +489,10 @@ _BODY_ALLOWED_KEYS: Final[frozenset[str]] = _BODY_REQUIRED_KEYS | frozenset(
 )
 
 
-def read_job_record(
-    path: Path,
-    *,
-    expected_key: str | None = None,
-    expected_identity: Mapping[str, object] | None = None,
-) -> JobRecord:
-    """Read and verify one job record file.
-
-    Raises :class:`CorruptJobRecordError` when the bytes read are torn,
-    malformed, or fail their payload SHA-256 check. I/O errors
-    (:class:`OSError`) propagate directly so transient read failures are not
-    mistaken for corruption. Raises :class:`ContractViolation` when a
-    hash-verified file's embedded identity disagrees with its filename or caller
-    expectations.
-    """
+def _load_verified_record_body(path: Path) -> tuple[dict[object, object], str]:
     raw = path.read_bytes()
     try:
-        envelope_obj: object = pickle.loads(raw)
+        envelope_obj: object = pickle.loads(raw)  # noqa: S301  # internal durable job record with embedded SHA-256 verification
     except Exception as error:
         raise CorruptJobRecordError(f"{path}: torn or unpicklable job record: {error}") from error
 
@@ -489,7 +515,7 @@ def read_job_record(
         )
 
     try:
-        body_obj: object = pickle.loads(payload_obj)
+        body_obj: object = pickle.loads(payload_obj)  # noqa: S301  # SHA-256-verified internal durable job record payload
     except Exception as error:
         raise CorruptJobRecordError(f"{path}: unpicklable job record payload: {error}") from error
     if (
@@ -500,36 +526,53 @@ def read_job_record(
         raise CorruptJobRecordError(f"{path}: malformed job record body")
     if body_obj["schema"] != JOB_RECORD_SCHEMA:
         raise CorruptJobRecordError(f"{path}: unexpected job record body schema {body_obj['schema']!r}")
+    return body_obj, actual_sha
+
+
+def _parse_record_metadata(
+    body_obj: Mapping[object, object],
+    path: Path,
+) -> tuple[bool, int | None, str | None, int | None, str | None, bool]:
     mps_obj: object = body_obj["mps"]
     if type(mps_obj) is not bool:
         raise CorruptJobRecordError(f"{path}: job record mps flag must be a bool")
-
-    gpu_index_obj: object = body_obj.get("gpu_index")
-    if gpu_index_obj is not None and (type(gpu_index_obj) is not int or gpu_index_obj < 0):
-        raise CorruptJobRecordError(f"{path}: job record gpu_index must be None or a non-negative int")
-    gpu_index: int | None = gpu_index_obj
-
-    gpu_uuid_obj: object = body_obj.get("gpu_uuid")
-    if gpu_uuid_obj is not None and (not isinstance(gpu_uuid_obj, str) or not gpu_uuid_obj.strip()):
-        raise CorruptJobRecordError(f"{path}: job record gpu_uuid must be None or a non-empty string")
-    gpu_uuid: str | None = gpu_uuid_obj.strip() if isinstance(gpu_uuid_obj, str) else None
-
-    worker_pid_obj: object = body_obj.get("worker_pid")
-    if worker_pid_obj is not None and (type(worker_pid_obj) is not int or worker_pid_obj <= 0):
-        raise CorruptJobRecordError(f"{path}: job record worker_pid must be None or a positive int")
-    worker_pid: int | None = worker_pid_obj
-
-    mps_pipe_obj: object = body_obj.get("mps_pipe")
-    if mps_pipe_obj is not None and (not isinstance(mps_pipe_obj, str) or not mps_pipe_obj.strip()):
-        raise CorruptJobRecordError(f"{path}: job record mps_pipe must be None or a non-empty string")
-    mps_pipe: str | None = mps_pipe_obj.strip() if isinstance(mps_pipe_obj, str) else None
-
+    gpu_index = _validate_optional_int(
+        body_obj.get("gpu_index"), 0, f"{path}: job record gpu_index must be None or a non-negative int", CorruptJobRecordError,
+    )
+    gpu_uuid = _clean_optional_str(
+        body_obj.get("gpu_uuid"), f"{path}: job record gpu_uuid must be None or a non-empty string", CorruptJobRecordError,
+    )
+    worker_pid = _validate_optional_int(
+        body_obj.get("worker_pid"), 1, f"{path}: job record worker_pid must be None or a positive int", CorruptJobRecordError,
+    )
+    mps_pipe = _clean_optional_str(
+        body_obj.get("mps_pipe"), f"{path}: job record mps_pipe must be None or a non-empty string", CorruptJobRecordError,
+    )
     mps_pipe_live_obj: object = body_obj.get("mps_pipe_live", False)
     if type(mps_pipe_live_obj) is not bool:
         raise CorruptJobRecordError(f"{path}: job record mps_pipe_live must be a bool")
     if mps_pipe_live_obj and mps_pipe is None:
         raise CorruptJobRecordError(f"{path}: job record mps_pipe_live is True without mps_pipe")
-    mps_pipe_live: bool = mps_pipe_live_obj
+    return mps_obj, gpu_index, gpu_uuid, worker_pid, mps_pipe, mps_pipe_live_obj
+
+
+def read_job_record(
+    path: Path,
+    *,
+    expected_key: str | None = None,
+    expected_identity: Mapping[str, object] | None = None,
+) -> JobRecord:
+    """Read and verify one job record file.
+
+    Raises :class:`CorruptJobRecordError` when the bytes read are torn,
+    malformed, or fail their payload SHA-256 check. I/O errors
+    (:class:`OSError`) propagate directly so transient read failures are not
+    mistaken for corruption. Raises :class:`ContractViolation` when a
+    hash-verified file's embedded identity disagrees with its filename or caller
+    expectations.
+    """
+    body_obj, actual_sha = _load_verified_record_body(path)
+    mps, gpu_index, gpu_uuid, worker_pid, mps_pipe, mps_pipe_live = _parse_record_metadata(body_obj, path)
 
     identity_obj: object = body_obj["identity"]
     if not isinstance(identity_obj, dict) or not all(isinstance(k, str) for k in identity_obj):
@@ -561,7 +604,7 @@ def read_job_record(
         result=result,
         train_loss=train_loss,
         payload_sha256=actual_sha,
-        mps=mps_obj,
+        mps=mps,
         gpu_index=gpu_index,
         gpu_uuid=gpu_uuid,
         worker_pid=worker_pid,
@@ -624,7 +667,7 @@ class HeartbeatWriter:
 class JobRecordStore:
     """Context-bound durable per-job record store and heartbeat owner."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  # public store constructor with keyword-only provenance and D-111 audit flags
         self,
         record_dir: str | Path,
         *,
@@ -664,7 +707,7 @@ class JobRecordStore:
             _fsync_dir(self.record_dir)
             return None
 
-    def save(
+    def save(  # noqa: PLR0913  # public record-store save API forwarding keyword-only D-111 worker metadata
         self,
         key: str,
         identity: Mapping[str, object],
@@ -763,7 +806,7 @@ class RecordComparison:
 
 
 _TOLERANCED_FIELDS: Final[tuple[str, str]] = ("predictions", "train_loss")
-_TOLERANCED_DTYPES: Final[tuple[np.dtype[np.generic], ...]] = (np.dtype(np.float32), np.dtype(np.float64))
+_TOLERANCED_SCALARS: Final[tuple[type[np.float32], type[np.float64]]] = (np.float32, np.float64)
 
 
 def _array_signature(array: NDArray[np.float64] | NDArray[np.bool_]) -> tuple[tuple[int, ...], str, bytes]:
@@ -812,7 +855,7 @@ def _float_array_max_diff(
         return f"{field}: shape mismatch {arr_a.shape} != {arr_b.shape}"
     if arr_a.dtype != arr_b.dtype:
         return f"{field}: dtype mismatch {arr_a.dtype} != {arr_b.dtype}"
-    if arr_a.dtype not in _TOLERANCED_DTYPES:
+    if arr_a.dtype.type not in _TOLERANCED_SCALARS:
         return f"{field}: unsupported dtype {arr_a.dtype} (expected float32 or float64)"
     fa: NDArray[np.float64] = arr_a.astype(np.float64, copy=False)
     fb: NDArray[np.float64] = arr_b.astype(np.float64, copy=False)
@@ -870,7 +913,7 @@ def _compare_record_pair_tolerance(
 
 
 def _exceeds_tolerance(diff_val: float, raw_max: float) -> bool:
-    return diff_val > 0.0 and (raw_max == 0.0 or diff_val / MPS_TOLERANCE_FACTOR > raw_max)
+    return diff_val > MPS_TOLERANCE_FACTOR * raw_max
 
 
 def _load_expected_keys(manifest_path: Path) -> tuple[str, ...]:
@@ -880,7 +923,7 @@ def _load_expected_keys(manifest_path: Path) -> tuple[str, ...]:
     elif isinstance(raw, list):
         keys_obj = raw
     else:
-        raise ValueError(f"{manifest_path}: expected JSON object with 'expected_keys' or JSON list")
+        raise TypeError(f"{manifest_path}: expected JSON object with 'expected_keys' or JSON list")
     if not isinstance(keys_obj, list) or not keys_obj or not all(
         isinstance(item, str) and item.strip() for item in keys_obj
     ):
@@ -950,40 +993,59 @@ def _normalize_control_pairs(
     return tuple(pairs)
 
 
+def _dir_id(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino)
+
+
 def _validate_control_dirs(
     normalized_controls: tuple[tuple[Path, Path], ...],
-    resolved_a: Path,
-    resolved_b: Path,
+    dir_a_id: tuple[int, int],
+    dir_b_id: tuple[int, int],
     *,
     require_mps_differ: bool,
 ) -> str | None:
-    seen_pairs: dict[frozenset[Path], int] = {}
-    endpoints: set[Path] = set()
+    seen_pairs: dict[frozenset[tuple[int, int]], int] = {}
+    endpoints: set[tuple[int, int]] = set()
     for idx_ctrl, (ctrl_path_a, ctrl_path_b) in enumerate(normalized_controls, start=1):
         if not ctrl_path_a.is_dir() or not ctrl_path_b.is_dir():
             missing = [str(p) for p in (ctrl_path_a, ctrl_path_b) if not p.is_dir()]
             return f"control[{idx_ctrl}] directory does not exist: {', '.join(missing)}"
-        res_a, res_b = ctrl_path_a.resolve(), ctrl_path_b.resolve()
-        if res_a == res_b:
-            return f"control[{idx_ctrl}] dirs resolve to the same directory: {res_a}"
-        if resolved_b in (res_a, res_b):
-            return f"control[{idx_ctrl}] directory resolves to dir_b: {resolved_b}"
-        pair_key = frozenset((res_a, res_b))
+        id_a, id_b = _dir_id(ctrl_path_a), _dir_id(ctrl_path_b)
+        if id_a == id_b:
+            return f"control[{idx_ctrl}] dirs refer to the same directory: {ctrl_path_a}"
+        if dir_b_id in (id_a, id_b):
+            return f"control[{idx_ctrl}] directory refers to dir_b: {ctrl_path_a} vs {ctrl_path_b}"
+        pair_key = frozenset((id_a, id_b))
         if pair_key in seen_pairs:
-            return f"control[{idx_ctrl}] duplicates control[{seen_pairs[pair_key]}]: {res_a} vs {res_b}"
+            return f"control[{idx_ctrl}] duplicates control[{seen_pairs[pair_key]}]: {ctrl_path_a} vs {ctrl_path_b}"
         seen_pairs[pair_key] = idx_ctrl
-        endpoints.update((res_a, res_b))
+        endpoints.update((id_a, id_b))
     if (
         require_mps_differ
         and normalized_controls
-        and (len(seen_pairs) != 3 or len(endpoints) != 3 or resolved_a not in endpoints)
+        and (len(seen_pairs) != 3 or len(endpoints) != 3 or dir_a_id not in endpoints)
     ):
         return (
             "D-111 --require-mps-differ requires 3 control pairs forming the triangle (AB, AC, BC) "
             f"over 3 distinct no-MPS dirs including dir_a (got {len(seen_pairs)} pair(s), "
-            f"{len(endpoints)} distinct dir(s), dir_a_in_controls={resolved_a in endpoints})"
+            f"{len(endpoints)} distinct dir(s), dir_a_in_controls={dir_a_id in endpoints})"
         )
     return None
+
+
+def _load_side_manifest(
+    manifest_path: Path,
+    side_label: str,
+    mismatches: list[tuple[str, str]],
+) -> set[str] | None:
+    if not manifest_path.is_file():
+        return None
+    try:
+        return set(_load_expected_keys(manifest_path))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        mismatches.append(("<expect>", f"{side_label} {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
+        return None
 
 
 def _resolve_expected_keys(
@@ -995,7 +1057,7 @@ def _resolve_expected_keys(
         if isinstance(expect_jobs, (str, Path)):
             try:
                 return set(_load_expected_keys(Path(expect_jobs))), [], None
-            except (OSError, ValueError, json.JSONDecodeError) as error:
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
                 return None, [], f"invalid --expect-jobs manifest: {error}"
         expected_list = [str(k).strip() for k in expect_jobs]
         if not expected_list or any(not k for k in expected_list):
@@ -1008,18 +1070,8 @@ def _resolve_expected_keys(
         return None, [], None
 
     mismatches: list[tuple[str, str]] = []
-    keys_from_a: set[str] | None = None
-    keys_from_b: set[str] | None = None
-    if has_a:
-        try:
-            keys_from_a = set(_load_expected_keys(manifest_a))
-        except (OSError, ValueError, json.JSONDecodeError) as error:
-            mismatches.append(("<expect>", f"dir_a {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
-    if has_b:
-        try:
-            keys_from_b = set(_load_expected_keys(manifest_b))
-        except (OSError, ValueError, json.JSONDecodeError) as error:
-            mismatches.append(("<expect>", f"dir_b {SENTINEL_MANIFEST_FILENAME} invalid: {error}"))
+    keys_from_a = _load_side_manifest(manifest_a, "dir_a", mismatches)
+    keys_from_b = _load_side_manifest(manifest_b, "dir_b", mismatches)
     if has_a != has_b:
         mismatches.append(("<expect>", f"{SENTINEL_MANIFEST_FILENAME} present on only one side (A={has_a}, B={has_b})"))
     if keys_from_a is not None and keys_from_b is not None and keys_from_a != keys_from_b:
@@ -1028,6 +1080,136 @@ def _resolve_expected_keys(
             f"{SENTINEL_MANIFEST_FILENAME} expected_keys differ between A ({len(keys_from_a)}) and B ({len(keys_from_b)})",
         ))
     return (keys_from_a if keys_from_a is not None else keys_from_b), mismatches, None
+
+
+def _check_control_key_set(
+    idx_ctrl: int,
+    pair_label: str,
+    keys_ctrl_a: set[str],
+    keys_ctrl_b: set[str],
+    target_keys: set[str],
+) -> tuple[str, str] | None:
+    key_problems: list[str] = []
+    for side_label, ctrl_keys in (("control_a", keys_ctrl_a), ("control_b", keys_ctrl_b)):
+        missing_k, extra_k = sorted(target_keys - ctrl_keys), sorted(ctrl_keys - target_keys)
+        if missing_k:
+            key_problems.append(f"{side_label} missing: {', '.join(missing_k)}")
+        if extra_k:
+            key_problems.append(f"{side_label} extra: {', '.join(extra_k)}")
+    if not key_problems:
+        return None
+    return (
+        "<control>",
+        f"control[{idx_ctrl}] ({pair_label}) key set differs from DIR_A/DIR_B ({'; '.join(key_problems)})",
+    )
+
+
+def _load_control_key_diffs(
+    ctrl_paths: tuple[Path, Path],
+    key: str,
+    ref_a: JobRecord | None,
+    metas: tuple[_SideMeta, _SideMeta],
+) -> tuple[dict[str, float] | None, str | None]:
+    ctrl_path_a, ctrl_path_b = ctrl_paths
+    meta_a, meta_b = metas
+    pair_label = f"{ctrl_path_a} vs {ctrl_path_b}"
+    try:
+        c_rec_a = read_job_record(ctrl_path_a / f"{key}.pkl", expected_key=key)
+    except (CorruptJobRecordError, ContractViolation) as error:
+        return None, f"control_a {key} invalid: {error}"
+    meta_a.add(c_rec_a)
+    try:
+        c_rec_b = read_job_record(ctrl_path_b / f"{key}.pkl", expected_key=key)
+    except (CorruptJobRecordError, ContractViolation) as error:
+        return None, f"control_b {key} invalid: {error}"
+    meta_b.add(c_rec_b)
+    c_inc_a, c_inc_b = _check_record_complete(c_rec_a), _check_record_complete(c_rec_b)
+    if c_inc_a is not None or c_inc_b is not None:
+        detail = f"control_a {key} {c_inc_a}" if c_inc_a is not None else f"control_b {key} {c_inc_b}"
+        return None, detail
+    if ref_a is not None:
+        _, compat_err = _compare_record_pair_tolerance(ref_a, c_rec_a, compute_diff=False)
+        if compat_err is not None:
+            return None, f"({pair_label}) on {key}: control_a differs from dir_a ({compat_err})"
+    c_diffs, c_err = _compare_record_pair_tolerance(c_rec_a, c_rec_b)
+    if c_err is not None:
+        return None, f"({pair_label}) mismatch on {key}: {c_err}"
+    return c_diffs, None
+
+
+def _check_control_meta(
+    idx_ctrl: int,
+    pair_label: str,
+    meta_a: _SideMeta,
+    meta_b: _SideMeta,
+    allowed_uuids: set[str],
+) -> list[tuple[str, str]]:
+    mismatches: list[tuple[str, str]] = []
+    if meta_a.mps != {False} or meta_b.mps != {False} or any(meta_a.live_flags) or any(meta_b.live_flags):
+        mismatches.append((
+            "<control>",
+            (
+                f"control[{idx_ctrl}] ({pair_label}) dirs must be no-MPS with no live MPS pipe "
+                f"(control_a mps={sorted(meta_a.mps)} live={any(meta_a.live_flags)}, "
+                f"control_b mps={sorted(meta_b.mps)} live={any(meta_b.live_flags)})"
+            ),
+        ))
+    if meta_a.missing_uuid or meta_b.missing_uuid:
+        mismatches.append(("<control>", f"control[{idx_ctrl}] ({pair_label}) has record(s) missing gpu_uuid"))
+    foreign_uuids = sorted((meta_a.uuids | meta_b.uuids) - allowed_uuids)
+    if foreign_uuids:
+        mismatches.append((
+            "<control>",
+            (
+                f"control[{idx_ctrl}] ({pair_label}) contains foreign GPU UUID(s) not seen on "
+                f"dir_b: {', '.join(foreign_uuids)}"
+            ),
+        ))
+    return mismatches
+
+
+def _evaluate_one_control_pair(
+    idx_ctrl: int,
+    ctrl_paths: tuple[Path, Path],
+    target_keys: set[str],
+    records_a: Mapping[str, JobRecord],
+    allowed_uuids: set[str],
+) -> tuple[ControlPairSummary, list[tuple[str, str]]]:
+    ctrl_path_a, ctrl_path_b = ctrl_paths
+    pair_label = f"{ctrl_path_a} vs {ctrl_path_b}"
+    keys_ctrl_a = {p.stem for p in ctrl_path_a.glob("*.pkl")}
+    keys_ctrl_b = {p.stem for p in ctrl_path_b.glob("*.pkl")}
+    mismatches: list[tuple[str, str]] = []
+    key_mismatch = _check_control_key_set(idx_ctrl, pair_label, keys_ctrl_a, keys_ctrl_b, target_keys)
+    if key_mismatch is not None:
+        mismatches.append(key_mismatch)
+
+    meta_a, meta_b = _SideMeta(), _SideMeta()
+    pair_bounds: dict[str, float] = {}
+    pair_max_keys: dict[str, str] = {}
+    for key in sorted(keys_ctrl_a & keys_ctrl_b):
+        c_diffs, c_err = _load_control_key_diffs(ctrl_paths, key, records_a.get(key), (meta_a, meta_b))
+        if c_err is not None:
+            mismatches.append(("<control>", f"control[{idx_ctrl}] {c_err}"))
+            continue
+        if c_diffs is None:
+            continue
+        for field_path, diff_val in c_diffs.items():
+            if field_path not in pair_bounds or diff_val > pair_bounds[field_path]:
+                pair_bounds[field_path] = diff_val
+                pair_max_keys[field_path] = key
+
+    summary = ControlPairSummary(
+        dir_a=str(ctrl_path_a),
+        dir_b=str(ctrl_path_b),
+        field_maxes=tuple(
+            (fp, pair_bounds[fp], pair_max_keys.get(fp))
+            for fp in _TOLERANCED_FIELDS
+            if fp in pair_bounds
+        ),
+    )
+    mismatches.extend(_check_control_meta(idx_ctrl, pair_label, meta_a, meta_b, allowed_uuids))
+    return summary, mismatches
 
 
 def _evaluate_control_pairs(
@@ -1039,175 +1221,80 @@ def _evaluate_control_pairs(
 ) -> tuple[list[ControlPairSummary], list[tuple[str, str]]]:
     summaries: list[ControlPairSummary] = []
     mismatches: list[tuple[str, str]] = []
-
-    for idx_ctrl, (ctrl_path_a, ctrl_path_b) in enumerate(normalized_controls, start=1):
-        pair_label = f"{ctrl_path_a} vs {ctrl_path_b}"
-        keys_ctrl_a = {p.stem for p in ctrl_path_a.glob("*.pkl")}
-        keys_ctrl_b = {p.stem for p in ctrl_path_b.glob("*.pkl")}
-        key_problems: list[str] = []
-        for side_label, ctrl_keys in (("control_a", keys_ctrl_a), ("control_b", keys_ctrl_b)):
-            missing_k, extra_k = sorted(target_keys - ctrl_keys), sorted(ctrl_keys - target_keys)
-            if missing_k:
-                key_problems.append(f"{side_label} missing: {', '.join(missing_k)}")
-            if extra_k:
-                key_problems.append(f"{side_label} extra: {', '.join(extra_k)}")
-        if key_problems:
-            mismatches.append((
-                "<control>",
-                f"control[{idx_ctrl}] ({pair_label}) key set differs from DIR_A/DIR_B ({'; '.join(key_problems)})",
-            ))
-
-        meta_a, meta_b = _SideMeta(), _SideMeta()
-        pair_bounds: dict[str, float] = {}
-        pair_max_keys: dict[str, str] = {}
-        for key in sorted(keys_ctrl_a & keys_ctrl_b):
-            try:
-                c_rec_a = read_job_record(ctrl_path_a / f"{key}.pkl", expected_key=key)
-            except (CorruptJobRecordError, ContractViolation) as error:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] control_a {key} invalid: {error}"))
-                continue
-            meta_a.add(c_rec_a)
-            try:
-                c_rec_b = read_job_record(ctrl_path_b / f"{key}.pkl", expected_key=key)
-            except (CorruptJobRecordError, ContractViolation) as error:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] control_b {key} invalid: {error}"))
-                continue
-            meta_b.add(c_rec_b)
-            c_inc_a, c_inc_b = _check_record_complete(c_rec_a), _check_record_complete(c_rec_b)
-            if c_inc_a is not None or c_inc_b is not None:
-                detail = f"control_a {key} {c_inc_a}" if c_inc_a is not None else f"control_b {key} {c_inc_b}"
-                mismatches.append(("<control>", f"control[{idx_ctrl}] {detail}"))
-                continue
-            ref_a = records_a.get(key)
-            if ref_a is not None:
-                _, compat_err = _compare_record_pair_tolerance(ref_a, c_rec_a, compute_diff=False)
-                if compat_err is not None:
-                    mismatches.append((
-                        "<control>",
-                        f"control[{idx_ctrl}] ({pair_label}) on {key}: control_a differs from dir_a ({compat_err})",
-                    ))
-                    continue
-            c_diffs, c_err = _compare_record_pair_tolerance(c_rec_a, c_rec_b)
-            if c_err is not None:
-                mismatches.append(("<control>", f"control[{idx_ctrl}] ({pair_label}) mismatch on {key}: {c_err}"))
-                continue
-            for field_path, diff_val in c_diffs.items():
-                if field_path not in pair_bounds or diff_val > pair_bounds[field_path]:
-                    pair_bounds[field_path] = diff_val
-                    pair_max_keys[field_path] = key
-
-        summaries.append(
-            ControlPairSummary(
-                dir_a=str(ctrl_path_a),
-                dir_b=str(ctrl_path_b),
-                field_maxes=tuple(
-                    (fp, pair_bounds[fp], pair_max_keys.get(fp))
-                    for fp in _TOLERANCED_FIELDS
-                    if fp in pair_bounds
-                ),
-            )
+    for idx_ctrl, ctrl_paths in enumerate(normalized_controls, start=1):
+        summary, pair_mismatches = _evaluate_one_control_pair(
+            idx_ctrl, ctrl_paths, target_keys, records_a, allowed_uuids,
         )
-        if meta_a.mps != {False} or meta_b.mps != {False} or any(meta_a.live_flags) or any(meta_b.live_flags):
-            mismatches.append((
-                "<control>",
-                (
-                    f"control[{idx_ctrl}] ({pair_label}) dirs must be no-MPS with no live MPS pipe "
-                    f"(control_a mps={sorted(meta_a.mps)} live={any(meta_a.live_flags)}, "
-                    f"control_b mps={sorted(meta_b.mps)} live={any(meta_b.live_flags)})"
-                ),
-            ))
-        if meta_a.missing_uuid or meta_b.missing_uuid:
-            mismatches.append(("<control>", f"control[{idx_ctrl}] ({pair_label}) has record(s) missing gpu_uuid"))
-        foreign_uuids = sorted((meta_a.uuids | meta_b.uuids) - allowed_uuids)
-        if foreign_uuids:
-            mismatches.append((
-                "<control>",
-                (
-                    f"control[{idx_ctrl}] ({pair_label}) contains foreign GPU UUID(s) not seen on "
-                    f"dir_b: {', '.join(foreign_uuids)}"
-                ),
-            ))
-
+        summaries.append(summary)
+        mismatches.extend(pair_mismatches)
     return summaries, mismatches
 
 
-def compare_record_dirs(
-    dir_a: str | Path,
-    dir_b: str | Path,
+def _failed_comparison(tag: str, message: str, *, tolerance_mode: bool) -> RecordComparison:
+    return RecordComparison(
+        ok=False,
+        checked=0,
+        only_in_a=(),
+        only_in_b=(),
+        mismatches=((tag, message),),
+        tolerance_mode=tolerance_mode,
+    )
+
+
+def _preflight_record_dirs(
+    path_a: Path,
+    path_b: Path,
+    normalized_controls: tuple[tuple[Path, Path], ...],
     *,
-    require_mps_differ: bool = False,
-    require_gpus: int | None = None,
-    expect_jobs: str | Path | Sequence[str] | None = None,
-    tolerance_from: Sequence[Sequence[str | Path]] | None = None,
-) -> RecordComparison:
-    """Compare two job-record directories by key set, result payload, and train_loss.
-
-    In default mode (``tolerance_from=None``), requires exact bit-for-bit equality on
-    ``ResultRecord`` payloads and ``train_loss`` in a streaming per-key pass. When
-    ``tolerance_from`` supplies a non-empty sequence of ``(ctrl_a, ctrl_b)`` no-MPS
-    control pairs (forming the 3-dir triangle ``AB, AC, BC`` containing ``dir_a`` when
-    ``require_mps_differ=True``), computes two pooled float64 bounds — ``predictions``
-    and ``train_loss`` — scaled by ``MPS_TOLERANCE_FACTOR`` (``2``), requiring non-empty
-    finite ``float32``/``float64`` evidence, matching shapes/dtypes/NaN/Inf positions,
-    same-box GPU UUIDs against ``dir_b``, and byte-exact equality on every other field.
-    """
-    if require_gpus is not None and (type(require_gpus) is not int or require_gpus < 1):
-        raise ContractViolation(f"require_gpus must be None or a positive int, got {require_gpus!r}")
-    normalized_controls = _normalize_control_pairs(tolerance_from) if tolerance_from is not None else ()
+    require_mps_differ: bool,
+) -> RecordComparison | None:
     tolerance_mode = bool(normalized_controls)
-    path_a, path_b = Path(dir_a), Path(dir_b)
-
     if not path_a.is_dir() or not path_b.is_dir():
         missing = [str(p) for p in (path_a, path_b) if not p.is_dir()]
-        return RecordComparison(
-            ok=False, checked=0, only_in_a=(), only_in_b=(),
-            mismatches=(("<dir>", f"directory does not exist: {', '.join(missing)}"),),
-            tolerance_mode=tolerance_mode,
+        return _failed_comparison(
+            "<dir>", f"directory does not exist: {', '.join(missing)}", tolerance_mode=tolerance_mode,
         )
-    resolved_a, resolved_b = path_a.resolve(), path_b.resolve()
-    if resolved_a == resolved_b:
-        return RecordComparison(
-            ok=False, checked=0, only_in_a=(), only_in_b=(),
-            mismatches=(("<dir>", f"dir_a and dir_b resolve to the same directory: {resolved_a}"),),
-            tolerance_mode=tolerance_mode,
+    dir_a_id, dir_b_id = _dir_id(path_a), _dir_id(path_b)
+    if dir_a_id == dir_b_id:
+        return _failed_comparison(
+            "<dir>", f"dir_a and dir_b refer to the same directory: {path_a}", tolerance_mode=tolerance_mode,
         )
     ctrl_dir_err = _validate_control_dirs(
-        normalized_controls, resolved_a, resolved_b, require_mps_differ=require_mps_differ,
+        normalized_controls, dir_a_id, dir_b_id, require_mps_differ=require_mps_differ,
     )
     if ctrl_dir_err is not None:
-        return RecordComparison(
-            ok=False, checked=0, only_in_a=(), only_in_b=(),
-            mismatches=(("<control>", ctrl_dir_err),),
-            tolerance_mode=True,
-        )
-    expected_set, mismatches, fatal_expect_err = _resolve_expected_keys(path_a, path_b, expect_jobs)
-    if fatal_expect_err is not None:
-        return RecordComparison(
-            ok=False, checked=0, only_in_a=(), only_in_b=(),
-            mismatches=(("<expect>", fatal_expect_err),),
-            tolerance_mode=tolerance_mode,
-        )
+        return _failed_comparison("<control>", ctrl_dir_err, tolerance_mode=True)
+    return None
 
-    keys_a = {p.stem for p in path_a.glob("*.pkl")}
-    keys_b = {p.stem for p in path_b.glob("*.pkl")}
-    if not keys_a and not keys_b:
-        return RecordComparison(
-            ok=False, checked=0, only_in_a=(), only_in_b=(),
-            mismatches=(("<empty>", "no job records found in either directory"),),
-            tolerance_mode=tolerance_mode,
-        )
-    only_in_a, only_in_b, common = tuple(sorted(keys_a - keys_b)), tuple(sorted(keys_b - keys_a)), sorted(keys_a & keys_b)
-    if expected_set is not None:
-        missing_expected = sorted(expected_set - set(common))
-        unexpected_keys = sorted((keys_a | keys_b) - expected_set)
-        if missing_expected:
-            mismatches.append(("<expect>", f"missing expected job key(s): {', '.join(missing_expected)}"))
-        if unexpected_keys:
-            mismatches.append(("<expect>", f"unexpected job key(s): {', '.join(unexpected_keys)}"))
 
+def _check_expected_key_set(
+    expected_set: set[str] | None,
+    common: Sequence[str],
+    all_keys: set[str],
+) -> list[tuple[str, str]]:
+    if expected_set is None:
+        return []
+    mismatches: list[tuple[str, str]] = []
+    missing_expected = sorted(expected_set - set(common))
+    unexpected_keys = sorted(all_keys - expected_set)
+    if missing_expected:
+        mismatches.append(("<expect>", f"missing expected job key(s): {', '.join(missing_expected)}"))
+    if unexpected_keys:
+        mismatches.append(("<expect>", f"unexpected job key(s): {', '.join(unexpected_keys)}"))
+    return mismatches
+
+
+def _scan_common_records(
+    path_a: Path,
+    path_b: Path,
+    common: Sequence[str],
+    *,
+    tolerance_mode: bool,
+) -> tuple[_SideMeta, _SideMeta, dict[str, JobRecord], list[tuple[str, JobRecord, JobRecord]], list[tuple[str, str]]]:
     meta_a, meta_b = _SideMeta(), _SideMeta()
     records_a: dict[str, JobRecord] = {}
     loaded_common: list[tuple[str, JobRecord, JobRecord]] = []
+    mismatches: list[tuple[str, str]] = []
 
     for key in common:
         try:
@@ -1234,69 +1321,127 @@ def compare_record_dirs(
             mismatches.append((key, "result payload bytes differ"))
         elif _array_signature(rec_a.train_loss) != _array_signature(rec_b.train_loss):
             mismatches.append((key, "train_loss bytes differ"))
+    return meta_a, meta_b, records_a, loaded_common, mismatches
 
-    for key in only_in_a:
-        try:
-            rec_only_a = read_job_record(path_a / f"{key}.pkl", expected_key=key)
-            meta_a.add(rec_only_a)
-            if tolerance_mode:
-                records_a[key] = rec_only_a
-        except (CorruptJobRecordError, ContractViolation):
-            pass
-    for key in only_in_b:
-        try:
-            meta_b.add(read_job_record(path_b / f"{key}.pkl", expected_key=key))
-        except (CorruptJobRecordError, ContractViolation):
-            pass
 
-    control_pair_summaries: list[ControlPairSummary] = []
-    overall_control: dict[str, tuple[float, str | None, str]] = {}
+def _scan_one_side_only(
+    path: Path,
+    keys: Sequence[str],
+    meta: _SideMeta,
+    records: dict[str, JobRecord] | None = None,
+) -> None:
+    for key in keys:
+        with contextlib.suppress(CorruptJobRecordError, ContractViolation):
+            rec = read_job_record(path / f"{key}.pkl", expected_key=key)
+            meta.add(rec)
+            if records is not None:
+                records[key] = rec
+
+
+def _check_common_against_bounds(
+    loaded_common: Sequence[tuple[str, JobRecord, JobRecord]],
+    overall_control: Mapping[str, tuple[float, str | None, str]],
+) -> tuple[dict[str, float], dict[str, str], list[tuple[str, str]]]:
     measured_diffs: dict[str, float] = {}
     measured_max_keys: dict[str, str] = {}
+    mismatches: list[tuple[str, str]] = []
+    for key, rec_a, rec_b in loaded_common:
+        ab_diffs, ab_err = _compare_record_pair_tolerance(rec_a, rec_b)
+        if ab_err is not None:
+            mismatches.append((key, ab_err))
+            continue
+        for field_path, diff_val in ab_diffs.items():
+            if field_path not in measured_diffs or diff_val > measured_diffs[field_path]:
+                measured_diffs[field_path] = diff_val
+                measured_max_keys[field_path] = key
+            if field_path not in overall_control:
+                mismatches.append((key, f"{field_path} missing from control pair"))
+            elif _exceeds_tolerance(diff_val, overall_control[field_path][0]):
+                raw_max = overall_control[field_path][0]
+                mismatches.append((
+                    key,
+                    (
+                        f"{field_path} max_abs_diff={diff_val!r} exceeds "
+                        f"{MPS_TOLERANCE_FACTOR}x control_max={raw_max!r}"
+                    ),
+                ))
+    return measured_diffs, measured_max_keys, mismatches
 
-    if tolerance_mode:
-        if meta_a.missing_uuid:
-            mismatches.append(("<gpus>", "dir_a has record(s) missing gpu_uuid in tolerance mode"))
-        if meta_b.missing_uuid or not meta_b.uuids:
-            mismatches.append(("<gpus>", "dir_b has record(s) missing gpu_uuid in tolerance mode"))
-        foreign_a = sorted(meta_a.uuids - meta_b.uuids)
-        if foreign_a:
-            mismatches.append(("<gpus>", f"dir_a contains foreign GPU UUID(s) not seen on dir_b: {', '.join(foreign_a)}"))
-        control_pair_summaries, ctrl_mismatches = _evaluate_control_pairs(
-            normalized_controls,
-            target_keys=keys_a | keys_b,
-            records_a=records_a,
-            allowed_uuids=meta_b.uuids,
+
+def _build_field_tolerance_reports(
+    overall_control: Mapping[str, tuple[float, str | None, str]],
+    measured_diffs: Mapping[str, float],
+    measured_max_keys: Mapping[str, str],
+) -> tuple[FieldToleranceReport, ...]:
+    reports: list[FieldToleranceReport] = []
+    for fp in _TOLERANCED_FIELDS:
+        ctrl_entry = overall_control.get(fp)
+        ctrl_max: float | None = ctrl_entry[0] if ctrl_entry is not None else None
+        bound_val = float(MPS_TOLERANCE_FACTOR * ctrl_max) if ctrl_max is not None else None
+        reports.append(
+            FieldToleranceReport(
+                field_path=fp,
+                control_max=ctrl_max,
+                control_bound=bound_val,
+                control_key=ctrl_entry[1] if ctrl_entry is not None else None,
+                control_source=ctrl_entry[2] if ctrl_entry is not None else None,
+                measured_diff=measured_diffs.get(fp),
+                measured_key=measured_max_keys.get(fp),
+            )
         )
-        mismatches.extend(ctrl_mismatches)
-        for pair in control_pair_summaries:
-            pair_label = f"{pair.dir_a} vs {pair.dir_b}"
-            for fp, val, c_key in pair.field_maxes:
-                if fp not in overall_control or val > overall_control[fp][0]:
-                    overall_control[fp] = (val, c_key, pair_label)
-        for key, rec_a, rec_b in loaded_common:
-            ab_diffs, ab_err = _compare_record_pair_tolerance(rec_a, rec_b)
-            if ab_err is not None:
-                mismatches.append((key, ab_err))
-                continue
-            for field_path, diff_val in ab_diffs.items():
-                if field_path not in measured_diffs or diff_val > measured_diffs[field_path]:
-                    measured_diffs[field_path] = diff_val
-                    measured_max_keys[field_path] = key
-                if field_path not in overall_control:
-                    mismatches.append((key, f"{field_path} missing from control pair"))
-                elif _exceeds_tolerance(diff_val, overall_control[field_path][0]):
-                    raw_max = overall_control[field_path][0]
-                    mismatches.append((
-                        key,
-                        (
-                            f"{field_path} max_abs_diff={diff_val!r} exceeds "
-                            f"{MPS_TOLERANCE_FACTOR}x control_max={raw_max!r}"
-                        ),
-                    ))
+    return tuple(reports)
 
+
+def _run_tolerance_checks(
+    normalized_controls: tuple[tuple[Path, Path], ...],
+    *,
+    target_keys: set[str],
+    records_a: Mapping[str, JobRecord],
+    loaded_common: Sequence[tuple[str, JobRecord, JobRecord]],
+    metas: tuple[_SideMeta, _SideMeta],
+) -> tuple[list[ControlPairSummary], tuple[FieldToleranceReport, ...], list[tuple[str, str]]]:
+    meta_a, meta_b = metas
+    mismatches: list[tuple[str, str]] = []
+    if meta_a.missing_uuid:
+        mismatches.append(("<gpus>", "dir_a has record(s) missing gpu_uuid in tolerance mode"))
+    if meta_b.missing_uuid or not meta_b.uuids:
+        mismatches.append(("<gpus>", "dir_b has record(s) missing gpu_uuid in tolerance mode"))
+    foreign_a = sorted(meta_a.uuids - meta_b.uuids)
+    if foreign_a:
+        mismatches.append(("<gpus>", f"dir_a contains foreign GPU UUID(s) not seen on dir_b: {', '.join(foreign_a)}"))
+
+    control_pair_summaries, ctrl_mismatches = _evaluate_control_pairs(
+        normalized_controls,
+        target_keys=target_keys,
+        records_a=records_a,
+        allowed_uuids=meta_b.uuids,
+    )
+    mismatches.extend(ctrl_mismatches)
+    overall_control: dict[str, tuple[float, str | None, str]] = {}
+    for pair in control_pair_summaries:
+        pair_label = f"{pair.dir_a} vs {pair.dir_b}"
+        for fp, val, c_key in pair.field_maxes:
+            if fp not in overall_control or val > overall_control[fp][0]:
+                overall_control[fp] = (val, c_key, pair_label)
+
+    measured_diffs, measured_max_keys, bound_mismatches = _check_common_against_bounds(
+        loaded_common, overall_control,
+    )
+    mismatches.extend(bound_mismatches)
+    field_tolerances = _build_field_tolerance_reports(overall_control, measured_diffs, measured_max_keys)
+    return control_pair_summaries, field_tolerances, mismatches
+
+
+def _check_mps_and_gpu_gates(
+    meta_a: _SideMeta,
+    meta_b: _SideMeta,
+    *,
+    require_mps_differ: bool,
+    require_gpus: int | None,
+) -> list[tuple[str, str]]:
+    mismatches: list[tuple[str, str]] = []
     mps_a, mps_b = tuple(sorted(meta_a.mps)), tuple(sorted(meta_b.mps))
-    gpu_uuids_a, gpu_uuids_b = tuple(sorted(meta_a.uuids)), tuple(sorted(meta_b.uuids))
+    gpu_uuids_b = tuple(sorted(meta_b.uuids))
     mps_pipes_a, mps_pipes_b = tuple(sorted(meta_a.pipes)), tuple(sorted(meta_b.pipes))
     mps_any_live_a = any(meta_a.live_flags)
     mps_all_live_b = bool(meta_b.live_flags) and all(meta_b.live_flags)
@@ -1328,43 +1473,91 @@ def compare_record_dirs(
                 f"{list(gpu_uuids_b)}, required >= {require_gpus}"
             ),
         ))
+    return mismatches
 
+
+def compare_record_dirs(  # noqa: PLR0913  # public comparison API with keyword-only D-111 proof gates
+    dir_a: str | Path,
+    dir_b: str | Path,
+    *,
+    require_mps_differ: bool = False,
+    require_gpus: int | None = None,
+    expect_jobs: str | Path | Sequence[str] | None = None,
+    tolerance_from: Sequence[Sequence[str | Path]] | None = None,
+) -> RecordComparison:
+    """Compare two job-record directories by key set, result payload, and train_loss.
+
+    In default mode (``tolerance_from=None``), requires exact bit-for-bit equality on
+    ``ResultRecord`` payloads and ``train_loss`` in a streaming per-key pass. When
+    ``tolerance_from`` supplies a non-empty sequence of ``(ctrl_a, ctrl_b)`` no-MPS
+    control pairs (forming the 3-dir triangle ``AB, AC, BC`` containing ``dir_a`` when
+    ``require_mps_differ=True``), computes two pooled float64 bounds — ``predictions``
+    and ``train_loss`` — scaled by ``MPS_TOLERANCE_FACTOR`` (``2``), requiring non-empty
+    finite ``float32``/``float64`` evidence, matching shapes/dtypes/NaN/Inf positions,
+    same-box GPU UUIDs against ``dir_b``, and byte-exact equality on every other field.
+    """
+    if require_gpus is not None and (type(require_gpus) is not int or require_gpus < 1):
+        raise ContractViolation(f"require_gpus must be None or a positive int, got {require_gpus!r}")
+    normalized_controls = _normalize_control_pairs(tolerance_from) if tolerance_from is not None else ()
+    tolerance_mode = bool(normalized_controls)
+    path_a, path_b = Path(dir_a), Path(dir_b)
+
+    preflight_err = _preflight_record_dirs(
+        path_a, path_b, normalized_controls, require_mps_differ=require_mps_differ,
+    )
+    if preflight_err is not None:
+        return preflight_err
+    expected_set, mismatches, fatal_expect_err = _resolve_expected_keys(path_a, path_b, expect_jobs)
+    if fatal_expect_err is not None:
+        return _failed_comparison("<expect>", fatal_expect_err, tolerance_mode=tolerance_mode)
+
+    keys_a = {p.stem for p in path_a.glob("*.pkl")}
+    keys_b = {p.stem for p in path_b.glob("*.pkl")}
+    if not keys_a and not keys_b:
+        return _failed_comparison("<empty>", "no job records found in either directory", tolerance_mode=tolerance_mode)
+    only_in_a = tuple(sorted(keys_a - keys_b))
+    only_in_b = tuple(sorted(keys_b - keys_a))
+    common = sorted(keys_a & keys_b)
+    mismatches.extend(_check_expected_key_set(expected_set, common, keys_a | keys_b))
+
+    meta_a, meta_b, records_a, loaded_common, scan_mismatches = _scan_common_records(
+        path_a, path_b, common, tolerance_mode=tolerance_mode,
+    )
+    mismatches.extend(scan_mismatches)
+    _scan_one_side_only(path_a, only_in_a, meta_a, records_a if tolerance_mode else None)
+    _scan_one_side_only(path_b, only_in_b, meta_b)
+
+    control_pair_summaries: list[ControlPairSummary] = []
     field_tolerances: tuple[FieldToleranceReport, ...] = ()
     if tolerance_mode:
-        reports: list[FieldToleranceReport] = []
-        for fp in _TOLERANCED_FIELDS:
-            ctrl_entry = overall_control.get(fp)
-            ctrl_max: float | None = ctrl_entry[0] if ctrl_entry is not None else None
-            with np.errstate(over="ignore"):
-                bound_val = float(np.float64(MPS_TOLERANCE_FACTOR) * np.float64(ctrl_max)) if ctrl_max is not None else None
-            reports.append(
-                FieldToleranceReport(
-                    field_path=fp,
-                    control_max=ctrl_max,
-                    control_bound=bound_val,
-                    control_key=ctrl_entry[1] if ctrl_entry is not None else None,
-                    control_source=ctrl_entry[2] if ctrl_entry is not None else None,
-                    measured_diff=measured_diffs.get(fp),
-                    measured_key=measured_max_keys.get(fp),
-                )
-            )
-        field_tolerances = tuple(reports)
+        control_pair_summaries, field_tolerances, tol_mismatches = _run_tolerance_checks(
+            normalized_controls,
+            target_keys=keys_a | keys_b,
+            records_a=records_a,
+            loaded_common=loaded_common,
+            metas=(meta_a, meta_b),
+        )
+        mismatches.extend(tol_mismatches)
 
-    ok = not only_in_a and not only_in_b and not mismatches
+    mismatches.extend(
+        _check_mps_and_gpu_gates(
+            meta_a, meta_b, require_mps_differ=require_mps_differ, require_gpus=require_gpus,
+        )
+    )
     return RecordComparison(
-        ok=ok,
+        ok=not only_in_a and not only_in_b and not mismatches,
         checked=len(common),
         only_in_a=only_in_a,
         only_in_b=only_in_b,
         mismatches=tuple(mismatches),
-        mps_a=mps_a,
-        mps_b=mps_b,
-        gpu_uuids_a=gpu_uuids_a,
-        gpu_uuids_b=gpu_uuids_b,
-        mps_pipes_a=mps_pipes_a,
-        mps_pipes_b=mps_pipes_b,
-        mps_live_a=mps_any_live_a,
-        mps_live_b=mps_all_live_b,
+        mps_a=tuple(sorted(meta_a.mps)),
+        mps_b=tuple(sorted(meta_b.mps)),
+        gpu_uuids_a=tuple(sorted(meta_a.uuids)),
+        gpu_uuids_b=tuple(sorted(meta_b.uuids)),
+        mps_pipes_a=tuple(sorted(meta_a.pipes)),
+        mps_pipes_b=tuple(sorted(meta_b.pipes)),
+        mps_live_a=any(meta_a.live_flags),
+        mps_live_b=bool(meta_b.live_flags) and all(meta_b.live_flags),
         tolerance_mode=tolerance_mode,
         control_pairs=tuple(control_pair_summaries),
         field_tolerances=field_tolerances,
@@ -1418,8 +1611,7 @@ def _format_side_metadata(
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point: ``python -m abacus_core.tuning.job_records compare DIR_A DIR_B``."""
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m abacus_core.tuning.job_records",
         allow_abbrev=False,
@@ -1465,6 +1657,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(bound = {MPS_TOLERANCE_FACTOR}x max |a - b| over predictions and train_loss across all given pairs)."
         ),
     )
+    return parser
+
+
+def _format_ok_lines(report: RecordComparison, dir_a: Path, dir_b: Path) -> list[str]:
+    lines: list[str] = []
+    if report.tolerance_mode:
+        lines.append(
+            f"OK: {report.checked} job records match within {MPS_TOLERANCE_FACTOR}x control tolerance "
+            f"({dir_a} vs {dir_b}; {len(report.control_pairs)} control pair(s))"
+        )
+        lines.extend(_format_control_pair(idx, pair) for idx, pair in enumerate(report.control_pairs, start=1))
+        lines.extend(_format_field_tolerance(entry, ok=True) for entry in report.field_tolerances)
+    else:
+        lines.append(f"OK: {report.checked} job records match bit-for-bit ({dir_a} vs {dir_b})")
+    lines.append(_format_side_metadata("A", report.mps_a, report.gpu_uuids_a, report.mps_pipes_a, report.mps_live_a))
+    lines.append(_format_side_metadata("B", report.mps_b, report.gpu_uuids_b, report.mps_pipes_b, report.mps_live_b))
+    return lines
+
+
+def _format_diff_lines(report: RecordComparison) -> list[str]:
+    return [
+        (
+            f"DIFF: checked={report.checked} only_in_a={len(report.only_in_a)} "
+            f"only_in_b={len(report.only_in_b)} mismatches={len(report.mismatches)}"
+        ),
+        *(_format_control_pair(idx, pair) for idx, pair in enumerate(report.control_pairs, start=1)),
+        *(_format_field_tolerance(entry, ok=False) for entry in report.field_tolerances),
+        _format_side_metadata("A", report.mps_a, report.gpu_uuids_a, report.mps_pipes_a, report.mps_live_a),
+        _format_side_metadata("B", report.mps_b, report.gpu_uuids_b, report.mps_pipes_b, report.mps_live_b),
+        *(f"  only in A: {key}" for key in report.only_in_a),
+        *(f"  only in B: {key}" for key in report.only_in_b),
+        *(f"  mismatch {key}: {reason}" for key, reason in report.mismatches),
+    ]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point: ``python -m abacus_core.tuning.job_records compare DIR_A DIR_B``."""
+    parser = _build_cli_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command != "compare":
         parser.error(f"unsupported command {args.command!r}")
@@ -1479,43 +1709,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         tolerance_from=args.tolerance_from,
     )
     if report.ok:
-        if report.tolerance_mode:
-            print(
-                f"OK: {report.checked} job records match within {MPS_TOLERANCE_FACTOR}x control tolerance "
-                f"({args.dir_a} vs {args.dir_b}; {len(report.control_pairs)} control pair(s))"
-            )
-            for idx_ctrl, pair in enumerate(report.control_pairs, start=1):
-                print(_format_control_pair(idx_ctrl, pair))
-            for entry in report.field_tolerances:
-                print(_format_field_tolerance(entry, ok=True))
-        else:
-            print(f"OK: {report.checked} job records match bit-for-bit ({args.dir_a} vs {args.dir_b})")
-        print(_format_side_metadata("A", report.mps_a, report.gpu_uuids_a, report.mps_pipes_a, report.mps_live_a))
-        print(_format_side_metadata("B", report.mps_b, report.gpu_uuids_b, report.mps_pipes_b, report.mps_live_b))
+        sys.stdout.write("\n".join(_format_ok_lines(report, args.dir_a, args.dir_b)) + "\n")
         return 0
-    print(
-        f"DIFF: checked={report.checked} only_in_a={len(report.only_in_a)} "
-        f"only_in_b={len(report.only_in_b)} mismatches={len(report.mismatches)}",
-        file=sys.stderr,
-    )
-    for idx_ctrl, pair in enumerate(report.control_pairs, start=1):
-        print(_format_control_pair(idx_ctrl, pair), file=sys.stderr)
-    for entry in report.field_tolerances:
-        print(_format_field_tolerance(entry, ok=False), file=sys.stderr)
-    print(
-        _format_side_metadata("A", report.mps_a, report.gpu_uuids_a, report.mps_pipes_a, report.mps_live_a),
-        file=sys.stderr,
-    )
-    print(
-        _format_side_metadata("B", report.mps_b, report.gpu_uuids_b, report.mps_pipes_b, report.mps_live_b),
-        file=sys.stderr,
-    )
-    for key in report.only_in_a:
-        print(f"  only in A: {key}", file=sys.stderr)
-    for key in report.only_in_b:
-        print(f"  only in B: {key}", file=sys.stderr)
-    for key, reason in report.mismatches:
-        print(f"  mismatch {key}: {reason}", file=sys.stderr)
+    sys.stderr.write("\n".join(_format_diff_lines(report)) + "\n")
     return 1
 
 
