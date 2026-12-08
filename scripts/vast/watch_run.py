@@ -1150,6 +1150,8 @@ class Watcher:
         expect_heartbeat = self._effective_heartbeat_file() is not None
         mps_passed = False
         mps_deadline_alarmed = False
+        mps_waiting_logged = False
+        first_record_at: float | None = None
         self._last_sync_ok = True
         while True:
             self.sleep(self.interval)
@@ -1169,13 +1171,20 @@ class Watcher:
                 return probe.timing, probe.tail, stalled
             if not probe.alive:  # the launcher died, or the stop finished, without writing timing.json
                 return {"exit_code": None}, probe.tail, True
-            elapsed = self.clock() - started
-            if self.mps and not mps_passed and (probe.has_records or elapsed >= self.mps_check_delay_seconds):
+            now = self.clock()
+            elapsed = now - started
+            if probe.has_records and first_record_at is None:
+                first_record_at = now
+            if self.mps and not mps_passed and (first_record_at is not None or elapsed >= self.mps_check_delay_seconds):
                 ok, detail = self.box.mps_check(self.attempt)
                 if ok:
                     mps_passed = True
                     self.event(f"`{self.attempt}` mps-check OK: {detail}")
-                elif elapsed >= self.mps_check_deadline_seconds and not mps_deadline_alarmed:
+                elif first_record_at is None:
+                    if not mps_waiting_logged:
+                        mps_waiting_logged = True
+                        self.event(f"`{self.attempt}` mps-check waiting for first record: {detail}")
+                elif now - first_record_at >= self.mps_check_deadline_seconds and not mps_deadline_alarmed:
                     mps_deadline_alarmed = True
                     self.alarm(f"`{self.attempt}` mps-check FAILED (not every GPU has MPS): {detail}")
                 else:
@@ -1420,7 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mps-check-deadline-seconds", type=float, default=MPS_CHECK_DEADLINE_SECONDS,
-        help="alarm if mps-check has still not passed by this many seconds after launch",
+        help="alarm if mps-check has still not passed this many seconds after the first record appears",
     )
     parser.add_argument("--fix-model", default="sonnet")
     parser.add_argument("--log", type=Path, help="Markdown event log (default vast-outputs[/<box>]/<run>.watch.md)")

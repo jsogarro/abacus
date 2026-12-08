@@ -161,8 +161,8 @@ exit. `serve_notebook.py` also exposes `mps-start`, `mps-stop`, and
 process is running on every visible GPU. Under `watch_run.py --mps`, once a job
 or sentinel record exists (or after `--mps-check-delay-seconds`, default `300`),
 the watcher polls `mps-check` each interval until it passes and raises an alarm
-only if it has still not passed by `--mps-check-deadline-seconds` (default
-`1800`). If an attempt fails with an MPS infrastructure error
+only if it has still not passed within `--mps-check-deadline-seconds` (default
+`1800`) after the first record appears. If an attempt fails with an MPS infrastructure error
 (`nvidia-cuda-mps`, `CUDA_ERROR_MPS`, `all CUDA-capable devices are busy`,
 `MPS daemon failed to start`, `MPS control socket`, or under `--mps` any
 CUDA/NVML/worker-setup infra error), the watcher automatically disables MPS,
