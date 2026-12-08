@@ -782,7 +782,7 @@ class WatcherTests(unittest.TestCase):
         hc_calls: list[tuple[str, str]] = []
         stall = [running(5)] * 11
         box = FakeBox([
-            [watch.Probe(None, 5, "", True, 0.0, heartbeat_age_seconds=650.0)] + stall + [done({"exit_code": 1}, NVML_TRACEBACK)],
+            [watch.Probe(None, 5, "", True, 0.0, heartbeat_age_seconds=650.0), *stall, done({"exit_code": 1}, NVML_TRACEBACK)],
             [done(OK)],
         ])
         watcher = self.make(box, hc_target="t2xy", hc_sender=lambda t, m: hc_calls.append((t, m)) or True)
@@ -1056,7 +1056,7 @@ class CreditBurnTests(unittest.TestCase):
         #   poll 3: $20 (2.0 h left) -> no duplicate alert
         #   poll 4: $5  (0.5 h left) -> second alert (< 1 h)
         #   poll 5: $3  (0.3 h left) -> no duplicate alert
-        credits = iter([40.0, 25.0, 20.0, 5.0, 3.0])
+        credit_readings = iter([40.0, 25.0, 20.0, 5.0, 3.0])
         instances = [
             {"id": 1, "actual_status": "running", "dph_total": 6.0},
             {"id": 2, "actual_status": "running", "dph_total": 4.0},
@@ -1065,7 +1065,7 @@ class CreditBurnTests(unittest.TestCase):
 
         def cli_runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
             if command[1:4] == ["show", "user", "--raw"]:
-                return subprocess.CompletedProcess(command, 0, json.dumps({"credit": next(credits)}), "")
+                return subprocess.CompletedProcess(command, 0, json.dumps({"credit": next(credit_readings)}), "")
             if command[1:4] == ["show", "instances", "--raw"]:
                 return subprocess.CompletedProcess(command, 0, json.dumps(instances), "")
             return subprocess.CompletedProcess(command, 1, "", "")

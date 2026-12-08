@@ -121,9 +121,11 @@ def _runtime_env_args(*, include_6a: bool = False) -> list[str]:
             env[key] = value
     env.setdefault("OMP_NUM_THREADS", DEFAULT_OMP_NUM_THREADS)
     if include_6a:
-        for key, value in sorted(os.environ.items()):
-            if key.startswith(FORWARDED_PREFIX):
-                env[key] = value
+        env.update({
+            key: value
+            for key, value in sorted(os.environ.items())
+            if key.startswith(FORWARDED_PREFIX)
+        })
     return [arg for k, v in sorted(env.items()) for arg in ("--env", f"{k}={v}")]
 
 
@@ -318,17 +320,17 @@ def mps_stop_commands(container_name: str, gpu_count: int) -> list[list[str]]:
     """Send `quit` to each per-GPU MPS control daemon inside `container_name`."""
     _validate_container_name(container_name)
     _validate_gpu_count(gpu_count)
-    commands: list[list[str]] = []
-    for i in range(gpu_count):
-        commands.append([
+    return [
+        [
             "docker", "exec",
             "--env", f"CUDA_VISIBLE_DEVICES={i}",
             "--env", f"CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps-{i}",
             "--env", f"CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-mps-log-{i}",
             container_name,
             "sh", "-c", "printf 'quit\\n' | nvidia-cuda-mps-control",
-        ])
-    return commands
+        ]
+        for i in range(gpu_count)
+    ]
 
 
 def mps_start(container_name: str, gpu_count: int, *, mps: bool = False) -> int:

@@ -622,11 +622,13 @@ class PowerFloorCachingTests(unittest.TestCase):
 
     def test_invalid_floor_is_refused_before_running_family(self) -> None:
         inputs = self._mixed_df_inputs(1)
-        with mock.patch(
-            "abacus_core.tuning.power_screen.run_power_family", side_effect=AssertionError("must not run"),
+        with (
+            mock.patch(
+                "abacus_core.tuning.power_screen.run_power_family", side_effect=AssertionError("must not run"),
+            ),
+            self.assertRaises(ContractViolation),
         ):
-            with self.assertRaises(ContractViolation):
-                build_power_graphs_for_floors(inputs, self.definitions, floors=(15, 99))
+            build_power_graphs_for_floors(inputs, self.definitions, floors=(15, 99))
 
 
 if __name__ == "__main__":

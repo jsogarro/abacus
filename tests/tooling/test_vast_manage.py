@@ -2151,7 +2151,7 @@ class MultiBoxCapsVerifyCreditTests(unittest.TestCase):
         expensive = valid_offer(id=888, dph_total=25.0)
         cli = FakeVastCli(offers=[expensive])
         with self.patch_cli(cli):
-            code, out, err = self.run_cli(
+            code, _out, err = self.run_cli(
                 "create", "--config", str(self.config_path),
                 "--box", "uncapped",
                 "--offer-id", "888", "--acknowledge-manual-runtime",

@@ -99,10 +99,11 @@ def _record_call(state_dir: Path, item: int) -> int:
         marker = state_dir / f"call_{item}_{attempt}.mark"
         try:
             fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            return attempt
         except FileExistsError:
             attempt += 1
+        else:
+            os.close(fd)
+            return attempt
 
 
 def _wait_marker(path: Path, timeout: float = 30.0) -> None:

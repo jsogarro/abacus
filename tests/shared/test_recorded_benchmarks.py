@@ -774,19 +774,25 @@ class ReplayCarryoverTests(unittest.TestCase):
                 with self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"):
                     load_recorded_benchmark_freeze(bad_freeze, target_digest=computed_target)
 
-            with self.subTest("wrong_explicit_freeze_digest"):
-                with self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"):
-                    load_recorded_benchmark_freeze(
-                        RECORDED_ROOT, target_digest=computed_target, freeze_digest="0" * 64,
-                    )
+            with (
+                self.subTest("wrong_explicit_freeze_digest"),
+                self.assertRaisesRegex(RecordedBenchmarkError, "freeze_digest"),
+            ):
+                load_recorded_benchmark_freeze(
+                    RECORDED_ROOT, target_digest=computed_target, freeze_digest="0" * 64,
+                )
 
-            with self.subTest("wrong_target_digest"):
-                with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
-                    load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest="e" * 64)
+            with (
+                self.subTest("wrong_target_digest"),
+                self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"),
+            ):
+                load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest="e" * 64)
 
-            with self.subTest("empty_target_digest"):
-                with self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"):
-                    load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest="")
+            with (
+                self.subTest("empty_target_digest"),
+                self.assertRaisesRegex(RecordedBenchmarkError, "target_digest"),
+            ):
+                load_recorded_benchmark_freeze(RECORDED_ROOT, target_digest="")
 
     def test_load_recorded_benchmark_freeze_refuses_consistently_resealed_foreign_root(self):
         v1_freeze = load_frozen(RECORDED_TUNING_FREEZE)

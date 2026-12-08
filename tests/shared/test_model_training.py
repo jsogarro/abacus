@@ -368,11 +368,11 @@ class SingleSyncEpochTests(unittest.TestCase):
                         self.assertEqual(actual_err.epoch, expected_err.epoch)
                         self.assertEqual(len(actual_err.losses), fail_epoch - 1)
                         self.assertEqual(_float_bits(actual_err.losses), _float_bits(expected_err.losses))
-                        for a, b in zip(actual_params, expected_params):
+                        for a, b in zip(actual_params, expected_params, strict=True):
                             self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
 
                         if fail_epoch == 1:
-                            for a, b in zip(actual_params, initial_params):
+                            for a, b in zip(actual_params, initial_params, strict=True):
                                 self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
                         else:
                             m_clean, head_clean, step_clean = setup(seed=5)
@@ -381,7 +381,7 @@ class SingleSyncEpochTests(unittest.TestCase):
                                 make_optimizer(m_clean, linear_heads=[head_clean]), epochs=fail_epoch - 1,
                             )
                             self.assertEqual(_float_bits(actual_err.losses), _float_bits(clean_losses))
-                            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()]):
+                            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()], strict=True):
                                 self.assertTrue(torch.equal(a.view(torch.int32), b.detach().view(torch.int32)))
 
             # Non-finite tensor without requires_grad must still raise TrainingDivergence, not RuntimeError.
@@ -435,11 +435,11 @@ class SingleSyncEpochTests(unittest.TestCase):
                         self.assertEqual(actual_err.epoch, expected_err.epoch)
                         self.assertEqual(len(actual_err.losses), fail_epoch - 1)
                         self.assertEqual(_float_bits(actual_err.losses), _float_bits(expected_err.losses))
-                        for a, b in zip(actual_params, expected_params):
+                        for a, b in zip(actual_params, expected_params, strict=True):
                             self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
 
                         if fail_epoch == 1:
-                            for a, b in zip(actual_params, initial_params):
+                            for a, b in zip(actual_params, initial_params, strict=True):
                                 self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
                         else:
                             m_clean, head_clean, step_clean = setup(seed=6)
@@ -448,7 +448,7 @@ class SingleSyncEpochTests(unittest.TestCase):
                                 make_optimizer(m_clean, linear_heads=[head_clean]), epochs=fail_epoch - 1,
                             )
                             self.assertEqual(_float_bits(actual_err.losses), _float_bits(clean_losses))
-                            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()]):
+                            for a, b in zip(actual_params, [*m_clean.parameters(), *head_clean.parameters()], strict=True):
                                 self.assertTrue(torch.equal(a.view(torch.int32), b.detach().view(torch.int32)))
 
     def test_exactly_one_host_transfer_per_epoch(self):
@@ -499,7 +499,7 @@ class SingleSyncEpochTests(unittest.TestCase):
                         self.assertEqual(len(new_losses), 50)
                         self.assertEqual(_float_bits(new_losses), _float_bits(ref_losses))
                         self.assertTrue(torch.equal(new_pred.view(torch.int32), ref_pred.view(torch.int32)))
-                        for a, b in zip(new_params, ref_params):
+                        for a, b in zip(new_params, ref_params, strict=True):
                             self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
                         self.assertEqual(set(new_snaps), set(ref_snaps))
                         for k in checkpoints:

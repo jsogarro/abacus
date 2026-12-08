@@ -18,6 +18,7 @@ Each event goes to a Markdown log and a macOS notification. The box is never sto
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -616,10 +617,8 @@ def configured_total_cap(
 def notify(message: str) -> None:
     if shutil.which("osascript"):
         script = f"display notification {json.dumps(message)} with title \"Abacus run\""
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(["osascript", "-e", script], check=False, capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
 
 
 def send_hc_alert(
