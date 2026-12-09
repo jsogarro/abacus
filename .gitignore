@@ -358,3 +358,10 @@ data/derived-v5/*
 !/verification/v21-arm1-validation/selection.json.sha256
 !/verification/v21-arm1-validation/freeze.json
 !/verification/v21-arm1-validation/expect.json
+
+# v2.1 test, Arms 1, 4 and 5 (faec4c8d6): the fits, the three panels, the power test-graph manifest, the
+# rewire report, the run logs, the decision tables, the attribution and the scripts that produced them.
+# No executed notebook.
+!/verification/v21-test/
+!/verification/v21-test/**
+/verification/v21-test/**/*.ipynb

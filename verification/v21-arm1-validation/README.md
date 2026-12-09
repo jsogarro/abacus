@@ -80,7 +80,7 @@ utilisation to be at least 50%. This machine did not meet that: under the real
 64-worker load the means were 39.0% to 46.1% (box 42.8%). The clause was
 amended before the launch: every GPU UUID gets records, each GPU's utilisation
 is at least 0.5 times the box mean, and a measured fit rate is recorded; the 50%
-figure is informational. The amendment to D-111 is not part of this change.
+figure is informational. D-114 records that amendment.
 Under it the machine passed: lowest GPU 0.91 times the box mean, 8 distinct
 UUIDs with a min/max record ratio of 0.85, every record under MPS, the MPS check
 passed, a mismatched GPU and pipe pair was refused, peak memory at most 23.9% of
@@ -110,6 +110,47 @@ epoch 20. Every run trains all 20 epochs, with no divergence. The reading is
 float-level GPU nondeterminism amplified by that configuration's training path.
 It is not specific to a GPU: the MPS run on the same GPU matched the other two.
 The MPS differences are also within the 16-job bounds.
+
+## Freeze id
+
+The id `abacus-v2.1-arm1-validation-20261206` was reserved for Heera's
+independent v2.1 run on a separate 1-GPU machine, and that run's plan keeps it.
+This run used the same id. Two different freezes can therefore carry the same id.
+Tell them apart by `freeze_digest` and the `selection.json` SHA-256 in the table
+above, never by the id.
+
+## Second machine (not of record)
+
+The same command and source commit also ran to completion on a 2-GPU machine as
+insurance. This machine (8 GPUs) is the run of record because it finished and
+passed verification first. The second run is a reproducibility check only.
+Its selection SHA-256 is
+`fe44535ac1fe9577444a17122cd9e54de7a157115648fabf69b4d7653817f601`, and its
+freeze SHA-256 is
+`3860c642afa0ecb282b561136e4bebed5f56e07d20376327b4f50f3c0617b192`. The winners
+differ in 5 of 8 cells:
+
+| Cell | This run (loss) | Second machine (loss) | Why |
+|---|---|---|---|
+| h1 cpi_only | `…F00-G30` (19.448) | `…F00-G15` (19.164) | Pass-1 epoch lock 140 here, 180 there |
+| h1 forecast_all | `…F02-G15` (19.550) | `…F01-G20` (19.438) | same lock difference |
+| h6 forecast_all | `…F01-G30` (5.1069) | `…F01-G15` (5.1052) | floor, losses within 0.04% |
+| h12 cpi_only | `…P01-F00-G15` (2.6935) | `…G30` (2.6935) | floor, tied to 4 decimals |
+| h12 forecast_all | `…F02-G15` (2.6892) | `…F02-G20` (2.6892) | floor, tied to 4 decimals |
+
+h3 (both cases) and h6 cpi_only agree. The two runs share 72,600 job records.
+The other 9,000 on each side are h = 1 Pass-2 jobs, which differ because the
+Pass-1 lock differs. Over the shared records:
+
+- Predictions: max absolute difference 9.31, median 4.8e-7. 27,529 records
+  differ by more than 1e-6, and 23,541 are identical.
+- Training loss: max 0.65, median 1.2e-7.
+- Freeze evaluation losses (2,317 matched): median relative difference 3.3e-5,
+  max 6.0e-2.
+
+GPU training on two machines is not bit-identical. A tail of fits diverges, and
+selections that are nearly tied (mostly the df floor, plus the h = 1 epoch
+checkpoint) flip.
 
 ## Run
 

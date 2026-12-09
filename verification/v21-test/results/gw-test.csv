@@ -1,0 +1,13 @@
+case,benchmark,1,3,6,12
+cpi_only,atkeson_ohanian,loss p=0.088 z=+1.76,inconclusive p=0.258 z=+1.17,inconclusive p=0.303 z=+1.10,descriptive p=0.161 z=+1.67
+cpi_only,bridge,inconclusive p=0.653 z=+0.46,inconclusive p=0.934 z=+0.08,inconclusive p=0.987 z=+0.02,descriptive p=0.373 z=+1.01
+cpi_only,matched_random_walk,inconclusive p=0.156 z=-1.46,inconclusive p=0.175 z=-1.41,inconclusive p=0.963 z=+0.05,descriptive p=0.161 z=+1.67
+cpi_only,sarima,loss p=0.001 z=+3.54,loss p=0.042 z=+2.15,inconclusive p=0.153 z=+1.55,descriptive p=0.184 z=+1.57
+cpi_only,seasonal_naive,inconclusive p=0.441 z=+0.79,inconclusive p=0.348 z=+0.97,inconclusive p=0.347 z=+1.00,descriptive p=0.161 z=+1.67
+cpi_only,xgboost,loss p=0.043 z=+2.11,inconclusive p=0.260 z=+1.17,inconclusive p=0.222 z=+1.31,descriptive p=0.477 z=+0.79
+forecast_all,atkeson_ohanian,inconclusive p=0.114 z=+1.63,inconclusive p=0.303 z=+1.06,inconclusive p=0.333 z=+1.03,descriptive p=0.160 z=+1.67
+forecast_all,bridge,inconclusive p=0.773 z=+0.29,inconclusive p=0.913 z=-0.11,inconclusive p=0.827 z=-0.23,descriptive p=0.373 z=+1.01
+forecast_all,matched_random_walk,inconclusive p=0.116 z=-1.62,inconclusive p=0.127 z=-1.59,inconclusive p=0.975 z=-0.03,descriptive p=0.160 z=+1.67
+forecast_all,sarima,loss p=0.001 z=+3.43,loss p=0.051 z=+2.06,inconclusive p=0.175 z=+1.47,descriptive p=0.184 z=+1.57
+forecast_all,seasonal_naive,inconclusive p=0.527 z=+0.65,inconclusive p=0.407 z=+0.86,inconclusive p=0.383 z=+0.93,descriptive p=0.160 z=+1.67
+forecast_all,xgboost,loss p=0.057 z=+1.98,inconclusive p=0.322 z=+1.02,inconclusive p=0.250 z=+1.23,descriptive p=0.477 z=+0.79

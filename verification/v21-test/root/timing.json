@@ -1,0 +1,42 @@
+{
+  "period": "test",
+  "arms": [
+    "arm1",
+    "arm4",
+    "arm5"
+  ],
+  "fits": 7680,
+  "workers": 64,
+  "frames": 312,
+  "frames_wall_s": 13.0,
+  "fits_wall_s": 2280.6,
+  "fit_s_mean": 1.52,
+  "fit_s_max": 7.94,
+  "fit_hours": 3.24,
+  "fit_s_mean_by_case": {
+    "cpi_only": 1.53,
+    "forecast_all": 1.51
+  },
+  "epochs": [
+    20,
+    60,
+    140,
+    200
+  ],
+  "hidden": [
+    6,
+    8
+  ],
+  "device": "cuda",
+  "device_class": {
+    "cuda": "12.8",
+    "device": "cuda",
+    "driver": "580.95.05",
+    "gpu_name": "NVIDIA GeForce RTX 5090",
+    "torch": "2.8.0+cu128"
+  },
+  "peak_device_mib_max": 190.1,
+  "gpu_hours": 0.63,
+  "test_exclusions": 12,
+  "rank_deficient": []
+}
