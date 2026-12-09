@@ -570,7 +570,7 @@ holds their full text. DU-015 keeps Arm 1 v1 as the frozen primary.
   (head `4fcc76fe`).
 - v2 Arms 4 and 5 test and attribution: `verification/v2-arm45-oos/`, #256,
   unmerged on 2026-12-09 (head `f4f8c425`).
-- v2.1 is recorded separately in #259 and is outside this note.
+- v2.1 results are recorded separately in #259; a later note will cover them.
 
 **What did not run.** v1.1. Arms 2 and 3, whose code is in #244, open and
 unmerged. The node-count sensitivity of DU-018.
