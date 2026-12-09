@@ -527,3 +527,90 @@ To confirm the cited commit is reachable from `main` rather than from a branch:
 ```
 git merge-base --is-ancestor 12ecc7ef5b17719fe94f985ecde1cb550e279718 origin/main && echo ok
 ```
+
+---
+
+## Note, 2026-12-09: design updates after v1.4 (Amendment 5)
+
+This is a dated note. It adds no version. v1.4 remains the final frozen
+pre-registration: `docs/preregistration.md` is unchanged and
+`ExperimentRun.FROZEN_PREREG_HASH` still pins the v1.4 digest recorded above.
+There is no v1.5 because every recorded fit carries the v1.4 hash and
+`read_fit` refuses a fit whose hash differs from the pin.
+
+Amendment 5 is the set of rows below, registered in `docs/DECISIONS.md`, which
+holds their full text. DU-015 keeps Arm 1 v1 as the frozen primary.
+
+**Rows, each with the pull request and the date it reached `main`.**
+
+- DU-014 (2026-11-28): Step 0, Arm 1 v2, a new network design from the D-066
+  leak-down trace. Amendment 5 item 1. #245, 2026-12-04.
+- DU-015 (2026-11-28): Step 1 power options, Arm 1 v1.1 and v2.1 with a 20-year
+  Granger screen. Item 2. #245, 2026-12-04.
+- DU-016 (2026-11-28): Arm 3 as an independent BH graph on lag-1 Spearman
+  p-values. Item 3. #245, 2026-12-04.
+- DU-017 (2026-11-29): Arm 2 keeps headline inflation at its Arm 1
+  representation and searches every other node. Item 4. #245, 2026-12-04.
+- DU-018 (2026-11-28): optional runs, including N = 20 and N = 10. Item 5.
+  #245, 2026-12-04.
+- DU-019 (2026-11-28): the order of the work. Item 6. #245, 2026-12-04.
+- DU-020 (2026-12-03): the v2 light network as built. #248, 2026-12-04.
+- DU-021 (2026-12-03): the power screen as built. #249, 2026-12-06.
+- D-110 (2026-12-05): the v2 validation freeze,
+  `abacus-v2-arm1-validation-20261204`. #251, 2026-12-08.
+- D-111 (2026-12-07): CUDA MPS for the v2.1 fits. #257, 2026-12-08.
+- D-113 (2026-12-08): the power-screen feasibility gate `n_obs`, amending
+  DU-015(e) and DU-021. #258, 2026-12-09.
+
+**What ran and where it is recorded.**
+
+- v2 Arm 1 validation and freeze: `verification/v2-arm1-validation/`, #251,
+  merged as `b3ebd91d86f8ea0b1aae22da1421221c7c2e2a37`.
+- v2 Arm 1 test: `verification/v2-arm1-test/`, #254, unmerged on 2026-12-09
+  (head `4fcc76fe`).
+- v2 Arms 4 and 5 test and attribution: `verification/v2-arm45-oos/`, #256,
+  unmerged on 2026-12-09 (head `f4f8c425`).
+- v2.1 is recorded separately in #259 and is outside this note.
+
+**What did not run.** v1.1. Arms 2 and 3, whose code is in #244, open and
+unmerged. The node-count sensitivity of DU-018.
+
+**Timing.**
+
+- Every row above was written after the v1 test results reached `main` on
+  2026-11-25 (#238, `41f87620b46054cfda43c5f84c8766d66327960e`).
+- DU-014 to DU-019 reached `main` on 2026-12-04 at 15:57 UTC and DU-020 at
+  20:04 UTC, before the v2 validation started on 2026-12-05 at 00:46 UTC.
+- D-110 was committed on #251's branch on 2026-12-06 at 00:19 UTC, before the
+  v2 Arm 1 test record was first committed on #254's branch at 14:06 UTC that
+  day. D-110 reached `main` on 2026-12-08.
+- DU-021 reached `main` on 2026-12-06 at 00:29 UTC and D-111 on 2026-12-08 at
+  15:29 UTC, before the v2.1 validation started on 2026-12-08 at 19:55 UTC.
+- D-113 reached `main` on 2026-12-09 at 13:18 UTC. The v2.1 test ran at 05:35
+  UTC that day from #258's branch, before it merged.
+- This note was filed on 2026-12-09, after the v2 test results (#254, #256) and
+  the v2.1 test results (#259) existed.
+
+**Carry-over from v1.4.** Jamal O'Garro's review of #228 qualified the v1.4
+disclosure paragraph in commit `ea047e0`, which stayed on #228's branch and
+never reached `main`. Heera Mathew deferred it to Amendment 5 on 2026-11-22.
+In its wording, "that review" is the repo-wide review of 17 and 18 November
+2026 and "this amendment" is Amendment 4:
+
+> That review computed, printed and saved no test-period forecast error, with
+> one qualification: a notebook run executed the Atkeson-Ohanian, seasonal
+> naive, bridge and matched random walk cells over every fold, and its output
+> file was deleted with only graph timing lines and a four-line tail read. The
+> same review ran the capped benchmark validation on folds 0 to 39 and saw its
+> winners and validation errors before this amendment, and earlier full
+> notebook runs fitted the decomposition heads on every fold, folds 40 to 103
+> included, with nothing scored.
+
+The same commit added, after "No ST-GNN forecast error on a test origin had
+been computed":
+
+> none is held on `main` at `48e8953` or on the #223 branch at `9f07952`, as
+> read on 2026-11-22.
+
+**Results.** This note records no result values or verdicts. They are in the
+records listed above.
