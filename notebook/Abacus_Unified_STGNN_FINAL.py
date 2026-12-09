@@ -5525,7 +5525,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_SENTINE
 
                 t6a_n_obs = {
                     (horizon, fold_id): power_screen_n_obs(
-                        t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=DF_FLOOR,
+                        t6a_screen_inputs(horizon, fold_id), t6a_power_definitions, floor=min(t6a_power_floors[horizon]),
                     )
                     for horizon, fold_id in t6a_folds
                 }
