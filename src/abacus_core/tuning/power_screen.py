@@ -664,10 +664,12 @@ def power_screen_n_obs(
     *,
     floor: int,
 ) -> int:
-    """Design-row count for one fold, before any p-value.
+    """Smallest tested-pair design-row count for one fold, before any p-value.
 
-    Every admissible pair must share that count. The feasibility gate reads this
-    number; ``build_power_graph`` then has to record the same ``n_obs``.
+    The feasibility gate reads this minimum so the MDE gate is conservative
+    when series start dates or transform depths give admissible pairs
+    different row counts; every tested pair in ``build_power_graph`` then has
+    at least this many rows.
     """
     _require_floor(floor)
     namespace = power_namespace(definitions, floor)
@@ -699,11 +701,11 @@ def power_screen_n_obs(
         n_obs, n_cols = int(design.shape[0]), int(design.shape[1])
         if n_obs - n_cols >= min_df:
             counts.add(n_obs)
-    if len(counts) != 1:
+    if not counts:
         raise ContractViolation(
-            f"fold {fold.fold_id} horizon {horizon} admissible pairs do not share one n_obs: {sorted(counts)}"
+            f"fold {fold.fold_id} horizon {horizon} has no admissible pair clearing floor {floor}"
         )
-    return counts.pop()
+    return min(counts)
 
 
 def feasibility_gate(

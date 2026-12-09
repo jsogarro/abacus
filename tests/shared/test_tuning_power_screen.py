@@ -50,6 +50,7 @@ from abacus_core.tuning.power_screen import (
     feasibility_mde,
     power_namespace,
     power_screen_fold,
+    power_screen_n_obs,
     run_power_family,
     select_power_family,
 )
@@ -520,6 +521,48 @@ class FeasibilityGateTests(unittest.TestCase):
         small = feasibility_gate((40,))
         self.assertGreaterEqual(small.median_mde, 0.10)
         self.assertFalse(small.runs)
+
+
+class PowerScreenNObsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.definitions = load_graph_definitions()
+
+    def test_returns_minimum_n_obs_when_a_series_starts_late_on_240_month_screen(self) -> None:
+        screen = power_screen_fold(long_fold(train_rows=120, horizon=1, history=240, fold_id=40))
+        inputs = family_inputs(screen, 1)
+        changes = inputs.changes.copy()
+        standardized = inputs.standardized.copy()
+        changes.iloc[:60, changes.columns.get_loc("C")] = np.nan
+        standardized.iloc[:60, standardized.columns.get_loc("C")] = np.nan
+        late_inputs = PairFamilyInputs(
+            changes=changes,
+            standardized=standardized,
+            fold=screen,
+            horizon=1,
+            nodes=inputs.nodes,
+        )
+        with mock.patch("abacus_core.tuning.power_screen.wild_hc3_pvalue", side_effect=fake_pvalue):
+            graph = build_power_graph(late_inputs, self.definitions, floor=30)
+        self.assertGreater(len(set(graph.n_obs)), 1)
+        got = power_screen_n_obs(late_inputs, self.definitions, floor=30)
+        self.assertEqual(got, min(graph.n_obs))
+        self.assertLess(got, max(graph.n_obs))
+
+    def test_raises_when_no_admissible_pair_clears_floor(self) -> None:
+        screen = power_screen_fold(long_fold(train_rows=120, horizon=1, history=240, fold_id=40))
+        inputs = family_inputs(screen, 1)
+        empty = PairFamilyInputs(
+            changes=pd.DataFrame(np.nan, index=inputs.changes.index, columns=inputs.changes.columns),
+            standardized=pd.DataFrame(
+                np.nan, index=inputs.standardized.index, columns=inputs.standardized.columns,
+            ),
+            fold=screen,
+            horizon=1,
+            nodes=inputs.nodes,
+        )
+        with self.assertRaises(ContractViolation):
+            power_screen_n_obs(empty, self.definitions, floor=30)
 
 
 class PowerFloorCachingTests(unittest.TestCase):
