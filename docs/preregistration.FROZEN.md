@@ -545,8 +545,8 @@ holds their full text. DU-015 keeps Arm 1 v1 as the frozen primary.
 
 - DU-014 (2026-11-28): Step 0, Arm 1 v2, a new network design from the D-066
   leak-down trace. Amendment 5 item 1. #245, 2026-12-04.
-- DU-015 (2026-11-28): Step 1 power options, Arm 1 v1.1 and v2.1 with a 20-year
-  Granger screen. Item 2. #245, 2026-12-04.
+- DU-015 (2026-11-28): Step 1 power options, Arm 1 v1.1 and/or v2.1 with a
+  20-year Granger screen. Item 2. #245, 2026-12-04.
 - DU-016 (2026-11-28): Arm 3 as an independent BH graph on lag-1 Spearman
   p-values. Item 3. #245, 2026-12-04.
 - DU-017 (2026-11-29): Arm 2 keeps headline inflation at its Arm 1
@@ -560,7 +560,7 @@ holds their full text. DU-015 keeps Arm 1 v1 as the frozen primary.
   `abacus-v2-arm1-validation-20261204`. #251, 2026-12-08.
 - D-111 (2026-12-07): CUDA MPS for the v2.1 fits. #257, 2026-12-08.
 - D-113 (2026-12-08): the power-screen feasibility gate `n_obs`, amending
-  DU-015(e) and DU-021. #258, 2026-12-09.
+  DU-015(e) and DU-021 for the test path. #258, 2026-12-09.
 
 **What ran and where it is recorded.**
 
@@ -611,6 +611,10 @@ been computed":
 
 > none is held on `main` at `48e8953` or on the #223 branch at `9f07952`, as
 > read on 2026-11-22.
+
+The same statements are already on main in the Amendment 4 log of
+`docs/preregistration.md`, lines 2064 to 2075; this note adds them to the
+ledger summary.
 
 **Results.** This note records no result values or verdicts. They are in the
 records listed above.
