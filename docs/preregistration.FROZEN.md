@@ -613,8 +613,8 @@ been computed":
 > read on 2026-11-22.
 
 The same statements are already on main in the Amendment 4 log of
-`docs/preregistration.md`, lines 2064 to 2075; this note adds them to the
-ledger summary.
+`docs/preregistration.md`, line 2064; this note adds them to the ledger
+summary.
 
 **Results.** This note records no result values or verdicts. They are in the
 records listed above.
