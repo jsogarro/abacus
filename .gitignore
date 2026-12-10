@@ -332,6 +332,13 @@ data/derived-v5/*
 !/verification/6a-arm1-oos/
 !/verification/6a-arm1-oos/**
 /verification/6a-arm1-oos/**/*.ipynb
+
+# v2 Arm 1 test (e1f81273): the fits, the STGNN v2 panel, the decision tables and the
+# benchmark cross-check. The run's own benchmark freeze is not here (issue #241). No executed notebook.
+!/verification/v2-arm1-test/
+!/verification/v2-arm1-test/**
+/verification/v2-arm1-test/**/*.ipynb
+/verification/v2-arm1-test/root/benchmarks/
 !/verification/6a-arm45-oos/
 !/verification/6a-arm45-oos/**
 /verification/6a-arm45-oos/**/*.ipynb
