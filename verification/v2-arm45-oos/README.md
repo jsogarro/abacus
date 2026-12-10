@@ -117,7 +117,7 @@ On this run, the source graph does not improve on a rewired graph or no graph at
 horizon, in either case. All 12 degenerate keys are at h=12 (dropping them leaves h=6 at n=185),
 so that variant cannot change h=6. The 91 low-change keys are the variant that moves h=6: the
 MASE gaps shrink from −0.040/−0.085 (cpi_only) and −0.091/−0.082 (forecast_all) to
-−0.006/+0.010 and −0.014/+0.006, and cpi_only against Arm 4 becomes a win for Arm 1 (z −2.21,
+−0.006/+0.010 and −0.013/+0.006, and cpi_only against Arm 4 becomes a win for Arm 1 (z −2.21,
 p 0.051, n 167). Both h=6 gates still fail, so the verdict stands. Those variants are in
 `attribution/attribution.json`; they never replace the headline.
 

@@ -75,6 +75,9 @@ def main():
         root = args.arm1_root if arm == "arm1" else args.control_root
         arms[arm], stored[arm] = load_arm(root, arm, freeze.freeze_digest, node_ids)
 
+    # The design's required origins, taken from Arm 1's persisted rows: 191 per horizon, the
+    # 192 fold-geometry origins less the run's test exclusions. The notebook builds the same frame
+    # from the fold geometry; the paired sets, and so every verdict, are identical.
     required_origins = (
         arms["arm1"].panel[["fold_id", "h", "origin"]]
         .drop_duplicates()
