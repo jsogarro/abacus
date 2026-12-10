@@ -3,13 +3,13 @@
 The Arm 1 out-of-sample (test-period) run of STGNN v2, and the three tables that choose between
 v1.1 and v2.1. Arms 4 and 5 are not part of that choice.
 
-**Decision: execute v2.1 next.** On the registered comparison with the six benchmarks, v2 improves
-on v1. At h=3, v2 beats the matched random walk (win, p = 0.075 and 0.065) where v1 did not
-(inconclusive, p = 0.13), and v2 no longer loses to SARIMA at h=3 (inconclusive, p = 0.11 and
-0.13) where v1 lost (p = 0.076). h=1 has the same shape as v1: a win against the random walk and
-a loss to SARIMA. The h=6 gate fails in both cases, as it did for v1. A direct Giacomini–White
-test of the v2 panel against the v1 panel is inconclusive at every horizon; that pair is a second
-pass, not the registered gate.
+**Decision: execute v2.1 next.** On the registered comparison with the six benchmarks, v2's
+standing improves on v1's at h=3: v2 beats the matched random walk (win, p = 0.075 and 0.065)
+where v1 did not (inconclusive, p = 0.13), and v2 no longer loses to SARIMA (inconclusive,
+p = 0.11 and 0.13) where v1 lost (p = 0.076). That h=3 pattern is why v2.1 was chosen; the direct
+v2-vs-v1 test is inconclusive at every horizon and does not show v2 is better. h=1 has the same
+shape as v1: a win against the random walk and a loss to SARIMA. The h=6 gate fails in both
+cases, as it did for v1. That direct test is a second pass, not the registered gate.
 
 | Field | Value |
 |---|---|
@@ -22,6 +22,9 @@ pass, not the registered gate.
 | Panel | `root/panels/stgnn-v2`, 1,528 rows, freeze digest `26e765a47ea48a86…ff3ef20` |
 | MASE scales | `2a6d96391981f13b…fd842f02`, the same digest as the v1 Arm 1 panel |
 | h=6 gate | fail, both cases |
+
+`r2` is the second attempt: `r1` (`v2-test-arm1`, code `f04bc0dc`) stopped after 2,374 s with a
+`FreezeViolation`, because the v1 freeze checker did not recognise the v2 variant.
 
 ## What happened
 
