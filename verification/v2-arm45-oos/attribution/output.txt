@@ -1,0 +1,8 @@
+6b.ATTRIBUTION headline: cpi_only h=1 [arm4: mase_delta_median=0.012799045841123124 gw=inconclusive, arm5: mase_delta_median=0.03421520281521018 gw=inconclusive]
+6b.ATTRIBUTION headline: cpi_only h=3 [arm4: mase_delta_median=0.04945010681417494 gw=inconclusive, arm5: mase_delta_median=-0.019204281676739376 gw=inconclusive]
+6b.ATTRIBUTION headline: cpi_only h=6 gate=fail [arm4: mase_delta_median=-0.04021902633555763 gw=inconclusive, arm5: mase_delta_median=-0.08518789726082004 gw=inconclusive]
+6b.ATTRIBUTION headline: cpi_only h=12 [arm4: mase_delta_median=0.0 gw=descriptive, arm5: mase_delta_median=-0.0033937551220784012 gw=descriptive]
+6b.ATTRIBUTION headline: forecast_all h=1 [arm4: mase_delta_median=0.007928250960149374 gw=inconclusive, arm5: mase_delta_median=0.024405766074285684 gw=inconclusive]
+6b.ATTRIBUTION headline: forecast_all h=3 [arm4: mase_delta_median=-0.02924075900891132 gw=inconclusive, arm5: mase_delta_median=-0.03830443316435078 gw=inconclusive]
+6b.ATTRIBUTION headline: forecast_all h=6 gate=fail [arm4: mase_delta_median=-0.09057377496243879 gw=inconclusive, arm5: mase_delta_median=-0.0822907306088424 gw=inconclusive]
+6b.ATTRIBUTION headline: forecast_all h=12 [arm4: mase_delta_median=-0.00037075005928910443 gw=descriptive, arm5: mase_delta_median=-0.0048226047237973635 gw=descriptive]
