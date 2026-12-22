@@ -1,4 +1,4 @@
-# Abacus: capstone project
+# Abacus
 
 This repository contains the current point-in-time source-preview publication
 and the `Project Abacus — Unified macroeconomic and fiscal-revenue forecasting`

@@ -66,7 +66,7 @@ what the artefact does not.
 | D-001 | 2026-09-12 | Twice-weekly syncs, Saturday and Wednesday, 10:00 ET | Team | Kickoff call |
 | D-002 | 2026-09-13 | Non-code artefacts stay on Google Drive; code and finalised artefacts go to Git | Heera | `#phase-1-data-engine` |
 | D-003 | 2026-09-13 | Review protocol: reviews are the assignee's responsibility first; any review must be human-reasoned and defensible independently of an LLM; bar is criticality, not completeness | Heera | `#phase-1-data-engine` |
-| D-004 | 2026-09-16 | Blueprint v5 LOCKED supersedes the pre-capstone proposal as the governing specification | Heera | Blueprint v5 |
+| D-004 | 2026-09-16 | Blueprint v5 LOCKED supersedes the earlier proposal as the governing specification | Heera | Blueprint v5 |
 | D-005 | 2026-09-19 | Plan A adopted — V1 scope only, phases run sequentially across nine build cycles | Team | Sync |
 | D-006 | 2026-09-19 | PFOODINDEXM treated as a market price: use observations back to 1992 without vintage chasing, since a rebasing is not a restatement. Noted in dataset, code and report | Heera | `#phase-2-walk-fwd-infra` |
 | D-007 | 2026-09-19 | Vintage handling is decided series by series against the 55-row config dictionary, not by a blanket rule | Heera | `#phase-2-walk-fwd-infra` |
