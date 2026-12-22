@@ -1,6 +1,6 @@
 # Project Abacus: Governance & Contribution Guidelines
 
-This document outlines the governance, licensing, and data security standards for the Project Abacus - Harvard Extension School Capstone Project. By continuing to contribute to this project and repository and/or by approving this document, all contributors ratify and apply these standards to all prior and future contributions to ensure the project remains legally sound, strictly open-source, and academically compliant.
+This document outlines the governance, licensing, and data security standards for Project Abacus. By continuing to contribute to this project and repository and/or by approving this document, all contributors ratify and apply these standards to all prior and future contributions to ensure the project remains legally sound, strictly open-source, and academically compliant.
 
 ## 1. Licensing & Ownership
 *   **The MIT License:** This project is intended to be open-source. Accordingly, all code, architectures, data pipelines, and documentation contributed to this repository are perpetually and irrevocably licensed under the [MIT License](LICENSE.txt). 
@@ -8,8 +8,8 @@ This document outlines the governance, licensing, and data security standards fo
 *   **No Exclusive Transfers:** Because this is a collaboratively authored open-source project, no individual contributor may grant an exclusive commercial license or unilaterally transfer the copyright of the collective repository to any third party.
 
 ## 2. Coding Standards
-To keep the codebase safe to publish and aligned to the academic standards expected for a Harvard Capstone project, contributors follow these standards:
-*   **AI Assistance:** The use of LLMs (e.g., ChatGPT, Claude) is anticipated for architecture and coding assistance. However, in accordance with Harvard Extension School guidelines, human contributors must actively architect and review code to ensure human authorship. 
+To keep the codebase safe to publish and aligned to open-source standards, contributors follow these standards:
+*   **AI Assistance:** The use of LLMs (e.g., ChatGPT, Claude) is anticipated for architecture and coding assistance. However, human contributors must actively architect and review code to ensure human authorship.
 *  **Provenance:** Contributors are expected not to knowingly commit code that is incompatible with the MIT License (e.g., GPL, AGPL, SSPL-licensed code). 
 
 

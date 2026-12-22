@@ -24,7 +24,7 @@ superseded by decisions made for the CPI wave (see §8).
 
 ## 1. Purpose and scope
 
-Project Abacus is a Harvard Extension School capstone (team: Nirali Dayal,
+Project Abacus is an open-source project (contributors: Nirali Dayal,
 Heera Mathew, Bonnie Ng, Jamal O'Garro, Wayne Tao;
 `chapter2_literature_review.md`, title block) that tests whether a
 spatio-temporal graph neural network (ST-GNN) produces more accurate
@@ -177,7 +177,7 @@ What exists in the repository today, with evidence:
   is edited directly (`README.md`, "Editing the notebook"); there is no
   `notebook/_build_final.py` generator here, so the
   "all code edits go in `notebook/_build_final.py`" convention recorded in
-  `ARCHITECTURE_IMPROVEMENTS.md` §9 describes the pre-capstone working
+  `ARCHITECTURE_IMPROVEMENTS.md` §9 describes the earlier working
   project, not this checkout. The notebook directory also carries a set of
   `abacus_*.py` modules, but most of them implement nothing of their own:
   `abacus_alignment.py`, `abacus_temporal.py`, `abacus_transformations.py`,
