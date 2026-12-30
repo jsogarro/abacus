@@ -1,5 +1,7 @@
 # Abacus
 
+Abacus originated as a Fall 2026 capstone project in the Harvard Extension School master's program in Data Science and Artificial Intelligence.
+
 This repository contains the current point-in-time source-preview publication
 and the `Project Abacus — Unified macroeconomic and fiscal-revenue forecasting`
 notebook. The notebook reads a materialized CSV with pandas and previews it; it
